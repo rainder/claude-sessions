@@ -431,7 +431,21 @@ status` prints them.
   `vertex` / `bedrock` (`claudeProvider`). `/usage` carries
   `claude_provider(_project)`; the host heading draws `vertex <project>`
   instead of the live account's email, and the auto-switch loop skips its
-  tick on that host (one log line per change).
+  tick on that host (one log line per change). settings.json only, never
+  the process env (a claude child inherits it).
+- **Vertex switch** (vertex_switch.go): `vertex` is a reserved account name
+  (`account save` refuses it). Switching to it, under the same single
+  `withAccountLock`: pending marker → no-op when settings.json is on Vertex
+  → `provider-vertex.json` must turn Vertex on → gcloud readiness (skipped
+  with `CLAUDE_CODE_SKIP_VERTEX_AUTH`) → save the subscription side's
+  Vertex-type keys to `provider-subscription.json` → one settings.json write.
+  Leaving it (switching to an account): validate the account, save the
+  Vertex keys, one write that removes them and restores the subscription
+  keys, then the normal switch; a failure puts both sides back. The
+  credential is never touched going to Vertex. `patchClaudeSettingsEnv`
+  keeps every other top-level value byte-for-byte. Auto-switch goes through
+  `switchAccountUnlessVertex` (`on_vertex`, checked inside the lock); the
+  FLEET chip may leave Vertex and says `from vertex`.
 - The service and TUI must share one `TMPDIR` (hub-alive check). `service
   install` bakes it; re-run `install`, not only `restart`, after changes.
 - `writeUsageHeader`'s fit search never clips a label or marker while some
