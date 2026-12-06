@@ -18,6 +18,10 @@ type accountRow struct {
 	Email  string
 	Active bool
 	Tool   string // "claude" or "grok"; the picker shows it, the list table does not
+	// Provider marks the vertex row: a switch target that is not an account
+	// snapshot (Name is "vertex"). Project is its Vertex project, "" unknown.
+	Provider bool
+	Project  string
 }
 
 // accountListing is one host's contribution to the table: its rows, or the
@@ -43,8 +47,11 @@ func localAccountListing() accountListing {
 		return accountListing{Host: localAccountHost, Error: err.Error()}
 	}
 	live := loadAccountEmail()
-	rows := make([]accountRow, 0, len(names))
+	rows := make([]accountRow, 0, len(names)+1)
 	for _, name := range names {
+		if name == claudeProviderVertex {
+			continue // the name switches to Vertex; such a snapshot is unreachable
+		}
 		email := snapshotAccountEmail(name)
 		rows = append(rows, accountRow{
 			Host:   localAccountHost,
@@ -54,7 +61,36 @@ func localAccountListing() accountListing {
 			Tool:   accountToolClaude,
 		})
 	}
+	provider, project := claudeProvider()
+	rows = appendVertexRow(localAccountHost, rows, vertexAccountEntry(provider, project), provider, project)
 	return accountListing{Host: localAccountHost, Rows: rows}
+}
+
+// appendVertexRow adds the vertex row after a host's claude account rows when
+// entry (its GET /usage knownAccounts entry, nil = none) is set. While the
+// host bills through Vertex (provider), the active marker is on that row and
+// on no account; project, the live Vertex project, wins over the entry's.
+func appendVertexRow(host string, rows []accountRow, entry *KnownAccountUsage, provider, project string) []accountRow {
+	if entry == nil {
+		return rows
+	}
+	onVertex := provider == claudeProviderVertex
+	if !onVertex || project == "" {
+		project = entry.Project
+	}
+	if onVertex {
+		for i := range rows {
+			rows[i].Active = false
+		}
+	}
+	return append(rows, accountRow{
+		Host:     host,
+		Name:     claudeProviderVertex,
+		Active:   onVertex,
+		Tool:     accountToolClaude,
+		Provider: true,
+		Project:  project,
+	})
 }
 
 // accountSnapshot is one host's account picture exactly as the pollers already
@@ -70,6 +106,10 @@ type accountSnapshot struct {
 	GrokKnown      []KnownAccountUsage
 	GrokActiveName string
 	GrokAccount    string // live grok email from GET /usage; billing stays on GrokUsage
+	// ClaudeProvider / ClaudeProviderProject: "vertex" (and its project) while
+	// the host bills through Vertex, from GET /usage or claudeProvider.
+	ClaudeProvider        string
+	ClaudeProviderProject string
 }
 
 // accountSnapshotOf reads one remote host's poll result as an accountSnapshot.
@@ -82,6 +122,9 @@ func accountSnapshotOf(r RemoteResult) accountSnapshot {
 		GrokKnown:      r.GrokKnownAccounts,
 		GrokActiveName: r.GrokActiveSnapshotName,
 		GrokAccount:    r.GrokAccount,
+
+		ClaudeProvider:        r.ClaudeProvider,
+		ClaudeProviderProject: r.ClaudeProviderProject,
 	}
 }
 
@@ -91,12 +134,24 @@ func accountSnapshotOf(r RemoteResult) accountSnapshot {
 // snapshot rather than a snapshot file. Sorted by name so repeated renders agree,
 // and deduped with the active row winning, so a host that ever reports its live
 // account in both places still yields one line.
+//
+// A Provider entry (vertex) is not an account: it becomes the vertex row after
+// the sorted accounts (appendVertexRow). An old server sends none, so no row.
+// A snapshot literally named vertex is dropped: that name switches to Vertex.
 func accountRowsFrom(host string, snap accountSnapshot) []accountRow {
 	byName := make(map[string]accountRow, len(snap.Known)+1)
+	var vertex *KnownAccountUsage
 	for _, a := range snap.Known {
+		if a.Name == claudeProviderVertex {
+			if a.Provider {
+				a := a
+				vertex = &a
+			}
+			continue
+		}
 		byName[a.Name] = accountRow{Host: host, Name: a.Name, Email: a.Account, Tool: accountToolClaude}
 	}
-	if snap.ActiveName != "" {
+	if snap.ActiveName != "" && snap.ActiveName != claudeProviderVertex {
 		email := ""
 		if snap.Usage != nil {
 			email = snap.Usage.Account
@@ -114,7 +169,7 @@ func accountRowsFrom(host string, snap accountSnapshot) []accountRow {
 		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-	return rows
+	return appendVertexRow(host, rows, vertex, snap.ClaudeProvider, snap.ClaudeProviderProject)
 }
 
 // remoteAccountListing turns one host's reported accounts into its rows. It

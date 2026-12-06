@@ -663,6 +663,7 @@ func cmdListSessions(args []string) int {
 // the credential that is live on *this* machine, which is only meaningful
 // where that credential lives.
 const accountUsageMsg = `usage: claude-sessions account claude|grok switch NAME [--server SERVER]
+       claude-sessions account claude switch vertex [--server SERVER]
        claude-sessions account claude|grok save NAME [--force]
        claude-sessions account claude|grok list [--server SERVER]
        claude-sessions account claude|grok remove NAME [-y|--force]`

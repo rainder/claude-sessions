@@ -126,7 +126,9 @@ subcommands:
   account claude|grok switch NAME [--server SERVER] | save NAME | list [--server SERVER] | remove NAME
                                   switch the active Claude or Grok account from a
                                   parked snapshot, capture the live one, list
-                                  what each host knows, or remove a parked copy
+                                  what each host knows, or remove a parked copy;
+                                  claude switch vertex bills the host through
+                                  Vertex, switching to an account leaves it
   usage [--json] [--local]        print Claude/Grok/Codex quota numbers (asks
                                   the local service, else builds locally;
                                   --local skips the service)

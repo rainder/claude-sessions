@@ -1243,8 +1243,14 @@ func (s *server) usage(w http.ResponseWriter, r *http.Request) {
 		known = append(known, KnownAccountUsage{Name: name, Account: email})
 	}
 
-	resp := usageResponse{KnownAccounts: known, ActiveSnapshotName: activeName}
+	resp := usageResponse{ActiveSnapshotName: activeName}
 	resp.ClaudeProvider, resp.ClaudeProviderProject = claudeProvider()
+	// The Vertex switch target rides after the accounts, marked Provider, when
+	// the host bills through Vertex or holds its saved settings.
+	if e := vertexAccountEntry(resp.ClaudeProvider, resp.ClaudeProviderProject); e != nil {
+		known = append(known, *e)
+	}
+	resp.KnownAccounts = known
 	// The live account's email is free, so it is reported even with no numbers
 	// — it is what labels this host's heading in the client's table.
 	if liveEmail != "" {

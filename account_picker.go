@@ -80,6 +80,9 @@ func accountPickerTitle(host string) string {
 // accountPickerRow is one rendered line: the active marker, the snapshot name,
 // then its email. The marker column is always present so names line up whether
 // or not the active account is known.
+//
+// The vertex row has no email: its name column reads "vertex <project>"
+// (accountRowLabel).
 func accountPickerRow(row accountRow, nameW int) string {
 	marker := " "
 	if row.Active {
@@ -89,7 +92,21 @@ func accountPickerRow(row accountRow, nameW int) string {
 	if tool == "" {
 		tool = "-"
 	}
-	return fmt.Sprintf("%-6s %s %-*s  %s", tool, marker, nameW, row.Name, dim(displayEmail(row.Email)))
+	label := accountRowLabel(row)
+	if row.Provider {
+		return strings.TrimRight(fmt.Sprintf("%-6s %s %s", tool, marker, label), " ")
+	}
+	return fmt.Sprintf("%-6s %s %s%s  %s", tool, marker, label,
+		strings.Repeat(" ", max(0, nameW-visualLen(label))), dim(displayEmail(row.Email)))
+}
+
+// accountRowLabel is the picker's name column: the snapshot name, or
+// "vertex <project>" for the vertex row.
+func accountRowLabel(row accountRow) string {
+	if row.Provider {
+		return claudeProviderLabel(row.Name, row.Project)
+	}
+	return row.Name
 }
 
 // renderAccountPicker draws the bordered box centered in a cols x rows terminal:
@@ -100,6 +117,9 @@ func renderAccountPicker(host string, accounts []accountRow, sel, cols, rows int
 	title := accountPickerTitle(host)
 	nameW := 0
 	for _, a := range accounts {
+		if a.Provider {
+			continue // no email column to line up
+		}
 		if n := visualLen(a.Name); n > nameW {
 			nameW = n
 		}
@@ -329,6 +349,13 @@ func accountSwitchEventRequest(host string, choice accountRow, rows []accountRow
 // a valid name. A seam: tests never read a real home.
 var localLiveAccountName = func(tool string) string {
 	var name string
+	if tool != accountToolGrok {
+		// A host billed through Vertex is "on" vertex, whichever account's
+		// credential is parked behind it.
+		if provider, _ := claudeProvider(); provider == claudeProviderVertex {
+			return claudeProviderVertex
+		}
+	}
 	if tool == accountToolGrok {
 		name = grokCurrentAccountName()
 	} else {
@@ -455,6 +482,9 @@ func hostAccountRows(label, host string, accounts func(string) accountSnapshot) 
 	if accounts != nil {
 		snap = accounts(host)
 	}
+	if host == "" {
+		snap = withLocalClaudeProvider(snap)
+	}
 	claude := accountRowsFrom(label, snap)
 	var grok []accountRow
 	if host == "" {
@@ -463,6 +493,22 @@ func hostAccountRows(label, host string, accounts func(string) accountSnapshot) 
 		grok = grokAccountRowsFrom(label, snap)
 	}
 	return append(claude, grok...)
+}
+
+// withLocalClaudeProvider adds this machine's vertex entry and provider to
+// the pollers' snapshot: a free disk read, run when Ctrl+W opens, never on the
+// render path. The pollers' Known slice is copied, never appended to.
+func withLocalClaudeProvider(snap accountSnapshot) accountSnapshot {
+	provider, project := claudeProvider()
+	e := vertexAccountEntry(provider, project)
+	if e == nil {
+		return snap
+	}
+	known := make([]KnownAccountUsage, 0, len(snap.Known)+1)
+	known = append(known, snap.Known...)
+	snap.Known = append(known, *e)
+	snap.ClaudeProvider, snap.ClaudeProviderProject = provider, project
+	return snap
 }
 
 func applyAccountSwitch(host, name, tool string) (string, []string, error) {
@@ -494,10 +540,16 @@ func applyAccountSwitch(host, name, tool string) (string, []string, error) {
 // so anything written there is gone before it can be read — the toast is the
 // only surface that survives. The full text stays on the CLI path
 // (printAccountWarnings), which has a scrollback to land in.
+//
+// For vertex, email is the Vertex project (or "vertex") and the warning is
+// that running sessions keep their old billing.
 func accountSwitchToast(host, name, email string, warnings []string) string {
 	line := fmt.Sprintf("%s: switched to %s (%s)", host, name, email)
 	if len(warnings) == 0 {
 		return line
+	}
+	if name == claudeProviderVertex {
+		return line + " — warning: running Claude sessions keep their old billing until restarted"
 	}
 	return line + " — warning: running Claude sessions may overwrite this credential"
 }

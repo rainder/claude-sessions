@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -590,4 +592,155 @@ func TestSaveAccountSnapshotRefusesVertex(t *testing.T) {
 		t.Fatalf("err = %v, want a reserved-name refusal", err)
 	}
 	assertTreeUnchanged(t, f.home, before)
+}
+
+func TestAccountRowsFromVertexEntry(t *testing.T) {
+	base := func() accountSnapshot {
+		return accountSnapshot{
+			Usage: &AccountUsage{Account: "andy@work.example"},
+			Known: []KnownAccountUsage{
+				{Name: "vertex", Provider: true, Project: "saved-p"},
+				{Name: "home", Account: "andy@home.example"},
+			},
+			ActiveName: "work",
+		}
+	}
+	vertexRow := accountRow{Host: "box", Name: "vertex", Tool: accountToolClaude, Provider: true}
+
+	t.Run("off Vertex: row last, account stays active", func(t *testing.T) {
+		got := accountRowsFrom("box", base())
+		want := vertexRow
+		want.Project = "saved-p"
+		if len(got) != 3 || got[0].Name != "home" || !got[1].Active || got[2] != want {
+			t.Fatalf("rows = %+v", got)
+		}
+	})
+	t.Run("on Vertex: marker only on vertex, live project", func(t *testing.T) {
+		snap := base()
+		snap.ClaudeProvider, snap.ClaudeProviderProject = "vertex", "live-p"
+		got := accountRowsFrom("box", snap)
+		want := vertexRow
+		want.Active, want.Project = true, "live-p"
+		if len(got) != 3 || got[0].Active || got[1].Active || got[2] != want {
+			t.Fatalf("rows = %+v", got)
+		}
+	})
+	t.Run("old server: provider but no entry, no row", func(t *testing.T) {
+		snap := base()
+		snap.Known = snap.Known[1:]
+		snap.ClaudeProvider = "vertex"
+		got := accountRowsFrom("box", snap)
+		if len(got) != 2 || !got[1].Active {
+			t.Fatalf("rows = %+v", got)
+		}
+	})
+	t.Run("a snapshot named vertex is dropped", func(t *testing.T) {
+		snap := base()
+		snap.Known = []KnownAccountUsage{{Name: "vertex", Account: "x@y.example"}}
+		if got := accountRowsFrom("box", snap); len(got) != 1 || got[0].Name != "work" {
+			t.Fatalf("rows = %+v", got)
+		}
+	})
+	t.Run("grok rows never get one", func(t *testing.T) {
+		snap := base()
+		snap.ClaudeProvider = "vertex"
+		snap.GrokKnown = []KnownAccountUsage{{Name: "g1", Account: "g@x.example"}}
+		for _, r := range grokAccountRowsFrom("box", snap) {
+			if r.Provider || r.Name == "vertex" {
+				t.Fatalf("grok row %+v", r)
+			}
+		}
+	})
+}
+
+func TestAccountPickerRowVertexLabel(t *testing.T) {
+	row := accountPickerRow(accountRow{Name: "vertex", Provider: true, Project: "trecs-x", Active: true, Tool: accountToolClaude}, 10)
+	if row != "claude ● vertex trecs-x" {
+		t.Fatalf("row = %q", row)
+	}
+	if row := accountPickerRow(accountRow{Name: "vertex", Provider: true, Tool: accountToolClaude}, 10); row != "claude   vertex" {
+		t.Fatalf("no-project row = %q", row)
+	}
+	out := renderAccountPicker("", []accountRow{
+		{Name: "work", Email: "andy@work.example", Tool: accountToolClaude},
+		{Name: "vertex", Provider: true, Project: "trecs-x", Active: true, Tool: accountToolClaude},
+	}, 1, 0, 0)
+	if !strings.Contains(out, "vertex trecs-x") || !strings.Contains(out, "work  ") {
+		t.Fatalf("picker = %q", out)
+	}
+}
+
+func TestUsageReportsVertexEntry(t *testing.T) {
+	// Off Vertex with a saved snapshot: the entry carries the saved project.
+	settingsHome(t, `{"env": {"KEEP": "1"}}`)
+	writeVertexSnapshotFixture(t)
+	req := httptest.NewRequest(http.MethodGet, "/usage", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	newUsageServer().usage(rec, req)
+	if !strings.Contains(rec.Body.String(), `{"name":"vertex","account":"","info":null,"expired":false,"provider":true,"project":"trecs-x"}`) {
+		t.Fatalf("body = %s", rec.Body.String())
+	}
+
+	// On Vertex with no snapshot yet: the entry still rides, live project.
+	settingsHome(t, `{"env": {"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "live-p"}}`)
+	resp := getUsage(t, newUsageServer())
+	var entry *KnownAccountUsage
+	for i, k := range resp.KnownAccounts {
+		if k.Provider {
+			entry = &resp.KnownAccounts[i]
+		}
+	}
+	if entry == nil || entry.Name != "vertex" || entry.Project != "live-p" {
+		t.Fatalf("known = %+v", resp.KnownAccounts)
+	}
+
+	// Neither: no entry.
+	settingsHome(t, "")
+	for _, k := range getUsage(t, newUsageServer()).KnownAccounts {
+		if k.Provider || k.Name == "vertex" {
+			t.Fatalf("unexpected entry %+v", k)
+		}
+	}
+}
+
+func TestLocalPickerRowsVertex(t *testing.T) {
+	f, _ := vertexFixture(t, `{"env": {`+vertexEnvJSON+`}}`)
+	f.snapshot("work", "tok-work", "andy@work.example")
+	f.setIdentity("andy@work.example")
+	known := []KnownAccountUsage{{Name: "home", Account: "andy@home.example"}}
+	known = known[:1:1]
+	snap := accountSnapshot{Usage: &AccountUsage{Account: "andy@work.example"}, Known: known, ActiveName: "work"}
+	rows := hostAccountRows(localAccountHost, "", func(string) accountSnapshot { return snap })
+	var claude []accountRow
+	for _, r := range rows {
+		if r.Tool == accountToolClaude {
+			claude = append(claude, r)
+		}
+	}
+	if len(claude) != 3 || claude[0].Active || claude[1].Active || !claude[2].Provider || !claude[2].Active || claude[2].Project != "trecs-x" {
+		t.Fatalf("rows = %+v", claude)
+	}
+	if len(known) != 1 {
+		t.Fatal("the pollers' Known slice was modified")
+	}
+	if got := localLiveAccountName(accountToolClaude); got != "vertex" {
+		t.Fatalf("live account on Vertex = %q", got)
+	}
+	req := accountSwitchEventRequest("box", claude[1], claude, "")
+	if req.From != "vertex" || req.To != "work" {
+		t.Fatalf("event = %+v", req)
+	}
+	listing := localAccountListing()
+	last := listing.Rows[len(listing.Rows)-1]
+	if !last.Provider || !last.Active || listing.Rows[0].Active {
+		t.Fatalf("listing = %+v", listing.Rows)
+	}
+}
+
+func TestAccountSwitchToastVertexWarning(t *testing.T) {
+	got := accountSwitchToast("local", "vertex", "trecs-x", []string{"w"})
+	if got != "local: switched to vertex (trecs-x) — warning: running Claude sessions keep their old billing until restarted" {
+		t.Fatalf("toast = %q", got)
+	}
 }
