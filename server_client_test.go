@@ -545,6 +545,54 @@ func TestFetchListSessionsEmptySessionsIsSlice(t *testing.T) {
 	}
 }
 
+// Nothing listening at the Tailscale address: no HTTP attempt there, and the
+// error is errNoLocalService, not a timeout (usage numbers read a timeout as
+// "service busy, serve disk only").
+func TestTryLocalServiceSkipsTailscaleWhenNothingListens(t *testing.T) {
+	prev := localServiceDial
+	t.Cleanup(func() { localServiceDial = prev })
+	var dialed string
+	localServiceDial = func(_ context.Context, addr string) error {
+		dialed = addr
+		return context.DeadlineExceeded
+	}
+	var tried []string
+	srv, status, err := tryLocalService(context.Background(),
+		ServerConfig{Host: "127.0.0.1", Port: 8765},
+		func(context.Context) string { return "100.64.0.1" },
+		func(_ context.Context, s ServerConfig) (int, error) {
+			tried = append(tried, s.Host)
+			return 0, errors.New("refused")
+		})
+	if fmt.Sprint(tried) != "[127.0.0.1]" {
+		t.Fatalf("hosts tried = %v, want loopback only", tried)
+	}
+	if dialed != "100.64.0.1:8765" {
+		t.Fatalf("dialed %q", dialed)
+	}
+	if srv.Host != "100.64.0.1" || status != 0 || !errors.Is(err, errNoLocalService) || isTimeoutErr(err) {
+		t.Fatalf("got (%q, %d, %v)", srv.Host, status, err)
+	}
+}
+
+// The real connect check against a closed port on loopback fails, and against
+// a listener succeeds.
+func TestLocalServiceDialReal(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	dial := localServiceDialReal
+	if err := dial(context.Background(), addr); err != nil {
+		t.Fatalf("dial listener: %v", err)
+	}
+	ln.Close()
+	if err := dial(context.Background(), addr); err == nil {
+		t.Fatal("dial closed port succeeded")
+	}
+}
+
 func TestTryLocalService(t *testing.T) {
 	timeoutErr := fmt.Errorf("dial: %w", context.DeadlineExceeded)
 	cases := []struct {

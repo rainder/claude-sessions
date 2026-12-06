@@ -69,6 +69,9 @@ func TestMain(m *testing.M) {
 	vertexSnapshotPath = isolatedClaudePath(realHome, vertexSnapshotFile)
 	subscriptionSnapshotPath = isolatedClaudePath(realHome, subscriptionSnapshotFile)
 	_ = os.Unsetenv("GROK_HOME")
+	// Tests use made-up Tailscale addresses; the connect check before the
+	// Tailscale leg must not dial them.
+	localServiceDial = func(context.Context, string) error { return nil }
 	// claudeProvider reads settings.json only, but a test run from a shell on
 	// a Vertex-billed host still must not carry that host's provider env into
 	// anything that execs a child.

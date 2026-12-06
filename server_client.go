@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -20,6 +22,29 @@ const (
 	// back to a local collect that does not scan cost logs.
 	listSessionsServerTimeout = 15 * time.Second
 )
+
+// localServiceDialTimeout caps the connect check before the Tailscale leg.
+// The address is this host's own, so a listening service accepts in well
+// under a millisecond.
+const localServiceDialTimeout = 250 * time.Millisecond
+
+// errNoLocalService: nothing accepted a connection at this host's Tailscale
+// address.
+var errNoLocalService = errors.New("no service listening")
+
+// localServiceDial is one TCP connect to addr, closed at once. TestMain
+// replaces it so tests with made-up Tailscale addresses never dial.
+var localServiceDial = localServiceDialReal
+
+func localServiceDialReal(ctx context.Context, addr string) error {
+	ctx, cancel := context.WithTimeout(ctx, localServiceDialTimeout)
+	defer cancel()
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
 
 var (
 	// Test seams let local fallback behavior be exercised without a running
@@ -223,12 +248,22 @@ func localServiceConfig() (ServerConfig, error) {
 // address, and when that address is the host just tried. attempt returns the
 // HTTP status (0 when no response arrived). The result is the config that
 // was last tried (its Host is the host that answered), that status and error.
+//
+// The Tailscale leg first checks that something accepts a connection there
+// (localServiceDial). macOS drops a SYN to its own Tailscale address on a
+// closed port rather than refusing it, so with no service an HTTP attempt
+// hung for the caller's whole budget (15s for list-sessions), and its
+// timeout read as "service there but slow". A failed check is
+// errNoLocalService, which is not a timeout.
 func tryLocalService(ctx context.Context, srv ServerConfig, tailscale func(context.Context) string,
 	attempt func(context.Context, ServerConfig) (int, error)) (ServerConfig, int, error) {
 	status, err := attempt(ctx, srv)
 	if err != nil && (status == 0 || status == http.StatusNotFound) && !isTimeoutErr(err) {
 		if ts := tailscale(ctx); ts != "" && ts != srv.Host {
 			srv.Host = ts
+			if derr := localServiceDial(ctx, hostPort(srv.Host, srv.Port)); derr != nil {
+				return srv, 0, fmt.Errorf("%s: %w", hostPort(srv.Host, srv.Port), errNoLocalService)
+			}
 			status, err = attempt(ctx, srv)
 		}
 	}
