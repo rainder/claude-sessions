@@ -412,6 +412,20 @@ status` prints them.
   skip when the snapshot now matches the live account. Rotating a grant that
   is live on another host can kill that host's refresh token.
 - `snapshotAccountNames` uses `os.ReadDir`, never `Glob`.
+- **Vertex spend** (vertex_spend*.go): month-to-date Claude-on-Vertex $
+  vs `budgetUSD`, an estimate. Config `vertex-spend.json` (missing = off;
+  `project` defaults to settings.json's `ANTHROPIC_VERTEX_PROJECT_ID`;
+  `prices` overrides per field). Only the server fetches: every 10 min,
+  `gcloud auth print-access-token`, then Monitoring's
+  `publisher/online_serving/token_count` over the Pacific billing month,
+  one alignment period, `claude-` models only. Priced per model x token
+  type x location (+10% off `global`); an unknown model or type is
+  `Unpriced`, never $0 silently. Cache `vertex-spend.json` in the state
+  dir; a failure keeps the month's last good $ with `Stale` and a fixed
+  `Reason`; a reading 30 min old draws stale. `/usage/numbers` serves it
+  as `vertex`, `/sessions` as `vertex_spend`; the TUI's local row reads
+  the cache file (every 30 s at most), never fetches. Billed $ from a
+  BigQuery billing export is the planned replacement.
 - The service and TUI must share one `TMPDIR` (hub-alive check). `service
   install` bakes it; re-run `install`, not only `restart`, after changes.
 - `writeUsageHeader`'s fit search never clips a label or marker while some
@@ -439,7 +453,8 @@ status` prints them.
 
 ### Test seams
 
-`keychainRead`, `keychainWrite`, `usageInfoFetch` and `profileEmailFetch`
+`keychainRead`, `keychainWrite`, `usageInfoFetch`, `profileEmailFetch`,
+`vertexAccessToken` and `vertexMonitoringGet`
 panic in `TestMain`; every test installs a fake. Never run the real
 `security` command in a test. Never type into real tmux in a test:
 send-keys tests stub `sendKeysTmux` and `sendKeysPaneInMode`; FLEET say
