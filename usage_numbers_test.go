@@ -834,3 +834,59 @@ func TestUsageNumbersVertex(t *testing.T) {
 		t.Fatalf("disk-only local build vertex = %+v", v)
 	}
 }
+
+func TestRenderUsageNumbersVertex(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	start, reset := vertexBillingMonth(now)
+	fetched := now.Add(-3 * time.Minute)
+	row := func(v VertexSpend) string {
+		t.Helper()
+		var b strings.Builder
+		renderUsageNumbers(&b, usageNumbersResponse{Vertex: []VertexSpend{v}}, now)
+		lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("lines = %q", lines)
+		}
+		return strings.Join(strings.Fields(lines[1]), " ")
+	}
+	resets := usageResetsCell(&reset, now)
+	base := VertexSpend{Project: "trecs-aero-playground", SpentUSD: 412.3, BudgetUSD: 1000, Pct: 41.23,
+		MonthStart: start, ResetsAt: reset, FetchedAt: fetched}
+	want := "vertex trecs-aero-playground month 41% $412.30 / $1,000.00 est " + resets + " 3m ago no"
+	if got := row(base); got != strings.Join(strings.Fields(want), " ") {
+		t.Errorf("budget row = %q\nwant %q", got, want)
+	}
+
+	noBudget := base
+	noBudget.BudgetUSD, noBudget.Pct = 0, 0
+	if got, want := row(noBudget), "vertex trecs-aero-playground month $412.30 est "+resets+" 3m ago no"; got != strings.Join(strings.Fields(want), " ") {
+		t.Errorf("no budget row = %q\nwant %q", got, want)
+	}
+	// The PCT cell is blank, not "0%".
+	var b strings.Builder
+	renderUsageNumbers(&b, usageNumbersResponse{Vertex: []VertexSpend{noBudget}}, now)
+	if strings.Contains(b.String(), "0%") {
+		t.Errorf("no budget shows a percent:\n%s", b.String())
+	}
+
+	stale := base
+	stale.Stale, stale.Reason = true, "no token"
+	if got := row(stale); !strings.HasSuffix(got, "3m ago yes (no token)") {
+		t.Errorf("stale row = %q", got)
+	}
+
+	unpriced := base
+	unpriced.Unpriced = []string{"claude-new-9"}
+	if got := row(unpriced); !strings.Contains(got, "$412.30 / $1,000.00 est +unpriced "+resets) {
+		t.Errorf("unpriced row = %q", got)
+	}
+
+	none := VertexSpend{Project: "p", BudgetUSD: 1000, MonthStart: start, ResetsAt: reset, Reason: "unauthorized"}
+	if got, want := row(none), "vertex p month - - "+resets+" - no (unauthorized)"; got != strings.Join(strings.Fields(want), " ") {
+		t.Errorf("no numbers row = %q\nwant %q", got, want)
+	}
+
+	if got := vertexUSD(1234567.891); got != "$1,234,567.89" {
+		t.Errorf("vertexUSD = %q", got)
+	}
+}

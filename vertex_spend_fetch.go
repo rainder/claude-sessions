@@ -247,6 +247,24 @@ func loadVertexSpendCache(path string, now time.Time) []VertexSpend {
 	return out
 }
 
+// vertexCacheReadEvery bounds how often the TUI re-reads the cache file.
+const vertexCacheReadEvery = 30 * time.Second
+
+// vertexCacheReader is the TUI's view of this host's Vertex spend: the local
+// service's cache file, re-read at most every vertexCacheReadEvery (the
+// frame loop asks every frame). Used from the TUI's main loop only.
+type vertexCacheReader struct {
+	at   time.Time
+	rows []VertexSpend
+}
+
+func (r *vertexCacheReader) get(now time.Time) []VertexSpend {
+	if r.at.IsZero() || now.Sub(r.at) >= vertexCacheReadEvery || now.Before(r.at) {
+		r.at, r.rows = now, loadVertexSpendCache(vertexSpendCachePath(), now)
+	}
+	return r.rows
+}
+
 // vertexSpendHub runs the poll and holds its latest row.
 type vertexSpendHub struct {
 	configPath, cachePath string

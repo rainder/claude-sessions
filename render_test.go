@@ -930,7 +930,7 @@ func TestWriteUsageHeaderRendersExpiredPlaceholder(t *testing.T) {
 		{label: "trecs", email: "andy@trecs.aero", placeholder: usageExpiredText},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 0)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 0)
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("lines = %#v, want one per account", lines)
@@ -958,7 +958,7 @@ func TestWriteUsageHeaderOmitsAbsentFiveHour(t *testing.T) {
 	}
 	for _, cols := range []int{0, 80, 40} {
 		var b strings.Builder
-		writeUsageHeader(&b, []accountUsageLine{{label: "andy", email: "andy@example.com", info: info, mine: true}}, nil, nil, cols)
+		writeUsageHeader(&b, []accountUsageLine{{label: "andy", email: "andy@example.com", info: info, mine: true}}, nil, nil, nil, cols)
 		got := stripANSI(strings.TrimRight(b.String(), "\n"))
 		if strings.Contains(got, "5h") {
 			t.Errorf("cols=%d: header = %q, want no 5h bar", cols, got)
@@ -979,7 +979,7 @@ func TestWriteUsageHeaderExpiredOnlyLineKeepsItsLabel(t *testing.T) {
 	// snapshot-derived lines, so "auth expired" always says whose.
 	accounts := []accountUsageLine{{label: "trecs", email: "andy@trecs.aero", placeholder: usageExpiredText}}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 80)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 80)
 	if got := strings.TrimRight(b.String(), "\n"); got != dim("trecs")+" "+dim(usageExpiredText) {
 		t.Fatalf("sole expired line = %q", got)
 	}
@@ -994,7 +994,7 @@ func TestWriteUsageHeaderNarrowTerminalKeepsExpiredLine(t *testing.T) {
 		{label: "trecs", email: "andy@trecs.aero", placeholder: usageExpiredText},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 20)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 20)
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("lines = %#v, want one per account", lines)
@@ -1018,7 +1018,7 @@ func TestWriteUsageHeaderRendersReasonPlaceholder(t *testing.T) {
 		{label: "trecs", email: "andy@trecs.aero", placeholder: "rate limited"},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 0)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 0)
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("lines = %#v, want one per account", lines)
@@ -1037,7 +1037,7 @@ func TestWriteUsageHeaderMarksStaleNumbers(t *testing.T) {
 		{label: "trecs", email: "andy@trecs.aero", info: &UsageInfo{FiveHour: &usageBucket{Pct: 63}}, stale: true},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 0)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 0)
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("lines = %#v, want one per account", lines)
@@ -1066,7 +1066,7 @@ func TestWriteUsageHeaderShowsStaleAge(t *testing.T) {
 		},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 0)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 0)
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("lines = %#v, want one per account", lines)
@@ -1094,7 +1094,7 @@ func TestWriteUsageHeaderStaleAgeSurvivesNarrowWidth(t *testing.T) {
 		},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 40)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 40)
 	line := strings.TrimRight(b.String(), "\n")
 	want := usageStaleText + " 3h"
 	if !strings.Contains(line, want) {
@@ -1107,7 +1107,7 @@ func TestWriteUsageHeaderStaleWithoutAgeStaysBare(t *testing.T) {
 		{label: "trecs", email: "andy@trecs.aero", info: &UsageInfo{FiveHour: &usageBucket{Pct: 63}}, stale: true},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 0)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 0)
 	line := strings.TrimRight(b.String(), "\n")
 	if !strings.HasSuffix(line, " "+dim(usageStaleText)) {
 		t.Fatalf("stale line with zero FetchedAt = %q, want the bare word with no age", line)
@@ -1129,8 +1129,8 @@ func TestWriteUsageHeaderMarksASoleBareLocalLine(t *testing.T) {
 		info: &UsageInfo{FiveHour: &usageBucket{Pct: 63}}, mine: true,
 	}}
 	var a, b strings.Builder
-	writeUsageHeader(&a, fresh, nil, nil, 100)
-	writeUsageHeader(&b, stale, nil, nil, 100)
+	writeUsageHeader(&a, fresh, nil, nil, nil, 100)
+	writeUsageHeader(&b, stale, nil, nil, nil, 100)
 	freshLine := strings.TrimRight(a.String(), "\n")
 	staleLine := strings.TrimRight(b.String(), "\n")
 
@@ -1160,8 +1160,8 @@ func TestWriteUsageHeaderStaleMarkerShiftsNoOtherColumn(t *testing.T) {
 		{label: "trecs", email: "andy@trecs.aero", info: &UsageInfo{FiveHour: &usageBucket{Pct: 63}}, stale: true},
 	}
 	var a, b strings.Builder
-	writeUsageHeader(&a, fresh, nil, nil, 100)
-	writeUsageHeader(&b, stale, nil, nil, 100)
+	writeUsageHeader(&a, fresh, nil, nil, nil, 100)
+	writeUsageHeader(&b, stale, nil, nil, nil, 100)
 	freshLines := strings.Split(strings.TrimRight(a.String(), "\n"), "\n")
 	staleLines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(freshLines) != len(staleLines) {
@@ -1188,7 +1188,7 @@ func TestWriteUsageHeaderStaleMarkerSurvivesWidthClip(t *testing.T) {
 		{label: "andy@trecs.aero", email: "andy@trecs.aero", info: &UsageInfo{FiveHour: &usageBucket{Pct: 63}}, stale: true},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, cols)
+	writeUsageHeader(&b, accounts, nil, nil, nil, cols)
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("lines = %#v, want one per account", lines)
@@ -1248,7 +1248,7 @@ func TestWriteUsageHeaderFitTiers(t *testing.T) {
 	plain := func(pct float64) *UsageInfo { return &UsageInfo{FiveHour: &usageBucket{Pct: pct}} }
 	render := func(accounts []accountUsageLine, cols int) []string {
 		var b strings.Builder
-		writeUsageHeader(&b, accounts, nil, nil, cols)
+		writeUsageHeader(&b, accounts, nil, nil, nil, cols)
 		lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 		if len(lines) != len(accounts) {
 			t.Fatalf("cols=%d: lines = %#v, want one per account", cols, lines)
@@ -1322,7 +1322,7 @@ func TestWriteUsageHeaderFitTiers(t *testing.T) {
 				}
 				// Unclipped, the dead lines still end with the whole marker.
 				var b strings.Builder
-				writeUsageHeader(&b, screenshotUsageAccounts(now), nil, nil, 64)
+				writeUsageHeader(&b, screenshotUsageAccounts(now), nil, nil, nil, 64)
 				raw := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 				if want := " " + dim(usageExpiredText+" · via agent-workstation"); !strings.HasSuffix(raw[1], want) {
 					t.Errorf("dead line = %q, want the full marker before the clip", stripANSI(raw[1]))
@@ -1400,7 +1400,7 @@ func TestWriteUsageHeaderFitTiers(t *testing.T) {
 				// cols 0 never enters the fit search; at 200 tier 1 fits at full
 				// width, so the two must match byte for byte.
 				var b strings.Builder
-				writeUsageHeader(&b, screenshotUsageAccounts(now), nil, nil, 0)
+				writeUsageHeader(&b, screenshotUsageAccounts(now), nil, nil, nil, 0)
 				if want := strings.Split(strings.TrimRight(b.String(), "\n"), "\n"); strings.Join(lines, "\n") != strings.Join(want, "\n") {
 					t.Fatalf("wide header changed:\n%q\nwant\n%q", lines, want)
 				}
@@ -1453,7 +1453,7 @@ func TestWriteUsageHeaderCutKeepsForeignProviderLabel(t *testing.T) {
 	codex := []codexAccountLine{{label: "bob", info: &CodexUsageInfo{Windows: []codexWindow{{Label: "wk", Pct: 20}}}}}
 	render := func(cols int) string {
 		var b strings.Builder
-		writeUsageHeader(&b, accounts, codex, nil, cols)
+		writeUsageHeader(&b, accounts, codex, nil, nil, cols)
 		lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 		if len(lines) != 3 {
 			t.Fatalf("cols=%d: lines = %#v", cols, lines)
@@ -4099,7 +4099,7 @@ func TestWriteUsageHeaderMarksRemoteFilledLine(t *testing.T) {
 		{label: "spare", email: "andy@spare.dev", info: &UsageInfo{FiveHour: &usageBucket{Pct: 5}}, fetchedAt: now.Add(-usageNumbersStaleAfter - 3*time.Minute), via: "ws"},
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, accounts, nil, nil, 0)
+	writeUsageHeader(&b, accounts, nil, nil, nil, 0)
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(lines) != 3 {
 		t.Fatalf("lines = %#v", lines)
@@ -4121,7 +4121,7 @@ func TestWriteUsageHeaderMarksRemoteFilledLine(t *testing.T) {
 		{label: "andy@trecs.aero", email: "andy@trecs.aero", info: &UsageInfo{FiveHour: &usageBucket{Pct: 63}}, fetchedAt: now.Add(-time.Minute), via: "agent-workstation"},
 	}
 	b.Reset()
-	writeUsageHeader(&b, narrow, nil, nil, cols)
+	writeUsageHeader(&b, narrow, nil, nil, nil, cols)
 	lines = strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	line := clipLine(lines[1], cols)
 	marker := strings.Contains(line, dim("via agent-workstation")) || strings.HasSuffix(line, " "+dim("via"))
@@ -4165,7 +4165,7 @@ func TestRemoteFilledExpiredLineStillSaysExpired(t *testing.T) {
 		t.Fatalf("lines = %#v, want only trecs marked dead", lines)
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, lines, nil, nil, 0)
+	writeUsageHeader(&b, lines, nil, nil, nil, 0)
 	out := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	if len(out) != 3 {
 		t.Fatalf("header = %#v", out)
@@ -4187,7 +4187,7 @@ func TestRemoteFilledExpiredLineStillSaysExpired(t *testing.T) {
 	}
 	narrow[1].label = "andy@trecs.aero"
 	b.Reset()
-	writeUsageHeader(&b, narrow, nil, nil, cols)
+	writeUsageHeader(&b, narrow, nil, nil, nil, cols)
 	clipped := clipLine(strings.Split(strings.TrimRight(b.String(), "\n"), "\n")[1], cols)
 	whole := strings.HasSuffix(clipped, " "+dim(usageExpiredText+" · via ws"))
 	short := strings.HasSuffix(clipped, " "+dim("expired"))
@@ -4220,7 +4220,7 @@ func TestDedupeAccountsFillsANumberlessLiveLine(t *testing.T) {
 		t.Fatalf("live line = %#v", l)
 	}
 	var b strings.Builder
-	writeUsageHeader(&b, lines, nil, nil, 0)
+	writeUsageHeader(&b, lines, nil, nil, nil, 0)
 	out := strings.TrimRight(b.String(), "\n")
 	if !strings.HasPrefix(out, usageLinePrefix("andy")) || !strings.HasSuffix(out, " "+dim("via ws")) {
 		t.Fatalf("sole via line = %q, want it labelled, not bare", out)
@@ -4247,5 +4247,104 @@ func TestClaudeSegsOrder(t *testing.T) {
 	}
 	if want := "wk Fable 5h cr"; strings.Join(got, " ") != want {
 		t.Fatalf("claudeSegs order = %q, want %q", strings.Join(got, " "), want)
+	}
+}
+
+func vertexHeaderFixture(spent, budget float64) VertexSpend {
+	start, reset := vertexBillingMonth(time.Now())
+	return VertexSpend{Project: "proj", SpentUSD: spent, BudgetUSD: budget, Pct: vertexPct(spent, budget),
+		MonthStart: start, ResetsAt: reset, FetchedAt: time.Now().Add(-time.Minute)}
+}
+
+func TestVertexHeaderText(t *testing.T) {
+	cases := []struct {
+		name string
+		v    VertexSpend
+		want string
+	}{
+		{"budget", vertexHeaderFixture(412.3, 1000), "$412/$1,000 " + colorize("", "41%")},
+		{"amber", vertexHeaderFixture(850, 1000), "$850/$1,000 " + colorize("33", "85%")},
+		{"over budget", vertexHeaderFixture(1000, 1000), "$1,000/$1,000 " + colorize("1;31", "100%")},
+		{"no budget", vertexHeaderFixture(412.3, 0), "$412"},
+		{"no numbers", VertexSpend{Project: "proj", Reason: "unauthorized", BudgetUSD: 1000}, "?"},
+	}
+	for _, c := range cases {
+		if got := vertexHeaderText(c.v); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+	stale := vertexHeaderFixture(412.3, 1000)
+	stale.Stale, stale.Reason = true, "no token"
+	if got := stripANSI(vertexHeaderText(stale)); got != "$412/$1,000 41% stale" {
+		t.Errorf("stale: %q", got)
+	}
+}
+
+func TestWriteUsageHeaderVertex(t *testing.T) {
+	v := vertexHeaderFixture(412.3, 1000)
+	// Alone: one line, exactly the copy.
+	var b strings.Builder
+	writeUsageHeader(&b, nil, nil, nil, []VertexSpend{v}, 80)
+	if got := stripANSI(strings.TrimRight(b.String(), "\n")); got != "vx $412/$1,000 41%" {
+		t.Fatalf("sole vertex line = %q", got)
+	}
+
+	// With a Claude line: the vx line comes last, its text in the bars' column.
+	info := &UsageInfo{FiveHour: &usageBucket{Pct: 41}, SevenDay: usageBucket{Pct: 13}}
+	accounts := []accountUsageLine{
+		{label: "avisoma", email: "andy@avisoma.com", info: info},
+		{label: "trecs", email: "andy@trecs.aero", info: info},
+	}
+	b.Reset()
+	writeUsageHeader(&b, accounts, nil, nil, []VertexSpend{v}, 100)
+	lines := strings.Split(stripANSI(strings.TrimRight(b.String(), "\n")), "\n")
+	if len(lines) != 3 || lines[2] != "vx      $412/$1,000 41%" {
+		t.Fatalf("lines = %q", lines)
+	}
+	// Two projects: each line names its project.
+	v2 := v
+	v2.Project = "other"
+	b.Reset()
+	writeUsageHeader(&b, nil, nil, nil, []VertexSpend{v, v2}, 0)
+	if got := stripANSI(b.String()); got != "vx proj  $412/$1,000 41%\nvx other $412/$1,000 41%\n" {
+		t.Fatalf("two projects = %q", got)
+	}
+}
+
+// The vx line never costs a Claude line room: at a width where it cannot
+// fit whole it drops, while the Claude line keeps drawing (shrunk or clipped).
+func TestWriteUsageHeaderNarrowDropsVertexFirst(t *testing.T) {
+	info := &UsageInfo{FiveHour: &usageBucket{Pct: 41}, SevenDay: usageBucket{Pct: 13}}
+	accounts := []accountUsageLine{{label: "andy", email: "andy@example.com", info: info, mine: true}}
+	var wide, narrow, base strings.Builder
+	writeUsageHeader(&wide, accounts, nil, nil, []VertexSpend{vertexHeaderFixture(412.3, 1000)}, 80)
+	if !strings.Contains(stripANSI(wide.String()), "vx $412/$1,000 41%") {
+		t.Fatalf("wide = %q", stripANSI(wide.String()))
+	}
+	writeUsageHeader(&narrow, accounts, nil, nil, []VertexSpend{vertexHeaderFixture(412.3, 1000)}, 16)
+	writeUsageHeader(&base, accounts, nil, nil, nil, 16)
+	if narrow.String() != base.String() {
+		t.Fatalf("narrow with vertex = %q, want the Claude line alone %q", narrow.String(), base.String())
+	}
+	// The Claude line itself is unchanged by a vx line at any width.
+	for _, cols := range []int{0, 40, 80} {
+		var with, without strings.Builder
+		writeUsageHeader(&with, accounts, nil, nil, []VertexSpend{vertexHeaderFixture(412.3, 1000)}, cols)
+		writeUsageHeader(&without, accounts, nil, nil, nil, cols)
+		if !strings.HasPrefix(with.String(), without.String()) {
+			t.Errorf("cols=%d: Claude line changed: %q vs %q", cols, with.String(), without.String())
+		}
+	}
+}
+
+func TestDedupeVertexSpend(t *testing.T) {
+	old := vertexHeaderFixture(1, 0)
+	newer := vertexHeaderFixture(2, 0)
+	newer.FetchedAt = old.FetchedAt.Add(time.Minute)
+	other := vertexHeaderFixture(3, 0)
+	other.Project = "other"
+	got := dedupeVertexSpend([]VertexSpend{old}, []RemoteResult{{Name: "a", VertexSpend: []VertexSpend{newer, other}}, {Name: "b"}})
+	if len(got) != 2 || got[0].Project != "proj" || got[0].SpentUSD != 2 || got[1].Project != "other" {
+		t.Fatalf("dedupe = %+v", got)
 	}
 }

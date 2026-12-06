@@ -1072,7 +1072,11 @@ func usageLineStale(a accountUsageLine, now time.Time) bool {
 // The pad spaces sit outside the dim escape (see renderUsageSegs); a bare ""
 // label pads to nothing and stays byte-identical to the pre-Codex bare layout.
 // Empty (no usage for any provider) writes nothing.
-func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, cols int) {
+//
+// Vertex spend rows (vertex) draw last, one "vx" line per project, outside
+// the fit search: they never cost another line room and drop when they do
+// not fit whole (writeVertexHeaderLines).
+func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, vertex []VertexSpend, cols int) {
 	type entry struct {
 		label string
 		segs  []usageSeg
@@ -1171,6 +1175,7 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 	}
 
 	if len(entries) == 0 {
+		writeVertexHeaderLines(w, vertex, 0, cols)
 		return
 	}
 
@@ -1336,6 +1341,8 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 			fmt.Fprintln(w, line+suffix)
 		}
 	}
+	// Vertex spend lines last, outside the fit search (writeVertexHeaderLines).
+	writeVertexHeaderLines(w, vertex, labelW, cols)
 }
 
 // usageLabelMin is the shortest a header label is cut to before the label
@@ -1607,6 +1614,9 @@ type LocalUsage struct {
 	// KnownGrokAccounts is this machine's parked Grok snapshots' usage.
 	// Nil before the first known-grok poll lands, or on a machine with none.
 	KnownGrokAccounts []KnownGrokAccountUsage
+	// Vertex is this host's Vertex Claude spend rows, read from the local
+	// service's cache file (vertexCacheReader); nil while the feature is off.
+	Vertex []VertexSpend
 }
 
 // formatTokens renders a token count compactly: 0 → "-", under 1k as
@@ -2131,7 +2141,7 @@ func groupFilterIndicator(filter groupFilter) string {
 	return b.String()
 }
 
-func renderHeader(w io.Writer, sections []section, mode string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, cols int, filter groupFilter, groupSort bool, query, fleetBadge string) {
+func renderHeader(w io.Writer, sections []section, mode string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, vertex []VertexSpend, cols int, filter groupFilter, groupSort bool, query, fleetBadge string) {
 	live, busy := 0, 0
 	for _, sec := range sections {
 		for _, s := range sec.rows {
@@ -2169,7 +2179,7 @@ func renderHeader(w io.Writer, sections []section, mode string, accounts []accou
 		ansiBold, time.Now().Format("15:04:05"),
 		plural(live, "session"), busyStr,
 		filterStr, ansiReset, dim("["+mode+"]"))
-	writeUsageHeader(w, accounts, codexAccounts, grokAccounts, cols)
+	writeUsageHeader(w, accounts, codexAccounts, grokAccounts, vertex, cols)
 	fmt.Fprintln(w)
 }
 
@@ -2244,15 +2254,20 @@ func BuildTableFrame(viewMode string, local LocalHost, remotes []RemoteResult, s
 	accounts := dedupeAccounts(localAU, localKnown, remotes)
 	codexAccounts := dedupeCodexAccounts(localCodex, remotes)
 	grokAccounts := dedupeGrokAccounts(localGrok, localKnownGrok, remotes)
+	var localVertex []VertexSpend
+	if localUsage != nil {
+		localVertex = localUsage.Vertex
+	}
+	vertex := dedupeVertexSpend(localVertex, remotes)
 	w := &frameWriter{}
 	var overflowing bool
 	switch viewMode {
 	case "2":
-		overflowing = renderAllMinimal(w, sections, sel, accounts, codexAccounts, grokAccounts, cols, step, sortMode, gv)
+		overflowing = renderAllMinimal(w, sections, sel, accounts, codexAccounts, grokAccounts, vertex, cols, step, sortMode, gv)
 	case "3":
-		overflowing = renderAllIntermediate(w, sections, sel, accounts, codexAccounts, grokAccounts, cols, step, sortMode, gv)
+		overflowing = renderAllIntermediate(w, sections, sel, accounts, codexAccounts, grokAccounts, vertex, cols, step, sortMode, gv)
 	default:
-		overflowing = renderAllFull(w, sections, sel, accounts, codexAccounts, grokAccounts, cols, step, sortMode, gv)
+		overflowing = renderAllFull(w, sections, sel, accounts, codexAccounts, grokAccounts, vertex, cols, step, sortMode, gv)
 	}
 	return tableFrame{
 		lines:       strings.Split(w.buf.String(), "\n"),
@@ -2453,7 +2468,7 @@ func rowIndent(gv groupView) string {
 	return strings.Repeat("  ", n)
 }
 
-func renderAllFull(w *frameWriter, sections []section, sel string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, cols, step int, sortMode string, gv groupView) (overflowing bool) {
+func renderAllFull(w *frameWriter, sections []section, sel string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, vertex []VertexSpend, cols, step int, sortMode string, gv groupView) (overflowing bool) {
 	now := time.Now()
 	nameWidth := sectionNameWidth(sections)
 
@@ -2486,7 +2501,7 @@ func renderAllFull(w *frameWriter, sections []section, sel string, accounts []ac
 	}
 	nameW = min(nameW, maxNameCellWidth)
 
-	renderHeader(w, sections, "full", accounts, codexAccounts, grokAccounts, cols, gv.filter, gv.groupSort, gv.query, gv.fleetBadge)
+	renderHeader(w, sections, "full", accounts, codexAccounts, grokAccounts, vertex, cols, gv.filter, gv.groupSort, gv.query, gv.fleetBadge)
 
 	buildHdr := func() string {
 		return fmt.Sprintf(
@@ -2581,7 +2596,7 @@ func renderAllFull(w *frameWriter, sections []section, sel string, accounts []ac
 // Intermediate view — full's columns minus TMUX, VER, SID, plus TOK.
 // ============================================================================
 
-func renderAllIntermediate(w *frameWriter, sections []section, sel string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, cols, step int, sortMode string, gv groupView) (overflowing bool) {
+func renderAllIntermediate(w *frameWriter, sections []section, sel string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, vertex []VertexSpend, cols, step int, sortMode string, gv groupView) (overflowing bool) {
 	now := time.Now()
 	nameWidth := sectionNameWidth(sections)
 
@@ -2606,7 +2621,7 @@ func renderAllIntermediate(w *frameWriter, sections []section, sel string, accou
 		statusW = max(statusW, len(r.statusStr))
 	}
 
-	renderHeader(w, sections, "intermediate", accounts, codexAccounts, grokAccounts, cols, gv.filter, gv.groupSort, gv.query, gv.fleetBadge)
+	renderHeader(w, sections, "intermediate", accounts, codexAccounts, grokAccounts, vertex, cols, gv.filter, gv.groupSort, gv.query, gv.fleetBadge)
 
 	buildHdr := func() string {
 		return fmt.Sprintf(
@@ -2720,7 +2735,7 @@ func deriveMinimal(s Session, now time.Time) drowMinimal {
 	}
 }
 
-func renderAllMinimal(w *frameWriter, sections []section, sel string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, cols, step int, sortMode string, gv groupView) (overflowing bool) {
+func renderAllMinimal(w *frameWriter, sections []section, sel string, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, vertex []VertexSpend, cols, step int, sortMode string, gv groupView) (overflowing bool) {
 	now := time.Now()
 	nameWidth := sectionNameWidth(sections)
 
@@ -2744,7 +2759,7 @@ func renderAllMinimal(w *frameWriter, sections []section, sel string, accounts [
 		nameW = max(nameW, nameCellTextWidth(r.display, r.badgeStr))
 	}
 
-	renderHeader(w, sections, "minimal", accounts, codexAccounts, grokAccounts, cols, gv.filter, gv.groupSort, gv.query, gv.fleetBadge)
+	renderHeader(w, sections, "minimal", accounts, codexAccounts, grokAccounts, vertex, cols, gv.filter, gv.groupSort, gv.query, gv.fleetBadge)
 
 	buildHdr := func() string {
 		return fmt.Sprintf(

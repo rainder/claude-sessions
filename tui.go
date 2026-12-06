@@ -169,6 +169,8 @@ func RunTUI(interval time.Duration) error {
 
 	grokUsageHub := NewGrokUsageHub()
 	defer grokUsageHub.Shutdown()
+	// This host's Vertex spend: the local service's cache file, never a fetch.
+	localVertex := &vertexCacheReader{}
 
 	// Every account this machine holds a claude-switch credential snapshot for,
 	// polled the same way but read-only from the snapshot files — the live
@@ -508,6 +510,7 @@ func RunTUI(interval time.Duration) error {
 			Grok:              grokUsageHub.Snapshot(),
 			KnownAccounts:     derefKnownAccounts(knownAccountsHub.Snapshot()),
 			KnownGrokAccounts: derefKnownGrokAccounts(knownGrokAccountsHub.Snapshot()),
+			Vertex:            localVertex.get(time.Now()),
 		}, cols, 0, sortMode, groupView{groups: groups, filter: groupFilterState, query: textFilter.effectiveQuery(), hideDisabled: hideDisabled, groupSort: groupSortOn, fleetBadge: fleetBadgeText(fleetBadgeHub.Snapshot())})
 		toastActive := rows > 0 && time.Now().Before(toastUntil)
 		viewRows := rows

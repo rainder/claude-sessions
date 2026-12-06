@@ -751,7 +751,8 @@ func usageCreditsAmount(c *usageCreditsNumbers) string {
 }
 
 // renderUsageNumbers prints one row per window: TOOL ACCOUNT WINDOW PCT
-// RESETS FETCHED STALE. An account with no numbers still gets one row.
+// RESETS FETCHED STALE. An account with no numbers still gets one row. A
+// Vertex row's RESETS cell holds its amount, then the reset.
 func renderUsageNumbers(w io.Writer, resp usageNumbersResponse, now time.Time) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "TOOL\tACCOUNT\tWINDOW\tPCT\tRESETS\tFETCHED\tSTALE")
@@ -810,6 +811,14 @@ func renderUsageNumbers(w io.Writer, resp usageNumbersResponse, now time.Time) {
 				row(p.tool, e.Account, "-", "-", "-", fetched, stale)
 			}
 		}
+	}
+	for _, v := range resp.Vertex {
+		fetched := "-"
+		if vertexHasNumbers(v) {
+			fetched = usageFetchedCell(&v.FetchedAt, now)
+		}
+		pct, amount := vertexTableCells(v, now)
+		row("vertex", v.Project, "month", pct, amount, fetched, usageStaleCell(v.Stale, false, v.Reason))
 	}
 	_ = tw.Flush()
 }

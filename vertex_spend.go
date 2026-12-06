@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata" // America/Los_Angeles on hosts without a zoneinfo database
+	"unicode/utf8"
 )
 
 // Vertex Claude spend: month-to-date Claude cost on a Vertex AI project,
@@ -238,4 +240,128 @@ func vertexPct(spent, budget float64) float64 {
 		return 0
 	}
 	return spent / budget * 100
+}
+
+// vertexUSD is a dollar amount with cents and thousands separators:
+// 1234.5 → "$1,234.50".
+func vertexUSD(v float64) string {
+	cents := int64(math.Round(v * 100))
+	sign := ""
+	if cents < 0 {
+		sign, cents = "-", -cents
+	}
+	return fmt.Sprintf("%s$%s.%02d", sign, moneyGrouped(float64(cents/100), 0), cents%100)
+}
+
+// vertexHasNumbers reports whether a row carries a $ figure: a row with only
+// a Reason (no good fetch this billing month) has none.
+func vertexHasNumbers(v VertexSpend) bool { return !v.FetchedAt.IsZero() }
+
+// vertexColor is the SGR code for a budget percent: amber from 80%, red from
+// 100% (over budget).
+func vertexColor(pct float64) string {
+	switch {
+	case pct >= 100:
+		return "1;31"
+	case pct >= 80:
+		return "33"
+	}
+	return ""
+}
+
+// vertexHeaderText is the TUI header's text for one row, after its "vx"
+// label: "$412/$1,000 41%" (the percent coloured), "$412" without a budget,
+// "?" with no numbers; a dim "stale" follows carried numbers.
+func vertexHeaderText(v VertexSpend) string {
+	if !vertexHasNumbers(v) {
+		return "?"
+	}
+	text := "$" + moneyGrouped(v.SpentUSD*100, 2)
+	if v.BudgetUSD > 0 {
+		text += "/$" + moneyGrouped(v.BudgetUSD*100, 2) + " " + colorize(vertexColor(v.Pct), fmt.Sprintf("%.0f%%", v.Pct))
+	}
+	if v.Stale {
+		text += " " + dim(usageStaleText)
+	}
+	return text
+}
+
+// dedupeVertexSpend is the header's Vertex rows: this host's first, then
+// each remote's in config order, one per project (Monitoring counts tokens
+// per project, so two hosts on one project report the same spend); the
+// newest reading of a project wins, in its first slot.
+func dedupeVertexSpend(local []VertexSpend, remotes []RemoteResult) []VertexSpend {
+	var out []VertexSpend
+	at := map[string]int{}
+	add := func(v VertexSpend) {
+		if i, ok := at[v.Project]; ok {
+			if v.FetchedAt.After(out[i].FetchedAt) {
+				out[i] = v
+			}
+			return
+		}
+		at[v.Project] = len(out)
+		out = append(out, v)
+	}
+	for _, v := range local {
+		add(v)
+	}
+	for _, r := range remotes {
+		for _, v := range r.VertexSpend {
+			add(v)
+		}
+	}
+	return out
+}
+
+// writeVertexHeaderLines draws the header's vx lines after every other
+// usage line: the label ("vx", or "vx <project>" when several projects
+// show) padded to labelW (or to the widest vx label, when wider), then
+// vertexHeaderText. They take no part in the
+// other lines' fit search, so they never cost a Claude line room; a line that
+// does not fit whole in cols is dropped instead.
+func writeVertexHeaderLines(w io.Writer, rows []VertexSpend, labelW, cols int) {
+	labels := make([]string, len(rows))
+	for i, v := range rows {
+		labels[i] = "vx"
+		if len(rows) > 1 {
+			labels[i] += " " + strings.ReplaceAll(fleetDisplayText(v.Project), "\n", " ")
+		}
+		if n := utf8.RuneCountInString(labels[i]); n > labelW {
+			labelW = n
+		}
+	}
+	for i, v := range rows {
+		label := labels[i]
+		pad := labelW - utf8.RuneCountInString(label)
+		if pad < 0 {
+			pad = 0
+		}
+		line := usageLinePrefix(label+strings.Repeat(" ", pad)) + vertexHeaderText(v)
+		if cols > 0 && visualLen(line) > cols {
+			continue
+		}
+		fmt.Fprintln(w, line)
+	}
+}
+
+// vertexTableCells is `claude-sessions usage`'s row for one Vertex project:
+// pct (blank without a budget) and the amount-and-reset cell, "$412.30 /
+// $1,000.00 est" (+unpriced when a model or token type has no price) then
+// the reset.
+func vertexTableCells(v VertexSpend, now time.Time) (pct, amountResets string) {
+	resets := usageResetsCell(&v.ResetsAt, now)
+	if !vertexHasNumbers(v) {
+		return "-", "-  " + resets
+	}
+	amount := vertexUSD(v.SpentUSD)
+	if v.BudgetUSD > 0 {
+		amount += " / " + vertexUSD(v.BudgetUSD)
+		pct = fmt.Sprintf("%.0f%%", v.Pct)
+	}
+	amount += " est"
+	if len(v.Unpriced) > 0 {
+		amount += " +unpriced"
+	}
+	return pct, amount + "  " + resets
 }
