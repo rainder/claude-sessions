@@ -260,14 +260,62 @@ func TestFetchLocalServerSessionsFallsBackToDirectCollectionAfterBothEndpointsFa
 
 func resetLocalSessionsHost(t *testing.T) {
 	t.Helper()
-	localSessionsHost.Lock()
-	localSessionsHost.host = ""
-	localSessionsHost.Unlock()
-	t.Cleanup(func() {
+	reset := func() {
 		localSessionsHost.Lock()
 		localSessionsHost.host = ""
+		localSessionsHost.tailscaleSkipUntil = time.Time{}
 		localSessionsHost.Unlock()
+	}
+	reset()
+	prevNow := localSessionsNow
+	t.Cleanup(func() {
+		reset()
+		localSessionsNow = prevNow
 	})
+}
+
+// With no service on this host (loopback refuses), the Tailscale retry can
+// hang until the deadline: macOS drops a SYN to its own Tailscale address on a
+// closed port instead of refusing it. The TUI runs this fetch on its input
+// loop every refresh, so each miss froze the keys for the whole 750ms budget.
+// After a fresh Tailscale retry fails, later refreshes try loopback only
+// until the backoff ends, then try Tailscale again.
+func TestFetchLocalServerSessionsBacksOffTailscaleAfterFailure(t *testing.T) {
+	withListSessionsSeams(t)
+	stubListSessionsLoopback(t)
+	resetLocalSessionsHost(t)
+	now := time.Unix(1_000_000, 0)
+	localSessionsNow = func() time.Time { return now }
+	lookups := 0
+	listSessionsTailscaleIPv4 = func(context.Context) string { lookups++; return "100.64.0.5" }
+	var hosts []string
+	listSessionsAttempt = func(_ context.Context, srv ServerConfig) ([]byte, int, error) {
+		hosts = append(hosts, srv.Host)
+		if srv.Host == "127.0.0.1" {
+			return nil, 0, errors.New("connection refused")
+		}
+		return nil, 0, context.DeadlineExceeded
+	}
+
+	for i := 0; i < 3; i++ {
+		if _, err := fetchLocalServerSessions(); err == nil {
+			t.Fatalf("call %d succeeded with no service", i)
+		}
+		now = now.Add(2 * time.Second)
+	}
+	if want := []string{"127.0.0.1", "100.64.0.5", "127.0.0.1", "127.0.0.1"}; fmt.Sprint(hosts) != fmt.Sprint(want) {
+		t.Fatalf("hosts = %v, want %v (Tailscale skipped while backing off)", hosts, want)
+	}
+	if lookups != 1 {
+		t.Fatalf("tailscale lookups = %d, want 1", lookups)
+	}
+
+	now = now.Add(localTailscaleBackoff)
+	hosts = nil
+	_, _ = fetchLocalServerSessions()
+	if want := []string{"127.0.0.1", "100.64.0.5"}; fmt.Sprint(hosts) != fmt.Sprint(want) {
+		t.Fatalf("hosts after backoff = %v, want %v", hosts, want)
+	}
 }
 
 // A --bind tailscale service answers loopback 404 for /sessions. The TUI must

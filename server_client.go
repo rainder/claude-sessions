@@ -104,14 +104,26 @@ func fetchSessionsFromServer(
 // whose cold cost scan of every live transcript held the first frame for
 // seconds. The host that answered is remembered so later refreshes skip the
 // loopback miss and the `tailscale ip` exec; any failure forgets it.
+//
+// A fresh Tailscale retry that fails turns the Tailscale leg off for
+// localTailscaleBackoff: later refreshes try loopback only (a refusal there
+// costs about a millisecond, so a service that starts is still found at
+// once). This runs on the TUI's input loop, and with no service on this host
+// the retry can hang until the deadline (macOS drops a SYN to its own
+// Tailscale address on a closed port), freezing keys for 750ms each refresh.
 func fetchLocalServerSessions() ([]Session, error) {
+	now := localSessionsNow()
 	localSessionsHost.Lock()
 	start := localSessionsHost.host
+	tryTailscale := start != "" || !now.Before(localSessionsHost.tailscaleSkipUntil)
 	localSessionsHost.Unlock()
-	data, host, err := localServiceGetSessions(localServerTimeout, start)
+	data, host, err := localServiceGetSessions(localServerTimeout, start, tryTailscale)
 	localSessionsHost.Lock()
 	if err != nil {
 		localSessionsHost.host = ""
+		if start == "" && host != "" && host != localServerHost {
+			localSessionsHost.tailscaleSkipUntil = now.Add(localTailscaleBackoff)
+		}
 	} else {
 		localSessionsHost.host = host
 	}
@@ -126,13 +138,22 @@ func fetchLocalServerSessions() ([]Session, error) {
 // GET /sessions ("" = start at loopback).
 var localSessionsHost struct {
 	sync.Mutex
-	host string
+	host               string
+	tailscaleSkipUntil time.Time
 }
+
+// localTailscaleBackoff is how long the TUI skips the Tailscale leg after a
+// fresh retry there failed. localSessionsNow is the clock, a test seam.
+const localTailscaleBackoff = 5 * time.Minute
+
+var localSessionsNow = time.Now
 
 // localServiceGetSessions is one GET /sessions against this host's service
 // under tryLocalService's retry rule. start, when set, replaces loopback as
-// the first host tried. It returns the body and the host that answered.
-func localServiceGetSessions(timeout time.Duration, start string) ([]byte, string, error) {
+// the first host tried. tryTailscale false skips the Tailscale retry. It
+// returns the body and the host that answered, or on failure the host tried
+// last.
+func localServiceGetSessions(timeout time.Duration, start string, tryTailscale bool) ([]byte, string, error) {
 	srv, err := listSessionsServiceConfig()
 	if err != nil {
 		return nil, "", err
@@ -143,7 +164,11 @@ func localServiceGetSessions(timeout time.Duration, start string) ([]byte, strin
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var data []byte
-	used, _, err := tryLocalService(ctx, srv, listSessionsTailscaleIPv4,
+	tailscale := listSessionsTailscaleIPv4
+	if !tryTailscale {
+		tailscale = func(context.Context) string { return "" }
+	}
+	used, _, err := tryLocalService(ctx, srv, tailscale,
 		func(ctx context.Context, srv ServerConfig) (int, error) {
 			var status int
 			var err error
@@ -151,7 +176,7 @@ func localServiceGetSessions(timeout time.Duration, start string) ([]byte, strin
 			return status, err
 		})
 	if err != nil {
-		return nil, "", err
+		return nil, used.Host, err
 	}
 	return data, used.Host, nil
 }
@@ -250,7 +275,7 @@ func doListSessionsAttempt(ctx context.Context, srv ServerConfig) ([]byte, int, 
 // 401, 404 on both, timeout, 5xx, or a body that is not JSON). The caller
 // then lists this host without reading cost logs.
 func fetchListSessionsFromService() (sessions []Session, usage HostUsage, ok bool) {
-	data, _, err := localServiceGetSessions(listSessionsServerTimeout, "")
+	data, _, err := localServiceGetSessions(listSessionsServerTimeout, "", true)
 	if err != nil {
 		return nil, HostUsage{}, false
 	}
