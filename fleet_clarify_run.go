@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -230,6 +232,8 @@ func clarifyCuPath() string {
 func runClarifyFork(ctx context.Context, bin, cwd string, argv []string) (clarifyRunResult, error) {
 	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Dir = cwd
+	// Later entries win in exec, as settings.json env wins in claude.
+	cmd.Env = append(os.Environ(), clarifyProviderEnv(clarifyUserSettingsPath())...)
 	cmd.Stdin = nil
 	out := &cappedBuffer{max: clarifyOutputMax}
 	errBuf := &cappedBuffer{max: clarifyStderrMax}
@@ -275,4 +279,56 @@ func runClarifyFork(ctx context.Context, bin, cwd string, argv []string) (clarif
 	}
 	return clarifyRunResult{SessionID: j.SessionID, Text: j.Result, IsError: j.IsError, Denials: len(j.PermissionDenials),
 		APIError: j.APIError, APIStatus: j.APIStatus}, nil
+}
+
+// clarifyUserSettingsPath is claude's user settings file. A seam for tests.
+var clarifyUserSettingsPath = func() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "settings.json")
+}
+
+// clarifyProviderEnvPrefixes are the settings.json env keys a fork takes:
+// which API it bills to and which model ids it maps to (Vertex, Bedrock, an
+// API key, a base URL). Nothing else crosses.
+var clarifyProviderEnvPrefixes = []string{
+	"ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_SKIP_", "CLOUD_ML_", "VERTEX_REGION_", "AWS_", "GOOGLE_",
+}
+
+// clarifyProviderEnv is the provider part of the user settings' env block,
+// as KEY=VALUE pairs. The fork runs with --setting-sources "" (no user
+// hooks, MCP or permissions), which also drops that block: a host billed
+// through Vertex in settings.json would fork on the OAuth account instead
+// and hit its usage limit (2026-12-06). A missing or bad file is no env.
+func clarifyProviderEnv(path string) []string {
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var st struct {
+		Env map[string]json.RawMessage `json:"env"`
+	}
+	if json.Unmarshal(data, &st) != nil {
+		return nil
+	}
+	var out []string
+	for k, raw := range st.Env {
+		var v string
+		if json.Unmarshal(raw, &v) != nil || strings.ContainsRune(k, '=') || strings.ContainsRune(v, 0) {
+			continue
+		}
+		for _, p := range clarifyProviderEnvPrefixes {
+			if strings.HasPrefix(k, p) {
+				out = append(out, k+"="+v)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

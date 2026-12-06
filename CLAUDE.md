@@ -292,7 +292,11 @@ types into panes. Spec and plan: `docs/superpowers/`.
   another session; a malformed id is 400 `bad_target`. Both pins may apply.
 - **Clarify:** claude FLEET only. The fork is exec'd (no shell) with
   `--setting-sources ""`, a fixed tool list and a deny list, and never
-  resumes FLEET's own session id.
+  resumes FLEET's own session id. Only the provider keys of
+  `~/.claude/settings.json` `env` cross (`clarifyProviderEnv`: Vertex,
+  Bedrock, `ANTHROPIC_*`), or a Vertex-billed host forks on the OAuth
+  account. A fork that exits 1 with an `is_error` result is an answer
+  (usage limit, rate limit), not a crash to retry.
 - **Untrusted text:** state.json is LLM text built from ticket titles that
   strangers control. The TUI runs `fleetDisplayText` on every drawn string;
   the page builds DOM with `createElement` only (`fleet_page_test.go`
