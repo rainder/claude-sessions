@@ -426,6 +426,12 @@ status` prints them.
   as `vertex`, `/sessions` as `vertex_spend`; the TUI's local row reads
   the cache file (every 30 s at most), never fetches. Billed $ from a
   BigQuery billing export is the planned replacement.
+- **Claude provider** (claude_provider.go): `CLAUDE_CODE_USE_VERTEX` /
+  `_BEDROCK` truthy in settings.json env or the process env makes the host
+  `vertex` / `bedrock` (`claudeProvider`). `/usage` carries
+  `claude_provider(_project)`; the host heading draws `vertex <project>`
+  instead of the live account's email, and the auto-switch loop skips its
+  tick on that host (one log line per change).
 - The service and TUI must share one `TMPDIR` (hub-alive check). `service
   install` bakes it; re-run `install`, not only `restart`, after changes.
 - `writeUsageHeader`'s fit search never clips a label or marker while some
