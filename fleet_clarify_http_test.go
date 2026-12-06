@@ -343,6 +343,8 @@ func TestClarifyAskErrorTurn(t *testing.T) {
 		want  string
 	}{
 		{"is_error", []clarifyFake{{res: clarifyRunResult{SessionID: clarifyForkID, Text: "boom /secret/path", IsError: true}}}, 1, "the fork answered with an error"},
+		{"usage limit", []clarifyFake{{res: clarifyRunResult{SessionID: clarifyForkID, Text: "You've hit your weekly limit", IsError: true, APIError: "usage_limit_reached", APIStatus: 429}}}, 1, clarifyErrUsage},
+		{"rate limited", []clarifyFake{{res: clarifyRunResult{SessionID: clarifyForkID, Text: "slow down", IsError: true, APIStatus: 429}}}, 1, clarifyErrLimited},
 		{"timeout", []clarifyFake{{err: errClarifyTimeout}}, 1, "no answer within 5 minutes"},
 		{"mid-step", []clarifyFake{{err: errClarifyExit}, {err: errClarifyExit}}, 2, "FLEET is mid-step; ask again in a moment"},
 		{"bad output then other", []clarifyFake{{err: errClarifyBadOutput}, {err: context.Canceled}}, 2, "the fork failed; see the server log"},

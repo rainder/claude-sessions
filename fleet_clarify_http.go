@@ -26,6 +26,8 @@ const (
 	clarifyRetryDelayDefault = 5 * time.Second
 
 	clarifyErrIsError = "the fork answered with an error"
+	clarifyErrUsage   = "this host's Claude account hit its usage limit; switch accounts, then ask again"
+	clarifyErrLimited = "Claude is rate limiting this host; ask again later"
 	clarifyErrTimeout = "no answer within 5 minutes"
 	clarifyErrMidStep = "FLEET is mid-step; ask again in a moment"
 	clarifyErrFailed  = "the fork failed; see the server log"
@@ -332,8 +334,8 @@ func (s *server) clarifyWork(ctx context.Context, cancel context.CancelFunc, car
 	var d *clarifyDraft
 	switch {
 	case err == nil && res.IsError:
-		fmt.Fprintf(os.Stderr, "clarify: card %s: the fork answered is_error\n", cardID)
-		t = turn(clarifyRoleError, clarifyErrIsError)
+		fmt.Fprintf(os.Stderr, "clarify: card %s: the fork answered is_error (api_error %q, status %d)\n", cardID, res.APIError, res.APIStatus)
+		t = turn(clarifyRoleError, clarifyIsErrorText(res))
 	case err == nil && kind == clarifyKindDraft:
 		text := truncBytesHead(strings.TrimSpace(res.Text), clarifyAnswerMax)
 		if text == "" {
@@ -364,4 +366,17 @@ func (s *server) clarifyWork(ctx context.Context, cancel context.CancelFunc, car
 		forkID = ""
 	}
 	s.fleet.clarify.finish(cardID, token, forkID, t, d, s.fleetNow())
+}
+
+// clarifyIsErrorText is the turn for an is_error fork result. The result
+// text itself is never shown (it can hold paths); a usage limit or a rate
+// limit gets a fixed message that says what to do.
+func clarifyIsErrorText(res clarifyRunResult) string {
+	switch {
+	case res.APIError == "usage_limit_reached":
+		return clarifyErrUsage
+	case res.APIStatus == http.StatusTooManyRequests:
+		return clarifyErrLimited
+	}
+	return clarifyErrIsError
 }

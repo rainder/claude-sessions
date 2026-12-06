@@ -190,6 +190,11 @@ type clarifyRunResult struct {
 	Text      string
 	IsError   bool
 	Denials   int
+	// APIError and APIStatus are the CLI's api_error and api_error_status
+	// on an is_error result ("usage_limit_reached", 429). The turn shown to
+	// Andy maps them to a fixed message; the raw result text is never shown.
+	APIError  string
+	APIStatus int
 }
 
 // clarifyClaudeBin is the claude binary on PATH, "" when there is none.
@@ -243,21 +248,31 @@ func runClarifyFork(ctx context.Context, bin, cwd string, argv []string) (clarif
 		}
 		return clarifyRunResult{}, cerr
 	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "clarify: fork failed: %v\n", err)
-		return clarifyRunResult{}, errClarifyExit
-	}
-	if out.over {
-		return clarifyRunResult{}, errClarifyBadOutput
-	}
 	var j struct {
+		Type              string            `json:"type"`
 		SessionID         string            `json:"session_id"`
 		Result            string            `json:"result"`
 		IsError           bool              `json:"is_error"`
 		PermissionDenials []json.RawMessage `json:"permission_denials"`
+		APIError          string            `json:"api_error"`
+		APIStatus         int               `json:"api_error_status"`
 	}
-	if err := json.Unmarshal(out.buf.Bytes(), &j); err != nil {
+	parsed := !out.over && json.Unmarshal(out.buf.Bytes(), &j) == nil
+	if err != nil {
+		// claude -p exits 1 on an is_error result (a usage limit, an API
+		// error) but still prints the result. That is an answer, not a
+		// crash: a retry would fail the same way and the turn would blame
+		// FLEET being mid-step.
+		if parsed && j.Type == "result" && j.IsError {
+			fmt.Fprintf(os.Stderr, "clarify: fork exited %v with an is_error result (api_error %q, status %d)\n", err, j.APIError, j.APIStatus)
+		} else {
+			fmt.Fprintf(os.Stderr, "clarify: fork failed: %v\n", err)
+			return clarifyRunResult{}, errClarifyExit
+		}
+	}
+	if !parsed {
 		return clarifyRunResult{}, errClarifyBadOutput
 	}
-	return clarifyRunResult{SessionID: j.SessionID, Text: j.Result, IsError: j.IsError, Denials: len(j.PermissionDenials)}, nil
+	return clarifyRunResult{SessionID: j.SessionID, Text: j.Result, IsError: j.IsError, Denials: len(j.PermissionDenials),
+		APIError: j.APIError, APIStatus: j.APIStatus}, nil
 }

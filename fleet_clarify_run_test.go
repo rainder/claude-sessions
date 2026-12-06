@@ -164,6 +164,15 @@ func TestClarifyRunFailureModes(t *testing.T) {
 	if err != nil || !r.IsError {
 		t.Fatalf("is_error: r=%+v err=%v", r, err)
 	}
+	// claude -p exits 1 on an is_error result but still prints it.
+	r, err = runClarifyFork(ctx, writeClarifyScript(t, `echo '{"type":"result","session_id":"f2","is_error":true,"result":"limit","api_error":"usage_limit_reached","api_error_status":429}'; exit 1`), dir, nil)
+	if err != nil || !r.IsError || r.APIError != "usage_limit_reached" || r.APIStatus != 429 || r.SessionID != "f2" {
+		t.Fatalf("exit 1 with is_error result: r=%+v err=%v", r, err)
+	}
+	// A non-zero exit with a result that is not an error stays a failure.
+	if _, err := runClarifyFork(ctx, writeClarifyScript(t, `echo '{"type":"result","is_error":false,"result":"hi"}'; exit 1`), dir, nil); !errors.Is(err, errClarifyExit) {
+		t.Fatalf("exit 1 with ok result: err = %v", err)
+	}
 
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
 	bin := writeClarifyScript(t, "sleep 30 &\necho $! > "+pidFile+"\nwait")
