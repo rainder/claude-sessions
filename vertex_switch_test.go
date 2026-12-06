@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // isolatedClaudePath is TestMain's default for the settings.json and
@@ -261,4 +264,330 @@ func TestReadVertexSnapshotFiltersAndRequiresFlag(t *testing.T) {
 			t.Errorf("%s: err = %v, want errNoVertexSnapshot", bad, err)
 		}
 	}
+}
+
+// vertexEnvJSON is the Vertex part of a settings.json env block in the
+// tests below.
+const vertexEnvJSON = `"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "trecs-x",
+    "CLOUD_ML_REGION": "global", "ANTHROPIC_MODEL": "claude-opus-4@20250514",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5@20251001", "VERTEX_REGION_CLAUDE_HAIKU": "us-east5"`
+
+// vertexFixture is an account fixture whose settings.json holds settings
+// (written as-is, "" = none). The gcloud check fails the test unless a test
+// stubs it.
+func vertexFixture(t *testing.T, settings string) (*accountFixture, string) {
+	t.Helper()
+	f := newAccountFixture(t)
+	path := filepath.Join(f.home, ".claude", "settings.json")
+	if settings != "" {
+		if err := os.WriteFile(path, []byte(settings), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stubGcloudReady(t, func() error {
+		t.Error("gcloud readiness check ran")
+		return nil
+	})
+	return f, path
+}
+
+func stubGcloudReady(t *testing.T, fn func() error) {
+	t.Helper()
+	prev := vertexGcloudReady
+	vertexGcloudReady = func(context.Context) error { return fn() }
+	t.Cleanup(func() { vertexGcloudReady = prev })
+}
+
+func writeVertexSnapshotFixture(t *testing.T) {
+	t.Helper()
+	if err := writeVertexSnapshot(map[string]string{
+		"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "trecs-x", "ANTHROPIC_MODEL": "claude-opus-4@20250514",
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSwitchToVertexRestoresSnapshot(t *testing.T) {
+	f, path := vertexFixture(t, `{"model": "opus", "env": {"KEEP": "1"}}`)
+	f.snapshot("work", "tok-work", "andy@work.example")
+	f.setLive("tok-work")
+	f.setIdentity("andy@work.example")
+	writeVertexSnapshotFixture(t)
+	gcloud := 0
+	stubGcloudReady(t, func() error { gcloud++; return nil })
+	identityBefore, _ := os.ReadFile(identityCachePath(f.home))
+
+	label, warnings, err := switchAccount(claudeProviderVertex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if label != "trecs-x" || len(warnings) != 0 || gcloud != 1 {
+		t.Fatalf("label %q warnings %v gcloud %d", label, warnings, gcloud)
+	}
+	env := readSettingsEnvRaw(t, path)
+	if string(env["CLAUDE_CODE_USE_VERTEX"]) != `"1"` || string(env["ANTHROPIC_MODEL"]) != `"claude-opus-4@20250514"` || string(env["KEEP"]) != `"1"` {
+		t.Fatalf("env = %v", env)
+	}
+	if p, proj := claudeProvider(); p != claudeProviderVertex || proj != "trecs-x" {
+		t.Fatalf("claudeProvider = %q %q", p, proj)
+	}
+	if f.live() != credBlob("tok-work") {
+		t.Fatal("a switch to Vertex touched the OAuth credential")
+	}
+	if after, _ := os.ReadFile(identityCachePath(f.home)); string(after) != string(identityBefore) {
+		t.Fatal("a switch to Vertex touched ~/.claude.json")
+	}
+}
+
+func TestSwitchToVertexRefusals(t *testing.T) {
+	cases := []struct {
+		name    string
+		setup   func(t *testing.T, f *accountFixture)
+		gcloud  func() error
+		wantErr error
+		wantSub string
+	}{
+		{
+			name:    "no snapshot",
+			wantErr: errNoVertexSnapshot,
+		},
+		{
+			name:    "gcloud not ready",
+			setup:   func(t *testing.T, f *accountFixture) { writeVertexSnapshotFixture(t) },
+			gcloud:  func() error { return errors.New("exit status 1") },
+			wantErr: errGcloudNotReady,
+			wantSub: "gcloud auth application-default login",
+		},
+		{
+			name: "pending marker",
+			setup: func(t *testing.T, f *accountFixture) {
+				writeVertexSnapshotFixture(t)
+				writePendingSwitchMarker(f.home, "work")
+			},
+			wantSub: "did not finish",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, _ := vertexFixture(t, `{"env": {"KEEP": "1"}}`)
+			f.setLive("tok-work")
+			if c.setup != nil {
+				c.setup(t, f)
+			}
+			if c.gcloud != nil {
+				stubGcloudReady(t, c.gcloud)
+			}
+			before := treeState(t, f.home)
+			_, _, err := switchAccount(claudeProviderVertex)
+			if err == nil {
+				t.Fatal("switch to Vertex succeeded")
+			}
+			if c.wantErr != nil && !errors.Is(err, c.wantErr) {
+				t.Fatalf("err = %v, want %v", err, c.wantErr)
+			}
+			if c.wantSub != "" && !strings.Contains(err.Error(), c.wantSub) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.wantSub)
+			}
+			assertTreeUnchanged(t, f.home, before)
+		})
+	}
+}
+
+func TestSwitchToVertexAlreadyOnVertexIsNoOp(t *testing.T) {
+	f, _ := vertexFixture(t, `{"env": {`+vertexEnvJSON+`}}`)
+	f.setLive("tok-work")
+	before := treeState(t, f.home)
+	label, _, err := switchAccount(claudeProviderVertex)
+	if err != nil || label != "trecs-x" {
+		t.Fatalf("label %q err %v", label, err)
+	}
+	assertTreeUnchanged(t, f.home, before)
+}
+
+func TestSwitchToVertexWarnsAboutRunningSessions(t *testing.T) {
+	f, _ := vertexFixture(t, `{}`)
+	f.setLive("tok-work")
+	writeVertexSnapshotFixture(t)
+	stubGcloudReady(t, func() error { return nil })
+	stubSwitchSessions(t, []Session{{PID: 12}, {PID: 11}}, nil)
+	_, warnings, err := switchAccount(claudeProviderVertex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "pid 11, 12") || !strings.Contains(warnings[0], "Vertex") {
+		t.Fatalf("warnings = %v", warnings)
+	}
+}
+
+func TestSwitchAccountLeavesVertexForLiveAccount(t *testing.T) {
+	f, path := vertexFixture(t, `{"model": "opus", "env": {"KEEP": "1", "ANTHROPIC_API_KEY": "x", `+vertexEnvJSON+`}}`)
+	f.snapshot("work", "tok-work", "andy@work.example")
+	f.setLive("tok-work-refreshed")
+	f.setIdentity("andy@work.example")
+
+	email, _, err := switchAccount("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if email != "andy@work.example" {
+		t.Fatalf("email = %q", email)
+	}
+	env := readSettingsEnvRaw(t, path)
+	for k := range env {
+		if vertexProviderEnvKey(k) {
+			t.Errorf("%s still in settings.json", k)
+		}
+	}
+	if string(env["KEEP"]) != `"1"` || string(env["ANTHROPIC_API_KEY"]) != `"x"` {
+		t.Fatalf("non-Vertex keys lost: %v", env)
+	}
+	if p, _ := claudeProvider(); p != "" {
+		t.Fatalf("provider = %q after leaving Vertex", p)
+	}
+	snap, err := readVertexSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "trecs-x", "CLOUD_ML_REGION": "global",
+		"ANTHROPIC_MODEL": "claude-opus-4@20250514", "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5@20251001",
+		"VERTEX_REGION_CLAUDE_HAIKU": "us-east5",
+	}
+	if len(snap) != len(want) {
+		t.Fatalf("snapshot = %v", snap)
+	}
+	for k, v := range want {
+		if snap[k] != v {
+			t.Errorf("snapshot[%s] = %q, want %q", k, snap[k], v)
+		}
+	}
+	// The account was already live: the credential is untouched.
+	if f.live() != credBlob("tok-work-refreshed") {
+		t.Fatal("leaving Vertex for the live account rewrote the credential")
+	}
+
+	// And back: the snapshot it just wrote puts the host on Vertex again.
+	stubGcloudReady(t, func() error { return nil })
+	if _, _, err := switchAccount(claudeProviderVertex); err != nil {
+		t.Fatal(err)
+	}
+	env = readSettingsEnvRaw(t, path)
+	if string(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"]) != `"claude-haiku-4-5@20251001"` || string(env["KEEP"]) != `"1"` {
+		t.Fatalf("round trip env = %v", env)
+	}
+}
+
+func TestSwitchAccountLeavesVertexForOtherAccount(t *testing.T) {
+	f, path := vertexFixture(t, `{"env": {`+vertexEnvJSON+`}}`)
+	f.snapshot("work", "tok-work", "andy@work.example")
+	f.snapshot("home", "tok-home", "andy@home.example")
+	f.setLive("tok-work")
+	f.setIdentity("andy@work.example")
+
+	email, _, err := switchAccount("home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if email != "andy@home.example" {
+		t.Fatalf("email = %q", email)
+	}
+	if len(readSettingsEnvRaw(t, path)) != 0 {
+		t.Fatal("Vertex keys left in settings.json")
+	}
+	if !strings.Contains(f.live(), "refresh-tok-home") {
+		t.Fatalf("live credential = %q, want home's", f.live())
+	}
+}
+
+// TestSwitchAccountLeavingVertexRollsBack: the account switch fails after the
+// Vertex keys were removed, so they are put back and the host stays on Vertex.
+func TestSwitchAccountLeavingVertexRollsBack(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(f *accountFixture)
+	}{
+		{"credential validation", func(f *accountFixture) {
+			f.setSnapshotCred("home", credBlobAt("tok-home", time.Time{}, time.Now().Add(-time.Hour)))
+		}},
+		{"snapshot rotation", func(f *accountFixture) {
+			stubOAuthRefresh(f.t, func(string, []string) (*oauthTokenResponse, error) {
+				return nil, &oauthRefreshError{Status: 400, Code: "invalid_grant"}
+			})
+		}},
+		{"credential write", func(f *accountFixture) {
+			if runtime.GOOS != "darwin" {
+				f.t.Skip("the live credential goes through the keychain seam on darwin only")
+			}
+			prev := keychainWrite
+			keychainWrite = func([]byte) error { return errors.New("keychain write: exit status 1") }
+			f.t.Cleanup(func() { keychainWrite = prev })
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			settings := `{"model": "opus", "env": {"KEEP": "1", ` + vertexEnvJSON + `}}`
+			f, path := vertexFixture(t, settings)
+			f.snapshot("work", "tok-work", "andy@work.example")
+			f.snapshot("home", "tok-home", "andy@home.example")
+			f.setLive("tok-work")
+			f.setIdentity("andy@work.example")
+			c.setup(f)
+			envBefore := readSettingsEnvRaw(t, path)
+
+			_, _, err := switchAccount("home")
+			if err == nil {
+				t.Fatal("switch succeeded")
+			}
+			if !strings.Contains(err.Error(), "stays on Vertex") {
+				t.Fatalf("err = %v, want it to say the host stays on Vertex", err)
+			}
+			envAfter := readSettingsEnvRaw(t, path)
+			if len(envAfter) != len(envBefore) {
+				t.Fatalf("env after rollback = %v, want %v", envAfter, envBefore)
+			}
+			for k, v := range envBefore {
+				if string(envAfter[k]) != string(v) {
+					t.Errorf("env[%s] = %s, want %s", k, envAfter[k], v)
+				}
+			}
+			if string(readSettingsTop(t, path)["model"]) != `"opus"` {
+				t.Fatal("model lost")
+			}
+			if p, _ := claudeProvider(); p != claudeProviderVertex {
+				t.Fatalf("provider = %q after rollback", p)
+			}
+		})
+	}
+}
+
+// TestSwitchAccountLeavingVertexValidatesFirst: a switch refused by a check
+// that comes before any write leaves settings.json and the snapshot alone.
+func TestSwitchAccountLeavingVertexValidatesFirst(t *testing.T) {
+	for _, target := range []string{"nope", "home"} {
+		t.Run(target, func(t *testing.T) {
+			f, _ := vertexFixture(t, `{"env": {`+vertexEnvJSON+`}}`)
+			f.snapshot("work", "tok-work", "andy@work.example")
+			f.snapshot("home", "tok-home", "andy@home.example")
+			f.setLive("tok-work")
+			f.setIdentity("andy@work.example")
+			writePendingSwitchMarker(f.home, "work")
+			before := treeState(t, f.home)
+			if _, _, err := switchAccount(target); err == nil {
+				t.Fatal("switch succeeded")
+			}
+			assertTreeUnchanged(t, f.home, before)
+		})
+	}
+}
+
+func TestSaveAccountSnapshotRefusesVertex(t *testing.T) {
+	f := newAccountFixture(t)
+	f.setLive("tok-work")
+	f.setIdentity("andy@work.example")
+	before := treeState(t, f.home)
+	err := saveAccountSnapshot(claudeProviderVertex, true)
+	if err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("err = %v, want a reserved-name refusal", err)
+	}
+	assertTreeUnchanged(t, f.home, before)
 }

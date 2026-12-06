@@ -360,24 +360,69 @@ func switchAccount(name string) (string, []string, error) {
 // switchAccountLocked is switchAccount's body, already holding the lock. Split
 // out so the lock scope is obvious and so tests can exercise the steps without
 // re-entering the lock.
+//
+// The reserved name vertex switches the host to Vertex instead
+// (switchToVertexLocked). Any other name, on a host billed through Vertex in
+// settings.json, leaves Vertex inside this same lock: every validation that
+// comes before a write (prepareAccountSwitch) runs first, then the Vertex env
+// keys are saved and removed (leaveVertexLocked), then the rest of the normal
+// switch runs (a no-op when name is already the live account). If that rest
+// fails, the removed keys are put back and the error is reported. One lock
+// for all of it: flock is per fd, so a nested withAccountLock would deadlock.
 func switchAccountLocked(name string) (string, []string, error) {
-	home, err := os.UserHomeDir()
+	if name == claudeProviderVertex {
+		return switchToVertexLocked()
+	}
+	plan, err := prepareAccountSwitch(name)
 	if err != nil {
 		return "", nil, err
+	}
+	restore, err := leaveVertexLocked()
+	if err != nil {
+		return "", nil, err
+	}
+	email, warnings, err := plan.apply()
+	if err != nil && restore != nil {
+		if rerr := restore(); rerr != nil {
+			err = fmt.Errorf("%w; putting the Vertex settings back into settings.json also failed: %v "+
+				"(they are saved in %s; 'claude-sessions account claude switch vertex' restores them)", err, rerr, vertexSnapshotFile)
+		} else {
+			err = fmt.Errorf("%w (this host stays on Vertex: its settings were put back)", err)
+		}
+	}
+	return email, warnings, err
+}
+
+// accountSwitchPlan is what prepareAccountSwitch validated: the target name
+// and its parsed identity snapshot, carried to apply so what was checked is
+// what gets patched.
+type accountSwitchPlan struct {
+	home      string
+	name      string
+	snapshot  map[string]json.RawMessage
+	snapEmail string
+}
+
+// prepareAccountSwitch is switchAccountLocked's steps 1 to 1.6: every check
+// that runs before anything is written. It reads but never writes.
+func prepareAccountSwitch(name string) (*accountSwitchPlan, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
 	}
 	// 1. Validate. Nothing below this point runs for an unknown name, and the
 	// name is always one the directory listing produced — never a client string
 	// interpolated into a path.
 	names, err := snapshotAccountNames()
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	if !containsAccountName(names, name) {
 		known := "none"
 		if len(names) > 0 {
 			known = strings.Join(names, ", ")
 		}
-		return "", nil, fmt.Errorf("%w for %q (known: %s)", errUnknownAccount, name, known)
+		return nil, fmt.Errorf("%w for %q (known: %s)", errUnknownAccount, name, known)
 	}
 
 	// 1.5. Require an identity snapshot before touching anything else. A
@@ -393,13 +438,13 @@ func switchAccountLocked(name string) (string, []string, error) {
 	identity, err := os.ReadFile(snapshotAccountPath(home, name))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", nil, fmt.Errorf("snapshot %q has no identity snapshot — run 'claude-sessions account claude save %s' while logged into it first", name, name)
+			return nil, fmt.Errorf("snapshot %q has no identity snapshot — run 'claude-sessions account claude save %s' while logged into it first", name, name)
 		}
-		return "", nil, fmt.Errorf("read identity snapshot %q: %w", name, err)
+		return nil, fmt.Errorf("read identity snapshot %q: %w", name, err)
 	}
 	var snapshot map[string]json.RawMessage
 	if err := json.Unmarshal(identity, &snapshot); err != nil {
-		return "", nil, fmt.Errorf("parse identity snapshot %q: %w", name, err)
+		return nil, fmt.Errorf("parse identity snapshot %q: %w", name, err)
 	}
 	// A file existing and parsing isn't enough on its own: identitySlice
 	// writes an explicit JSON null for any key ~/.claude.json didn't have at
@@ -423,7 +468,7 @@ func switchAccountLocked(name string) (string, []string, error) {
 	// file) writer could otherwise exploit between two separate reads.
 	snapEmail := strings.TrimSpace(identitySnapshotEmail(snapshot))
 	if snapEmail == "" {
-		return "", nil, fmt.Errorf("snapshot %q's identity snapshot has no email — run 'claude-sessions account claude save %s' while logged into it first", name, name)
+		return nil, fmt.Errorf("snapshot %q's identity snapshot has no email — run 'claude-sessions account claude save %s' while logged into it first", name, name)
 	}
 
 	// 1.6. Refuse if a previous switch was interrupted mid-flight (killed
@@ -438,13 +483,16 @@ func switchAccountLocked(name string) (string, []string, error) {
 	// the wrong snapshot's name, corrupting it. Refusing until a human
 	// confirms which account is actually live converts that silent corruption
 	// into a loud, safe stop.
-	if pending := readPendingSwitchMarker(home); pending != "" {
-		return "", nil, fmt.Errorf("a previous switch to %q did not finish (process interrupted?) — "+
-			"run '/login' in Claude Code to confirm the live account and refresh its identity, then "+
-			"'claude-sessions account claude save <that account's name>' to resync its snapshot and clear this warning "+
-			"(save always clears it, since capturing what's live is exactly the confirmation this is waiting for); "+
-			"or remove %s directly if you're certain nothing needs correcting", pending, pendingSwitchMarkerPath(home))
+	if err := pendingSwitchRefusal(home); err != nil {
+		return nil, err
 	}
+	return &accountSwitchPlan{home: home, name: name, snapshot: snapshot, snapEmail: snapEmail}, nil
+}
+
+// apply is switchAccountLocked's steps 2 to 7, on a plan
+// prepareAccountSwitch validated.
+func (p *accountSwitchPlan) apply() (string, []string, error) {
+	home, name, snapshot, snapEmail := p.home, p.name, p.snapshot, p.snapEmail
 
 	// 2. Already there: a true no-op. Not "harmless re-write" — re-applying the
 	// snapshot would replace a possibly-refreshed live token with a stale one.
@@ -574,6 +622,20 @@ const switchWarningPIDLimit = 8
 // runningSessionsWarning phrases switchSessionWarnings' finding. Pids are sorted
 // so two consecutive runs against the same set produce the same line.
 func runningSessionsWarning(name string, sessions []Session) string {
+	n, list := sessionPIDList(sessions)
+	noun, verb := "session is", "It holds"
+	if n != 1 {
+		noun, verb = "sessions are", "They hold"
+	}
+	return fmt.Sprintf("%d Claude Code %s still running (pid %s). %s the outgoing account's "+
+		"token and can overwrite — or, if their own refresh is refused, wipe — the credential "+
+		"this switch just installed. Close them and re-run 'claude-sessions account claude switch %s' "+
+		"if the switch does not stick.", n, noun, list, verb, name)
+}
+
+// sessionPIDList is the session count and the sorted, capped pid list a
+// switch warning names.
+func sessionPIDList(sessions []Session) (int, string) {
 	pids := make([]int, 0, len(sessions))
 	for _, s := range sessions {
 		pids = append(pids, s.PID)
@@ -593,14 +655,7 @@ func runningSessionsWarning(name string, sessions []Session) string {
 	if extra > 0 {
 		list = fmt.Sprintf("%s and %d more", list, extra)
 	}
-	noun, verb := "session is", "It holds"
-	if len(pids) != 1 {
-		noun, verb = "sessions are", "They hold"
-	}
-	return fmt.Sprintf("%d Claude Code %s still running (pid %s). %s the outgoing account's "+
-		"token and can overwrite — or, if their own refresh is refused, wipe — the credential "+
-		"this switch just installed. Close them and re-run 'claude-sessions account claude switch %s' "+
-		"if the switch does not stick.", len(pids), noun, list, verb, name)
+	return len(pids), list
 }
 
 // validateSnapshotCredential checks that the named snapshot is still a usable
@@ -691,6 +746,21 @@ func writePendingSwitchMarker(home, name string) {
 // failing to arm it when it was needed.
 func clearPendingSwitchMarker(home string) {
 	_ = os.Remove(pendingSwitchMarkerPath(home))
+}
+
+// pendingSwitchRefusal is the refusal for an armed pending-switch marker
+// (switchAccountLocked step 1.6; a switch to Vertex refuses the same way),
+// nil when none is armed.
+func pendingSwitchRefusal(home string) error {
+	pending := readPendingSwitchMarker(home)
+	if pending == "" {
+		return nil
+	}
+	return fmt.Errorf("a previous switch to %q did not finish (process interrupted?) — "+
+		"run '/login' in Claude Code to confirm the live account and refresh its identity, then "+
+		"'claude-sessions account claude save <that account's name>' to resync its snapshot and clear this warning "+
+		"(save always clears it, since capturing what's live is exactly the confirmation this is waiting for); "+
+		"or remove %s directly if you're certain nothing needs correcting", pending, pendingSwitchMarkerPath(home))
 }
 
 // backupOutgoing performs switchAccount's steps 3 and 4: the unconditional
@@ -879,6 +949,10 @@ func patchIdentityCache(snapshot map[string]json.RawMessage) error {
 func saveAccountSnapshot(name string, force bool) error {
 	if !accountNameOK(name) {
 		return fmt.Errorf("invalid account name %q (allowed: letters, digits, '-', '_')", name)
+	}
+	if name == claudeProviderVertex {
+		return fmt.Errorf("%q is reserved: 'account claude switch vertex' switches this host to Vertex, so it cannot "+
+			"name an account snapshot — save this account under another name", name)
 	}
 	return withAccountLock(func() error {
 		home, err := os.UserHomeDir()

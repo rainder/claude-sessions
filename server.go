@@ -82,7 +82,7 @@ type actionResult struct {
 type accountSwitchResult struct {
 	OK      bool   `json:"ok"`
 	Account string `json:"account,omitempty"` // login email now live on this host
-	Code    string `json:"code,omitempty"`    // codeUnknownAccount / codeSwitchFailed
+	Code    string `json:"code,omitempty"`    // codeUnknownAccount / codeSwitchFailed / ...
 	Message string `json:"message,omitempty"`
 	// Warnings are advisory notes about a switch that SUCCEEDED — currently the
 	// one hazard this tool cannot remove: Claude Code sessions still running
@@ -93,9 +93,9 @@ type accountSwitchResult struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-// The two values accountSwitchResult.Code ever carries. Unlike the kill/migrate
-// codes these ride on non-200 responses (400 / 500), because an unknown snapshot
-// name is a bad request rather than a stale row.
+// The values accountSwitchResult.Code carries. Unlike the kill/migrate codes
+// these ride on non-200 responses (400 / 500), because an unknown snapshot name
+// is a bad request rather than a stale row.
 const (
 	// codeUnknownAccount: this host holds no snapshot by that name (and nothing
 	// was touched).
@@ -106,6 +106,12 @@ const (
 	// codeBadTool: POST /account/switch with a missing, empty, or unknown tool.
 	// There is no default; claude is not implied.
 	codeBadTool = "bad_tool"
+	// codeNoVertexSnapshot: a switch to vertex on a host with no usable saved
+	// Vertex env (provider-vertex.json). Nothing was touched.
+	codeNoVertexSnapshot = "no_vertex_snapshot"
+	// codeGcloudNotReady: a switch to vertex refused because gcloud's
+	// application-default credentials gave no token. Nothing was touched.
+	codeGcloudNotReady = "gcloud_not_ready"
 )
 
 // worktreeInfo describes a worktree a kill has just left idle.
@@ -1696,7 +1702,8 @@ func (s *server) removeWorktree(w http.ResponseWriter, r *http.Request) {
 }
 
 // accountSwitch handles POST /account/switch: make one of this host's
-// claude-switch snapshots the active Claude Code account.
+// claude-switch snapshots the active Claude Code account, or (claude, name
+// "vertex") switch the host to Vertex (switchToVertexLocked).
 //
 // No session_id-style precondition, and none is needed. This endpoint is not
 // scoped to a session — it acts on host identity — and switchAccount is already
@@ -1737,6 +1744,20 @@ func (s *server) accountSwitch(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errUnknownAccount) {
 			writeJSON(w, http.StatusBadRequest, accountSwitchResult{
 				Code:    codeUnknownAccount,
+				Message: err.Error(),
+			})
+			return
+		}
+		if errors.Is(err, errNoVertexSnapshot) {
+			writeJSON(w, http.StatusBadRequest, accountSwitchResult{
+				Code:    codeNoVertexSnapshot,
+				Message: err.Error(),
+			})
+			return
+		}
+		if errors.Is(err, errGcloudNotReady) {
+			writeJSON(w, http.StatusInternalServerError, accountSwitchResult{
+				Code:    codeGcloudNotReady,
 				Message: err.Error(),
 			})
 			return

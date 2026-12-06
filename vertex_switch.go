@@ -272,3 +272,103 @@ func writeVertexSnapshot(env map[string]string) error {
 	}
 	return writeFileAtomic(path, append(data, '\n'), 0600)
 }
+
+// vertexSwitchLabel is what a switch to Vertex reports where an account
+// switch reports the live email: the Vertex project, else "vertex".
+func vertexSwitchLabel(project string) string {
+	if project = strings.TrimSpace(project); project != "" {
+		return project
+	}
+	return claudeProviderVertex
+}
+
+// switchToVertexLocked is switchAccountLocked for the reserved name vertex,
+// already holding the account lock. The step order is the contract: refuse
+// while the pending-switch marker is armed → no-op when the host already
+// bills through Vertex (touch nothing) → require the saved Vertex env
+// (errNoVertexSnapshot) → gcloud readiness (errGcloudNotReady) → warn about
+// live sessions (never refuse) → patch settings.json env. The OAuth
+// credential and ~/.claude.json are never touched.
+func switchToVertexLocked() (string, []string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", nil, err
+	}
+	if err := pendingSwitchRefusal(home); err != nil {
+		return "", nil, err
+	}
+	if provider, project := claudeProvider(); provider == claudeProviderVertex {
+		return vertexSwitchLabel(project), nil, nil
+	}
+	env, err := readVertexSnapshot()
+	if err != nil {
+		return "", nil, err
+	}
+	if err := vertexGcloudReady(context.Background()); err != nil {
+		return "", nil, fmt.Errorf("%w on this host (%v) — run 'gcloud auth application-default login' there first",
+			errGcloudNotReady, err)
+	}
+	warnings := vertexSessionWarnings()
+	if err := patchClaudeSettingsEnv(env, nil); err != nil {
+		return "", warnings, fmt.Errorf("write the Vertex settings into settings.json: %w", err)
+	}
+	return vertexSwitchLabel(env["ANTHROPIC_VERTEX_PROJECT_ID"]), warnings, nil
+}
+
+// leaveVertexLocked takes a host billed through Vertex in settings.json off
+// it, already holding the account lock: the Vertex env keys are saved to
+// provider-vertex.json, then removed from settings.json. It returns the
+// function that puts them back, or nil (and does nothing) when settings.json
+// does not turn Vertex on. Only string values are saved, and only the saved
+// keys are removed, so the restore is exact.
+func leaveVertexLocked() (func() error, error) {
+	env := claudeSettingsEnv()
+	if !claudeEnvTruthy(env["CLAUDE_CODE_USE_VERTEX"]) {
+		return nil, nil
+	}
+	saved := make(map[string]string)
+	for k, v := range env {
+		if vertexProviderEnvKey(k) {
+			saved[k] = v
+		}
+	}
+	if err := writeVertexSnapshot(saved); err != nil {
+		return nil, fmt.Errorf("save the Vertex settings to %s: %w", vertexSnapshotFile, err)
+	}
+	if err := patchClaudeSettingsEnv(nil, func(k string) bool { _, ok := saved[k]; return ok }); err != nil {
+		return nil, fmt.Errorf("remove the Vertex settings from settings.json: %w", err)
+	}
+	return func() error { return patchClaudeSettingsEnv(saved, nil) }, nil
+}
+
+// vertexSessionWarnings is a switch to Vertex's advisory list: sessions
+// already running keep billing the way they started. A collection failure
+// yields none, as in switchSessionWarnings.
+func vertexSessionWarnings() []string {
+	sessions, err := collectSessionsForSwitch()
+	if err != nil || len(sessions) == 0 {
+		return nil
+	}
+	n, list := sessionPIDList(sessions)
+	noun, verb := "session is", "It keeps"
+	if n != 1 {
+		noun, verb = "sessions are", "They keep"
+	}
+	return []string{fmt.Sprintf("%d Claude Code %s still running (pid %s). %s billing the subscription "+
+		"account until restarted; only sessions started from now on use Vertex.", n, noun, list, verb)}
+}
+
+// vertexAccountEntry is GET /usage's knownAccounts entry for Vertex
+// (Provider set), nil when the host neither bills through Vertex nor holds a
+// usable saved Vertex env. provider and project are claudeProvider's answer;
+// off Vertex the project comes from the snapshot.
+func vertexAccountEntry(provider, project string) *KnownAccountUsage {
+	if provider != claudeProviderVertex {
+		env, err := readVertexSnapshot()
+		if err != nil {
+			return nil
+		}
+		project = strings.TrimSpace(env["ANTHROPIC_VERTEX_PROJECT_ID"])
+	}
+	return &KnownAccountUsage{Name: claudeProviderVertex, Provider: true, Project: project}
+}

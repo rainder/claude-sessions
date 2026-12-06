@@ -78,6 +78,12 @@ type KnownAccountUsage struct {
 	// the fetcher that produced this entry — how long *it* should wait before
 	// asking again — and means nothing to a consumer of the numbers.
 	RetryAt time.Time `json:"-"`
+	// Provider marks GET /usage's Vertex entry (Name "vertex"): a switch
+	// target that is not an account snapshot. Project is its Vertex project.
+	// Older clients ignore both and list the entry as a plain name; it has no
+	// numbers, so it draws no header line there either.
+	Provider bool   `json:"provider,omitempty"`
+	Project  string `json:"project,omitempty"`
 }
 
 // snapshotCredentialSuffix is the fixed tail claude-switch gives a stashed

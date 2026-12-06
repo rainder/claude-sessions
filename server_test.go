@@ -4315,6 +4315,22 @@ func TestAccountSwitchHandler(t *testing.T) {
 			wantCalled: true,
 		},
 		{
+			name:       "vertex with no saved settings is no_vertex_snapshot",
+			body:       `{"tool":"claude","name":"vertex"}`,
+			switchErr:  fmt.Errorf("%w on this host", errNoVertexSnapshot),
+			wantStatus: http.StatusBadRequest,
+			wantCode:   codeNoVertexSnapshot,
+			wantCalled: true,
+		},
+		{
+			name:       "vertex with gcloud not logged in is gcloud_not_ready",
+			body:       `{"tool":"claude","name":"vertex"}`,
+			switchErr:  fmt.Errorf("%w on this host (exit status 1)", errGcloudNotReady),
+			wantStatus: http.StatusInternalServerError,
+			wantCode:   codeGcloudNotReady,
+			wantCalled: true,
+		},
+		{
 			name:       "an empty name never reaches the switch",
 			body:       `{"tool":"claude"}`,
 			wantStatus: http.StatusBadRequest,
