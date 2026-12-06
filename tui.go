@@ -155,6 +155,16 @@ func RunTUI(interval time.Duration) error {
 	}
 	defer hub.Shutdown()
 
+	// This host's rows are collected off the input loop too (local_hub.go):
+	// collectClientLocal can block on a hung service or a cold cost scan, and
+	// on this loop that froze every key until it returned. The first frame
+	// still comes from one synchronous collect below, so it is never empty.
+	localHub, err := NewLocalHub(collectClientLocal, interval)
+	if err != nil {
+		return fmt.Errorf("init local hub: %w", err)
+	}
+	defer localHub.Shutdown()
+
 	// Account usage bars: same non-blocking pattern as the remote hub. The first
 	// paint happens with no bar; it appears once the initial fetch lands (no wake
 	// pipe — the next tick repaints anyway). Both snapshots arrive account-paired
@@ -428,16 +438,15 @@ func RunTUI(interval time.Duration) error {
 		prefetchTicketSummaries()
 	}
 
-	// refresh re-reads local sessions through the authoritative loopback server
-	// when available (falling back to direct collection), then settles the latest
-	// remote snapshot. When kickRemote is true, the hub is also asked to refetch
-	// ASAP (used after actions and the 'r' key). Wall-clock ticks pass false
-	// because the hub has its own ticker — kicking on every tick would just
-	// double-fetch.
+	// refresh asks the local hub for a fresh collect and settles the rows we
+	// already have. It never collects on this loop: the new local rows land on
+	// a wakeLocal, which settles again (with neighbor fallback, so a killed
+	// row's selection lands on its neighbor then). Settling now still shows a
+	// flag write (group, disable) at once, since settleRows overlays the
+	// in-memory flagsStore, and picks up a new sort mode. When kickRemote is
+	// true the remote hub is also asked to refetch ASAP (after actions).
 	refresh := func(kickRemote bool) {
-		if sessions, err := collectClientLocal(); err == nil {
-			local = sessions
-		}
+		localHub.Refresh()
 		if kickRemote {
 			hub.Refresh()
 		}
@@ -455,6 +464,14 @@ func RunTUI(interval time.Duration) error {
 		if findSelectionTarget(targets, state.inspector.targetID) == nil {
 			state.inspectorTargetGone = true
 		}
+	}
+
+	// applyLocal takes the local hub's latest snapshot (a copy this loop owns)
+	// and settles, used when wakeLocal fires.
+	applyLocal := func() {
+		local = localHub.Snapshot()
+		settleRows(true)
+		markInspectorEndedIfGone()
 	}
 
 	// render paints the active screen. On the session list it builds the table
@@ -567,6 +584,7 @@ func RunTUI(interval time.Duration) error {
 	// must not resume the badge when the attach returns.
 	pauseHubs := func() {
 		hub.Pause()
+		localHub.Pause()
 		usageHub.Pause()
 		codexUsageHub.Pause()
 		grokUsageHub.Pause()
@@ -578,6 +596,7 @@ func RunTUI(interval time.Duration) error {
 	}
 	resumeHubs := func() {
 		hub.Resume()
+		localHub.Resume()
 		usageHub.Resume()
 		codexUsageHub.Resume()
 		grokUsageHub.Resume()
@@ -805,13 +824,29 @@ func RunTUI(interval time.Duration) error {
 		return true, ""
 	}
 
-	refresh(false)
+	// The one synchronous collect: the first frame shows this host's rows
+	// rather than an empty list. Every later collect runs on localHub. If it
+	// failed, kick the hub so the rows arrive without waiting a full interval.
+	if sessions, err := collectClientLocal(); err == nil {
+		local = sessions
+	} else {
+		localHub.Refresh()
+	}
+	settleRows(true)
 	render()
 
-	// Wall-clock auto-refresh: tick every `interval` regardless of input.
-	// pollEvents takes the time remaining until the next tick; if it returns
-	// empty and unwoken, the tick fired and we refresh + advance.
+	// Wall-clock fallback tick. Both hubs tick on their own and every landing
+	// (wakeLocal, wakeRemote) settles, repaints and pushes nextTick out, so
+	// this fires only when neither has landed for a whole interval (e.g. the
+	// local collect keeps failing): it re-settles what we have (the remote
+	// account overlay has no wake of its own) and repaints the ages. It
+	// collects nothing and kicks no hub, so there is one collect per interval.
 	nextTick := time.Now().Add(interval)
+	tick := func() {
+		settleRows(true)
+		render()
+		nextTick = time.Now().Add(interval)
+	}
 
 	for {
 		timeout := time.Until(nextTick)
@@ -829,9 +864,7 @@ func RunTUI(interval time.Duration) error {
 			toastTick = true
 		}
 		if timeout <= 0 {
-			refresh(false)
-			render()
-			nextTick = time.Now().Add(interval)
+			tick()
 			continue
 		}
 
@@ -839,6 +872,7 @@ func RunTUI(interval time.Duration) error {
 		// goes, and its fd must never be polled after Shutdown closed it.
 		wakes := []wakeFD{
 			{fd: hub.WakeFD(), kind: wakeRemote},
+			{fd: localHub.WakeFD(), kind: wakeLocal},
 			{fd: rw.FD(), kind: wakeResize},
 		}
 		if inspectorHub != nil {
@@ -873,15 +907,19 @@ func RunTUI(interval time.Duration) error {
 					render()
 					continue
 				}
-				refresh(false)
-				render()
-				nextTick = time.Now().Add(interval)
-			case woke&wakeRemote != 0:
-				// Remote data landed: refresh locals + list and re-render. This
-				// also resets the wall clock so the hub ticker and this loop
-				// don't double-render every cycle and drift.
-				refresh(false)
-				markInspectorEndedIfGone()
+				tick()
+			case woke&(wakeLocal|wakeRemote) != 0:
+				// Local and/or remote data landed: settle the list from the
+				// latest snapshots and re-render. No collect here: a remote
+				// landing used to re-collect locals on this loop each time.
+				// This also resets the wall clock so the hubs' tickers and
+				// this loop don't double-render every cycle and drift.
+				if woke&wakeLocal != 0 {
+					applyLocal()
+				} else {
+					settleRows(true)
+					markInspectorEndedIfGone()
+				}
 				render()
 				nextTick = time.Now().Add(interval)
 			default:
@@ -893,11 +931,16 @@ func RunTUI(interval time.Duration) error {
 			continue
 		}
 
-		if woke&wakeRemote != 0 {
-			// Stdin and a remote update fired together: refresh so key handlers
-			// see the latest snapshot (e.g. nav uses the fresh list).
-			refresh(false)
-			markInspectorEndedIfGone()
+		if woke&(wakeLocal|wakeRemote) != 0 {
+			// Stdin and a data landing fired together: settle first so key
+			// handlers see the latest snapshot (e.g. nav uses the fresh list).
+			// The keys' own render below repaints it.
+			if woke&wakeLocal != 0 {
+				applyLocal()
+			} else {
+				settleRows(true)
+				markInspectorEndedIfGone()
+			}
 		}
 		inBatch := fleetKeyBatch(events)
 		for _, ev := range events {

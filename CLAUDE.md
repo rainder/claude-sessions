@@ -58,6 +58,9 @@ subcommands.
 Data flow: `CollectLocal` (session.go) reads `~/.claude/sessions/<pid>.json`
 plus grok's registry (grok.go), enriches CPU/tmux/git (tmux.go), and returns
 `[]Session`. `render.go` draws it; `remote.go` merges remote hosts.
+The TUI never collects on its input loop: `LocalHub` (local_hub.go) and
+`RemoteHub` collect in goroutines and wake it through pipes; only the first
+frame collects synchronously. `refresh` kicks the hubs and re-settles.
 
 `Session.ID()` is `"<pid>"` for local rows and `"<host>:<pid>"` for remote
 rows. Actions route on `s.Host != ""` to `remote_actions.go`.

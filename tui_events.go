@@ -356,7 +356,8 @@ func (d *inputDecoder) PendingTimeout(now time.Time) (time.Duration, bool) {
 // a bitmask: a single select can be woken by more than one source at once
 // (e.g. the remote hub and the resize pipe both firing in the same tick), so
 // callers OR-test with & rather than switching on an exact value. A completed
-// kill-dialog preview fetch (wakePreview) is one such source.
+// kill-dialog preview fetch (wakePreview) is one such source, and so is a
+// landed local collect (wakeLocal, LocalHub).
 type wakeKind uint8
 
 const (
@@ -367,6 +368,7 @@ const (
 	wakePreview
 	wakeKill
 	wakeFleet
+	wakeLocal
 )
 
 // wakeFD pairs a wake pipe's read-end descriptor with the kind reported when
