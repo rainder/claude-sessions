@@ -175,15 +175,25 @@ func TestClarifyRunFailureModes(t *testing.T) {
 	}
 
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
-	bin := writeClarifyScript(t, "sleep 30 &\necho $! > "+pidFile+"\nwait")
-	tctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	bin := writeClarifyScript(t, "[ \"$1\" = warm ] && exit 0\nsleep 30 &\necho $! > "+pidFile+"\nwait")
+	// The first exec of a freshly written script pays macOS's file scan
+	// (~160ms measured), which ate a 200ms deadline before the script wrote
+	// its pid file. Pay it here, outside the timed run, and leave the
+	// deadline a wide margin over a warm launch (~10ms).
+	if _, err := runClarifyFork(ctx, bin, dir, []string{"warm"}); !errors.Is(err, errClarifyBadOutput) {
+		t.Fatalf("warm-up: err = %v", err)
+	}
+	const timeout = time.Second
+	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	start := time.Now()
 	_, err = runClarifyFork(tctx, bin, dir, nil)
 	if !errors.Is(err, errClarifyTimeout) {
 		t.Fatalf("timeout: err = %v", err)
 	}
-	if d := time.Since(start); d > 2*time.Second {
+	// Well under the child's 30s sleep and the 5s WaitDelay: the group kill
+	// ended it, nothing waited it out.
+	if d := time.Since(start); d > timeout+2*time.Second {
 		t.Fatalf("timeout took %v", d)
 	}
 	data, rerr := os.ReadFile(pidFile)
