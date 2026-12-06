@@ -650,6 +650,10 @@ type server struct {
 	// or a nil return (no fetch yet, or no Grok auth) omits the "grok_usage" key.
 	// Rides /sessions like Codex — not GET /usage (Anthropic identity only).
 	grokUsageSnapshot func() *GrokAccountUsage
+	// vertexSpend is the Vertex Claude spend poller (vertex_spend_fetch.go);
+	// nil (tests, no hub) serves no vertex rows. Its snapshot is nil while the
+	// feature is off.
+	vertexSpend *vertexSpendHub
 	// numbers backs GET /usage/numbers (usage_numbers.go): one long-lived
 	// source, so its single-flight lock, refresh clock and fetcher memory span
 	// requests. nil answers 503; tests inject their own.
@@ -2463,6 +2467,14 @@ func cmdServer(args []string) int {
 	grokUsageHub := NewGrokUsageHub()
 	defer grokUsageHub.Shutdown()
 
+	// Vertex Claude spend (vertex_spend*.go): a 10-minute Cloud Monitoring
+	// poll, off unless vertex-spend.json enables it. Served from the hub's
+	// snapshot; clients never fetch.
+	vertexCtx, vertexCancel := context.WithCancel(context.Background())
+	defer vertexCancel()
+	vertexHub := newVertexSpendHub(vertexSpendConfigPath(), vertexSpendCachePath(), time.Now)
+	go vertexHub.run(vertexCtx)
+
 	// Auto-maintain a "latest" snapshot so a reboot doesn't require having
 	// remembered to save beforehand. Best-effort: a failed save is logged, never
 	// fatal to the server. No Shutdown/stop — matches the existing paste-binding
@@ -2521,6 +2533,7 @@ func cmdServer(args []string) int {
 		hostSnapshot:       hostUsageHub.Snapshot,
 		codexUsageSnapshot: codexUsageHub.Snapshot,
 		grokUsageSnapshot:  grokUsageHub.Snapshot,
+		vertexSpend:        vertexHub,
 		numbers:            newUsageNumbersSource(usageNumbersSourceService),
 		devices:            devices,
 		flags:              flagsStore,

@@ -53,6 +53,11 @@ func TestMain(m *testing.M) {
 	usageNumbersLiveFetch = func() (*AccountUsage, error) { panic("test reached the real claude usage fetch") }
 	usageNumbersGrokFetch = func() (*GrokAccountUsage, error) { panic("test reached the real grok usage fetch") }
 	usageNumbersCodexFetch = func() (*CodexAccountUsage, error) { panic("test reached the real codex usage fetch") }
+	// The Vertex spend poller runs gcloud and calls Cloud Monitoring.
+	vertexAccessToken = func(context.Context) (string, error) { panic("test reached the real gcloud") }
+	vertexMonitoringGet = func(context.Context, string, string) (int, []byte, error) {
+		panic("test reached the real Cloud Monitoring endpoint")
+	}
 	_ = os.Unsetenv("GROK_HOME")
 	// Same rule for the identity probe beside it: a test that reaches the
 	// profile endpoint would spend the developer's own token on a real request,
