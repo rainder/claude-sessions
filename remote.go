@@ -40,6 +40,10 @@ type RemoteResult struct {
 	// older servers, from a host with no Grok auth, or before its first poll.
 	// Rides /sessions like CodexUsage — not GET /usage (Anthropic-only identity).
 	GrokUsage *GrokAccountUsage
+	// VertexSpend is the host's month-to-date Claude-on-Vertex spend rows
+	// (vertex_spend.go); nil from older servers or while the feature is off.
+	// Rides /sessions like CodexUsage, and clears on a failed fetch like it.
+	VertexSpend []VertexSpend
 	// KnownAccounts lists usage for every other account this host holds a
 	// claude-switch credential snapshot for (excludes whichever account is
 	// currently live — that's still reported via Usage). An entry with a nil Info,
@@ -97,10 +101,11 @@ func FetchRemote(srv ServerConfig) RemoteResult {
 	// two sources write the same three fields would make which one wins depend on
 	// poll ordering.
 	var body struct {
-		Sessions   []Session          `json:"sessions"`
-		HostUsage  HostUsage          `json:"hostUsage"`
-		CodexUsage *CodexAccountUsage `json:"codex_usage"` // nil from older servers
-		GrokUsage  *GrokAccountUsage  `json:"grok_usage"`  // nil from older servers
+		Sessions    []Session          `json:"sessions"`
+		HostUsage   HostUsage          `json:"hostUsage"`
+		CodexUsage  *CodexAccountUsage `json:"codex_usage"`  // nil from older servers
+		GrokUsage   *GrokAccountUsage  `json:"grok_usage"`   // nil from older servers
+		VertexSpend []VertexSpend      `json:"vertex_spend"` // nil from older servers or while off
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return RemoteResult{Name: srv.Name, Error: "bad response: " + shortErr(err)}
@@ -111,11 +116,12 @@ func FetchRemote(srv ServerConfig) RemoteResult {
 		body.Sessions[i].Host = srv.Name
 	}
 	return RemoteResult{
-		Name:       srv.Name,
-		Sessions:   body.Sessions,
-		HostUsage:  body.HostUsage,
-		CodexUsage: body.CodexUsage,
-		GrokUsage:  body.GrokUsage,
+		Name:        srv.Name,
+		Sessions:    body.Sessions,
+		HostUsage:   body.HostUsage,
+		CodexUsage:  body.CodexUsage,
+		GrokUsage:   body.GrokUsage,
+		VertexSpend: body.VertexSpend,
 	}
 }
 

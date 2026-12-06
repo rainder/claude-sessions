@@ -52,6 +52,9 @@ type usageNumbersResponse struct {
 	Claude      []claudeUsageNumbers   `json:"claude"`
 	Grok        []providerUsageNumbers `json:"grok"`
 	Codex       []providerUsageNumbers `json:"codex"`
+	// Vertex is this host's month-to-date Claude-on-Vertex spend
+	// (vertex_spend.go); absent while the feature is off.
+	Vertex []VertexSpend `json:"vertex,omitempty"`
 }
 
 type usageWindowNumbers struct {
@@ -221,6 +224,10 @@ type usageNumbersSource struct {
 	// uses it when the service is alive but slow or broken, so a fallback
 	// cannot start a second pass beside the one the service is running.
 	noFetch bool
+	// vertex is the live server's Vertex spend snapshot (vertexSpendHub). nil
+	// reads the hub's cache file instead: ?cached=1 and the CLI's local
+	// builds, which never fetch.
+	vertex func() []VertexSpend
 
 	mu          sync.Mutex
 	live        func() (*AccountUsage, error)
@@ -324,7 +331,17 @@ func (s *usageNumbersSource) build() usageNumbersResponse {
 		Claude:      s.claudeNumbers(now, pass),
 		Grok:        grokUsageNumbers(now, s.fetchProviders),
 		Codex:       codexUsageNumbers(now, s.fetchProviders),
+		Vertex:      s.vertexRows(now),
 	}
+}
+
+// vertexRows is the Vertex spend rows: the server hub's snapshot, else the
+// cache file's rows of now's billing month.
+func (s *usageNumbersSource) vertexRows(now time.Time) []VertexSpend {
+	if s.vertex != nil {
+		return s.vertex()
+	}
+	return loadVertexSpendCache(vertexSpendCachePath(), now)
 }
 
 func (s *usageNumbersSource) runClaudePass() *claudeUsagePass {

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestFetchRemoteDecodesHostUsageAndTagsSessions(t *testing.T) {
@@ -302,4 +303,21 @@ func TestRemoteHubSnapshotAndStoreAreRaceFree(t *testing.T) {
 
 	close(start)
 	wg.Wait()
+}
+
+func TestFetchRemoteDecodesOptionalVertexSpend(t *testing.T) {
+	start, reset := vertexBillingMonth(time.Now())
+	v := []VertexSpend{{Project: "proj", SpentUSD: 12.5, BudgetUSD: 100, Pct: 12.5, MonthStart: start, ResetsAt: reset}}
+	payload, err := json.Marshal(map[string]any{"sessions": []Session{}, "vertex_spend": v})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fetchRemoteFixture(t, string(payload))
+	if len(got.VertexSpend) != 1 || got.VertexSpend[0].Project != "proj" || got.VertexSpend[0].SpentUSD != 12.5 || !got.VertexSpend[0].ResetsAt.Equal(reset) {
+		t.Fatalf("vertex_spend = %+v", got.VertexSpend)
+	}
+	// An older server omits the key → nil, no error.
+	if old := fetchRemoteFixture(t, `{"sessions":[]}`); old.VertexSpend != nil || old.Error != "" {
+		t.Fatalf("missing vertex_spend decoded as %+v (err %q), want nil", old.VertexSpend, old.Error)
+	}
 }

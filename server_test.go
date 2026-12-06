@@ -5606,3 +5606,38 @@ func TestNewSessionSameRequestIDGroupsOnce(t *testing.T) {
 		t.Fatalf("replayed result = %#v", r)
 	}
 }
+
+func TestSessionsVertexSpend(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	get := func(s *server) map[string]json.RawMessage {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/sessions", nil)
+		req.Header.Set("Authorization", "Bearer secret")
+		rec := httptest.NewRecorder()
+		s.sessions(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
+		}
+		var raw map[string]json.RawMessage
+		if err := json.NewDecoder(rec.Body).Decode(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	s := &server{token: "secret", host: "devbox", vertexSpendSnapshot: func() []VertexSpend {
+		return []VertexSpend{{Project: "proj", SpentUSD: 4, Reason: "no token", Stale: true}}
+	}}
+	var got []VertexSpend
+	if err := json.Unmarshal(get(s)["vertex_spend"], &got); err != nil || len(got) != 1 || got[0].Project != "proj" || got[0].Reason != "no token" || !got[0].Stale {
+		t.Fatalf("vertex_spend = %+v (%v)", got, err)
+	}
+	for name, s := range map[string]*server{
+		"no hub":      {token: "secret", host: "devbox"},
+		"off (nil)":   {token: "secret", host: "devbox", vertexSpendSnapshot: func() []VertexSpend { return nil }},
+		"empty slice": {token: "secret", host: "devbox", vertexSpendSnapshot: func() []VertexSpend { return []VertexSpend{} }},
+	} {
+		if _, present := get(s)["vertex_spend"]; present {
+			t.Errorf("%s: vertex_spend present", name)
+		}
+	}
+}

@@ -650,10 +650,10 @@ type server struct {
 	// or a nil return (no fetch yet, or no Grok auth) omits the "grok_usage" key.
 	// Rides /sessions like Codex — not GET /usage (Anthropic identity only).
 	grokUsageSnapshot func() *GrokAccountUsage
-	// vertexSpend is the Vertex Claude spend poller (vertex_spend_fetch.go);
-	// nil (tests, no hub) serves no vertex rows. Its snapshot is nil while the
-	// feature is off.
-	vertexSpend *vertexSpendHub
+	// vertexSpendSnapshot returns this host's Vertex Claude spend rows
+	// (vertexSpendHub.snapshot). nil (no hub) or an empty return (feature off)
+	// omits the "vertex_spend" key. Rides /sessions like Codex and Grok.
+	vertexSpendSnapshot func() []VertexSpend
 	// numbers backs GET /usage/numbers (usage_numbers.go): one long-lived
 	// source, so its single-flight lock, refresh clock and fetcher memory span
 	// requests. nil answers 503; tests inject their own.
@@ -1166,6 +1166,11 @@ func (s *server) sessions(w http.ResponseWriter, r *http.Request) {
 	if s.grokUsageSnapshot != nil {
 		if u := s.grokUsageSnapshot(); u != nil {
 			resp["grok_usage"] = u
+		}
+	}
+	if s.vertexSpendSnapshot != nil {
+		if v := s.vertexSpendSnapshot(); len(v) > 0 {
+			resp["vertex_spend"] = v
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -2528,16 +2533,17 @@ func cmdServer(args []string) int {
 	flagsStore := LoadFlagsStore()
 
 	s := &server{
-		token:              tok,
-		host:               host,
-		hostSnapshot:       hostUsageHub.Snapshot,
-		codexUsageSnapshot: codexUsageHub.Snapshot,
-		grokUsageSnapshot:  grokUsageHub.Snapshot,
-		vertexSpend:        vertexHub,
-		numbers:            newUsageNumbersSource(usageNumbersSourceService),
-		devices:            devices,
-		flags:              flagsStore,
+		token:               tok,
+		host:                host,
+		hostSnapshot:        hostUsageHub.Snapshot,
+		codexUsageSnapshot:  codexUsageHub.Snapshot,
+		grokUsageSnapshot:   grokUsageHub.Snapshot,
+		vertexSpendSnapshot: vertexHub.snapshot,
+		numbers:             newUsageNumbersSource(usageNumbersSourceService),
+		devices:             devices,
+		flags:               flagsStore,
 	}
+	s.numbers.vertex = vertexHub.snapshot
 
 	// Push notifications are optional. Every failure here logs one line and
 	// leaves the rest of the server untouched — a host without an APNs key runs

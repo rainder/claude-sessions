@@ -775,3 +775,62 @@ func TestClaudeInfoFromNumbersRoundTrip(t *testing.T) {
 		t.Errorf("hostile strings kept: %+v", got)
 	}
 }
+
+func vertexRowFixture() VertexSpend {
+	start, reset := vertexBillingMonth(time.Now())
+	return VertexSpend{Project: "proj", SpentUSD: 412.3, BudgetUSD: 1000, Pct: 41.23,
+		MonthStart: start, ResetsAt: reset, FetchedAt: time.Now().Add(-time.Minute).UTC().Truncate(time.Second)}
+}
+
+// The live server serves its hub's Vertex rows; ?cached=1 and the local
+// builds read the hub's cache file and never fetch.
+func TestUsageNumbersVertex(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stubLiveFetch(t, func() (*AccountUsage, error) { return nil, os.ErrNotExist })
+	row := vertexRowFixture()
+	src := newUsageNumbersSource(usageNumbersSourceService)
+	src.vertex = func() []VertexSpend { return []VertexSpend{row} }
+	s := &server{token: "secret", numbers: src}
+
+	get := func(query string) (usageNumbersResponse, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/usage/numbers"+query, nil)
+		req.Header.Set("Authorization", "Bearer secret")
+		s.usageNumbers(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d", query, rec.Code)
+		}
+		var resp usageNumbersResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp, rec.Body.String()
+	}
+	resp, body := get("")
+	if !strings.Contains(body, `"vertex":[{"project":"proj","spentUSD":412.3,"budgetUSD":1000,`) {
+		t.Fatalf("body lacks the vertex row: %s", body)
+	}
+	if len(resp.Vertex) != 1 || resp.Vertex[0].Project != "proj" || !resp.Vertex[0].FetchedAt.Equal(row.FetchedAt) {
+		t.Fatalf("vertex = %+v", resp.Vertex)
+	}
+
+	// ?cached=1: no cache file yet → no key; then the cache file's row.
+	if _, body := get("?cached=1"); strings.Contains(body, `"vertex"`) {
+		t.Fatalf("cached with no cache file: %s", body)
+	}
+	cached := row
+	cached.Project = "from-disk"
+	data, _ := json.Marshal([]VertexSpend{cached})
+	if err := writeFileAtomic(vertexSpendCachePath(), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := get("?cached=1"); len(resp.Vertex) != 1 || resp.Vertex[0].Project != "from-disk" {
+		t.Fatalf("cached vertex = %+v", resp.Vertex)
+	}
+	if v := newDiskOnlyUsageNumbersSource().build().Vertex; len(v) != 1 || v[0].Project != "from-disk" {
+		t.Fatalf("disk-only local build vertex = %+v", v)
+	}
+}
