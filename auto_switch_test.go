@@ -35,6 +35,8 @@ func autoSwitchTestServer(t *testing.T) autoSwitchHarness {
 	now := time.Date(2026, 10, 28, 10, 0, 0, 0, time.UTC)
 	s.fleet.now = func() time.Time { return now }
 	s.auto.now = func() time.Time { return now }
+	// HOME is the developer's own here: never read its settings.json.
+	s.auto.provider = func() string { return "" }
 	names := []string{"alpha", "beta", "home", "spare", "work"}
 	s.fleet.accountNames = func(p string) ([]string, error) {
 		if p == accountToolClaude {
@@ -739,5 +741,40 @@ func TestAutoSwitchManualPageSwitchStartsCooldown(t *testing.T) {
 	}
 	if st := h2.state(t); st.LastManualAt != "" {
 		t.Fatalf("state %+v", st)
+	}
+}
+
+// A host billed through Vertex or Bedrock skips the pass: no usage read, no
+// switch, no FLEET line; one log line per change.
+func TestAutoSwitchSkipsProviderBilledHost(t *testing.T) {
+	h := autoSwitchTestServer(t)
+	provider := "vertex"
+	h.s.auto.provider = func() string { return provider }
+	asked := 0
+	h.s.fleet.claudeUsage = func() []claudeUsageNumbers {
+		asked++
+		return []claudeUsageNumbers{acct("home", true, 99), acct("work", false, 10)}
+	}
+	h.s.autoSwitchTick()
+	h.s.autoSwitchTick()
+	if asked != 0 || len(*h.switches) != 0 || len(*h.events) != 0 {
+		t.Fatalf("asked %d switches %v events %v", asked, *h.switches, *h.events)
+	}
+	if l := h.autoLog(t); strings.Count(l, "skipped: claude bills through vertex") != 1 {
+		t.Fatalf("auto log %q", l)
+	}
+	provider = "bedrock"
+	h.s.autoSwitchTick()
+	if l := h.autoLog(t); strings.Count(l, "skipped: claude bills through bedrock") != 1 {
+		t.Fatalf("auto log after change %q", l)
+	}
+	// Back on the subscription: one resume line, and the pass runs again.
+	provider = ""
+	h.s.autoSwitchTick()
+	if asked != 1 || len(*h.switches) != 1 {
+		t.Fatalf("after resume: asked %d switches %v", asked, *h.switches)
+	}
+	if l := h.autoLog(t); strings.Count(l, "resumed: claude bills through the account again") != 1 {
+		t.Fatalf("auto log after resume %q", l)
 	}
 }

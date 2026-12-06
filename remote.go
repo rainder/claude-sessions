@@ -63,6 +63,11 @@ type RemoteResult struct {
 	GrokKnownAccounts      []KnownAccountUsage
 	GrokActiveSnapshotName string
 	GrokAccount            string
+	// ClaudeProvider / ClaudeProviderProject come from GET /usage: "vertex" or
+	// "bedrock" when the host's Claude Code bills through that API, so its
+	// heading shows that, not Usage.Account; "" from older servers.
+	ClaudeProvider        string
+	ClaudeProviderProject string
 	// CachedClaude is the Claude numbers this host already holds on disk
 	// (GET /usage/numbers?cached=1), overlaid by the TUI only
 	// (overlayRemoteCachedUsage). dedupeAccounts uses them to fill a local
@@ -187,6 +192,7 @@ func applyRemoteUsage(r RemoteResult, u usageResponse) RemoteResult {
 	r.GrokKnownAccounts = u.GrokKnownAccounts
 	r.GrokActiveSnapshotName = u.GrokActiveSnapshotName
 	r.GrokAccount = u.GrokAccount
+	r.ClaudeProvider, r.ClaudeProviderProject = u.ClaudeProvider, u.ClaudeProviderProject
 	return r
 }
 

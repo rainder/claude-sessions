@@ -111,6 +111,9 @@ type autoSwitchDeps struct {
 	// cachedUsage is the disk-only Claude numbers; nil →
 	// newCachedUsageNumbersSource().build().Claude.
 	cachedUsage func() []claudeUsageNumbers
+	// provider is this host's claudeProvider ("" = subscription); nil →
+	// claudeProvider.
+	provider func() string
 
 	// mu guards everything below. It is never held across a switch or a
 	// FLEET delivery, so /fleet/state never waits on one.
@@ -126,6 +129,17 @@ type autoSwitchDeps struct {
 	// noTargetCode is the last logged refusal for the no-target event, so a
 	// FLEET that stays down logs once, not every poll. Not persisted.
 	noTargetCode string
+	// skipProvider is the provider the last tick skipped for ("" = none), so
+	// the skip logs one line per change, not every poll. Not persisted.
+	skipProvider string
+}
+
+func (d *autoSwitchDeps) claudeProvider() string {
+	if d.provider != nil {
+		return d.provider()
+	}
+	p, _ := claudeProvider()
+	return p
 }
 
 func autoSwitchConfigPathDefault() string {
@@ -409,6 +423,20 @@ func (s *server) autoSwitchTick() {
 	cfg := d.reloadConfigLocked()
 	if !cfg.Enabled {
 		d.seenOff = true
+		d.mu.Unlock()
+		return
+	}
+	// A host billed through Vertex or Bedrock does not spend the live account:
+	// nothing to read, switch or tell FLEET.
+	if p := d.claudeProvider(); p != d.skipProvider {
+		if p != "" {
+			d.logf("skipped: claude bills through %s on this host", p)
+		} else {
+			d.logf("resumed: claude bills through the account again")
+		}
+		d.skipProvider = p
+	}
+	if d.skipProvider != "" {
 		d.mu.Unlock()
 		return
 	}

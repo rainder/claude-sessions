@@ -171,6 +171,10 @@ func RunTUI(interval time.Duration) error {
 	defer grokUsageHub.Shutdown()
 	// This host's Vertex spend: the local service's cache file, never a fetch.
 	localVertex := &vertexCacheReader{}
+	// Whether this host's Claude Code bills through Vertex/Bedrock: a free
+	// settings.json read, polled off the render path.
+	claudeProviderHub := NewClaudeProviderHub()
+	defer claudeProviderHub.Shutdown()
 
 	// Every account this machine holds a claude-switch credential snapshot for,
 	// polled the same way but read-only from the snapshot files — the live
@@ -500,17 +504,23 @@ func RunTUI(interval time.Duration) error {
 			return
 		}
 
+		var localProvider claudeProviderInfo
+		if p := claudeProviderHub.Snapshot(); p != nil {
+			localProvider = *p
+		}
 		frame := BuildTableFrame(viewMode, LocalHost{
 			Name:      localName,
 			Sessions:  local,
 			HostUsage: hostUsageHub.Snapshot(),
 		}, remotes, state.sel, &LocalUsage{
-			Claude:            usageHub.Snapshot(),
-			Codex:             codexUsageHub.Snapshot(),
-			Grok:              grokUsageHub.Snapshot(),
-			KnownAccounts:     derefKnownAccounts(knownAccountsHub.Snapshot()),
-			KnownGrokAccounts: derefKnownGrokAccounts(knownGrokAccountsHub.Snapshot()),
-			Vertex:            localVertex.get(time.Now()),
+			Claude:                usageHub.Snapshot(),
+			Codex:                 codexUsageHub.Snapshot(),
+			Grok:                  grokUsageHub.Snapshot(),
+			KnownAccounts:         derefKnownAccounts(knownAccountsHub.Snapshot()),
+			KnownGrokAccounts:     derefKnownGrokAccounts(knownGrokAccountsHub.Snapshot()),
+			Vertex:                localVertex.get(time.Now()),
+			ClaudeProvider:        localProvider.Provider,
+			ClaudeProviderProject: localProvider.Project,
 		}, cols, 0, sortMode, groupView{groups: groups, filter: groupFilterState, query: textFilter.effectiveQuery(), hideDisabled: hideDisabled, groupSort: groupSortOn, fleetBadge: fleetBadgeText(fleetBadgeHub.Snapshot())})
 		toastActive := rows > 0 && time.Now().Before(toastUntil)
 		viewRows := rows
@@ -562,6 +572,7 @@ func RunTUI(interval time.Duration) error {
 		grokUsageHub.Pause()
 		knownAccountsHub.Pause()
 		knownGrokAccountsHub.Pause()
+		claudeProviderHub.Pause()
 		remoteUsageHub.Pause()
 		hostUsageHub.Pause()
 	}
@@ -572,6 +583,7 @@ func RunTUI(interval time.Duration) error {
 		grokUsageHub.Resume()
 		knownAccountsHub.Resume()
 		knownGrokAccountsHub.Resume()
+		claudeProviderHub.Resume()
 		remoteUsageHub.Resume()
 		hostUsageHub.Resume()
 	}
@@ -1061,6 +1073,7 @@ func RunTUI(interval time.Duration) error {
 					knownAccountsHub.Kick()
 					grokUsageHub.Kick()
 					knownGrokAccountsHub.Kick()
+					claudeProviderHub.Kick()
 					// A remote switch needs no kick to be *correct* — every host
 					// re-resolves which account is live on each /usage call, with no
 					// cache to go stale — but refresh anyway so the picker's and

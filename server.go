@@ -1189,6 +1189,12 @@ type usageResponse struct {
 	// Mirrors Usage.Account for Claude so `account grok list --server` and the
 	// remote picker can label the active snapshot. Empty when no grok login.
 	GrokAccount string `json:"grokAccount,omitempty"`
+	// ClaudeProvider is "vertex" or "bedrock" when this host's Claude Code
+	// bills through that API, not the live account (claudeProvider); "" (and
+	// absent from older servers) is the subscription. ClaudeProviderProject
+	// is the Vertex project.
+	ClaudeProvider        string `json:"claude_provider,omitempty"`
+	ClaudeProviderProject string `json:"claude_provider_project,omitempty"`
 }
 
 // usage handles GET /usage: this host's account identity — which accounts it
@@ -1232,6 +1238,7 @@ func (s *server) usage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := usageResponse{KnownAccounts: known, ActiveSnapshotName: activeName}
+	resp.ClaudeProvider, resp.ClaudeProviderProject = claudeProvider()
 	// The live account's email is free, so it is reported even with no numbers
 	// — it is what labels this host's heading in the client's table.
 	if liveEmail != "" {

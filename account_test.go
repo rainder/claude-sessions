@@ -59,6 +59,11 @@ func TestMain(m *testing.M) {
 		panic("test reached the real Cloud Monitoring endpoint")
 	}
 	_ = os.Unsetenv("GROK_HOME")
+	// claudeProvider reads the process env too: a test run from a shell on a
+	// Vertex-billed host must not see that host's provider.
+	for _, k := range []string{"CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_VERTEX_PROJECT_ID"} {
+		_ = os.Unsetenv(k)
+	}
 	// Same rule for the identity probe beside it: a test that reaches the
 	// profile endpoint would spend the developer's own token on a real request,
 	// so the default is loud. Every path that probes gates on an unexpired

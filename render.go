@@ -1664,6 +1664,11 @@ type LocalUsage struct {
 	// Vertex is this host's Vertex Claude spend rows, read from the local
 	// service's cache file (vertexCacheReader); nil while the feature is off.
 	Vertex []VertexSpend
+	// ClaudeProvider / ClaudeProviderProject say this host's Claude Code bills
+	// through Vertex or Bedrock (claudeProvider, polled off the render path);
+	// "" is the subscription account.
+	ClaudeProvider        string
+	ClaudeProviderProject string
 }
 
 // formatTokens renders a token count compactly: 0 → "-", under 1k as
@@ -1936,12 +1941,16 @@ type section struct {
 	// usage). renderHostHeading appends it dimmed after LOAD; "" appends nothing
 	// rather than a placeholder, matching how dedupeAccounts treats an unknown
 	// account today.
-	account   string
-	hostUsage HostUsage
-	rows      []Session
-	error     string
-	loading   bool
-	stale     bool
+	account string
+	// provider is "vertex" or "bedrock" when this host's Claude Code bills
+	// through that API instead of the account (claudeProvider), with its
+	// project; renderHostHeading then labels the host with it, not the email.
+	provider, providerProject string
+	hostUsage                 HostUsage
+	rows                      []Session
+	error                     string
+	loading                   bool
+	stale                     bool
 }
 
 // filterSessionRows returns the subset of rows passing the active view filter
@@ -1984,14 +1993,16 @@ func filterRemoteResults(remotes []RemoteResult, gv groupView) []RemoteResult {
 // section.account); each remote's comes from the usage snapshot that host
 // already reports, so the heading label costs no extra fetch and no protocol
 // change.
-func buildSections(local LocalHost, remotes []RemoteResult, gv groupView, localAccount string) []section {
+func buildSections(local LocalHost, remotes []RemoteResult, gv groupView, localAccount string, localProvider claudeProviderInfo) []section {
 	out := make([]section, 0, 1+len(remotes))
 	out = append(out, section{
-		name:      local.Name,
-		host:      "",
-		account:   localAccount,
-		hostUsage: local.HostUsage,
-		rows:      filterSessionRows(local.Sessions, gv),
+		name:            local.Name,
+		host:            "",
+		account:         localAccount,
+		provider:        localProvider.Provider,
+		providerProject: localProvider.Project,
+		hostUsage:       local.HostUsage,
+		rows:            filterSessionRows(local.Sessions, gv),
 	})
 	for _, r := range remotes {
 		account := ""
@@ -1999,14 +2010,16 @@ func buildSections(local LocalHost, remotes []RemoteResult, gv groupView, localA
 			account = r.Usage.Account
 		}
 		out = append(out, section{
-			name:      r.Name,
-			host:      r.Name,
-			account:   account,
-			hostUsage: r.HostUsage,
-			rows:      filterSessionRows(r.Sessions, gv),
-			error:     r.Error,
-			loading:   r.Loading,
-			stale:     r.Stale,
+			name:            r.Name,
+			host:            r.Name,
+			account:         account,
+			provider:        r.ClaudeProvider,
+			providerProject: r.ClaudeProviderProject,
+			hostUsage:       r.HostUsage,
+			rows:            filterSessionRows(r.Sessions, gv),
+			error:           r.Error,
+			loading:         r.Loading,
+			stale:           r.Stale,
 		})
 	}
 	return out
@@ -2130,19 +2143,30 @@ func formatHostLoad(load *LoadAverage, cores int) string {
 // width count escape bytes and break the alignment. An unknown account appends
 // nothing at all (no placeholder, no dash), so a heading without one stays
 // byte-identical to the layout from before the label existed.
-func renderHostHeading(w io.Writer, sec section, nameWidth int) {
+//
+// A host billed through Vertex or Bedrock (sec.provider) shows the provider
+// instead of the email, which is not what it spends: "vertex <project>",
+// dimmed like the vertex usage line's "vx" label, with the project left off
+// when the line would not fit in cols (cols <= 0: always fits).
+func renderHostHeading(w io.Writer, sec section, nameWidth, cols int) {
 	paddedName := fmt.Sprintf("%-*s", nameWidth, sec.name)
-	account := ""
-	if sec.account != "" {
-		account = "  " + dim(sec.account)
-	}
-	fmt.Fprintf(w, "  %s  CPU %s  MEM %s  DISK %s  LOAD %s%s\n",
+	head := fmt.Sprintf("  %s  CPU %s  MEM %s  DISK %s  LOAD %s",
 		bold(paddedName),
 		formatHostBar(sec.hostUsage.CPUPercent),
 		formatHostBar(sec.hostUsage.MemoryPercent),
 		formatHostBar(sec.hostUsage.DiskPercent),
-		formatHostLoad(sec.hostUsage.Load, sec.hostUsage.NumCPU),
-		account)
+		formatHostLoad(sec.hostUsage.Load, sec.hostUsage.NumCPU))
+	account := ""
+	switch {
+	case sec.provider != "":
+		account = "  " + dim(claudeProviderLabel(sec.provider, sec.providerProject))
+		if sec.providerProject != "" && cols > 0 && visualLen(head+account) > cols {
+			account = "  " + dim(claudeProviderLabel(sec.provider, ""))
+		}
+	case sec.account != "":
+		account = "  " + dim(sec.account)
+	}
+	fmt.Fprintln(w, head+account)
 }
 
 // plural renders a count with its word, pluralizing the word for counts other
@@ -2284,7 +2308,11 @@ func BuildTableFrame(viewMode string, local LocalHost, remotes []RemoteResult, s
 		localKnown = localUsage.KnownAccounts
 		localKnownGrok = localUsage.KnownGrokAccounts
 	}
-	sections := buildSections(local, remotes, gv, localAU.Account)
+	var localProvider claudeProviderInfo
+	if localUsage != nil {
+		localProvider = claudeProviderInfo{Provider: localUsage.ClaudeProvider, Project: localUsage.ClaudeProviderProject}
+	}
+	sections := buildSections(local, remotes, gv, localAU.Account, localProvider)
 	// Reserve each first-column slot only when at least one visible (post-filter)
 	// session needs it, so a frame with none of a given indicator stays
 	// byte-identical to the layout from before that slot existed.
@@ -2612,7 +2640,7 @@ func renderAllFull(w *frameWriter, sections []section, sel string, accounts []ac
 	}
 
 	// Local first.
-	renderHostHeading(w, sections[0], nameWidth)
+	renderHostHeading(w, sections[0], nameWidth, cols)
 	if len(sectionRows[0]) == 0 {
 		renderEmptyHostRow(w, sections[0].host, sel)
 	} else {
@@ -2621,7 +2649,7 @@ func renderAllFull(w *frameWriter, sections []section, sel string, accounts []ac
 	// Remote sections.
 	for i := 1; i < len(sections); i++ {
 		fmt.Fprintln(w)
-		renderHostHeading(w, sections[i], nameWidth)
+		renderHostHeading(w, sections[i], nameWidth, cols)
 		switch {
 		case sections[i].loading && sections[i].error == "" && len(sectionRows[i]) == 0:
 			fmt.Fprintln(w, "  "+dim("(loading...)"))
@@ -2719,7 +2747,7 @@ func renderAllIntermediate(w *frameWriter, sections []section, sel string, accou
 		}
 	}
 
-	renderHostHeading(w, sections[0], nameWidth)
+	renderHostHeading(w, sections[0], nameWidth, cols)
 	if len(sectionRows[0]) == 0 {
 		renderEmptyHostRow(w, sections[0].host, sel)
 	} else {
@@ -2727,7 +2755,7 @@ func renderAllIntermediate(w *frameWriter, sections []section, sel string, accou
 	}
 	for i := 1; i < len(sections); i++ {
 		fmt.Fprintln(w)
-		renderHostHeading(w, sections[i], nameWidth)
+		renderHostHeading(w, sections[i], nameWidth, cols)
 		switch {
 		case sections[i].loading && sections[i].error == "" && len(sectionRows[i]) == 0:
 			fmt.Fprintln(w, "  "+dim("(loading...)"))
@@ -2849,7 +2877,7 @@ func renderAllMinimal(w *frameWriter, sections []section, sel string, accounts [
 		}
 	}
 
-	renderHostHeading(w, sections[0], nameWidth)
+	renderHostHeading(w, sections[0], nameWidth, cols)
 	if len(sectionRows[0]) == 0 {
 		renderEmptyHostRow(w, sections[0].host, sel)
 	} else {
@@ -2857,7 +2885,7 @@ func renderAllMinimal(w *frameWriter, sections []section, sel string, accounts [
 	}
 	for i := 1; i < len(sections); i++ {
 		fmt.Fprintln(w)
-		renderHostHeading(w, sections[i], nameWidth)
+		renderHostHeading(w, sections[i], nameWidth, cols)
 		switch {
 		case sections[i].loading && sections[i].error == "" && len(sectionRows[i]) == 0:
 			fmt.Fprintln(w, "  "+dim("(loading...)"))

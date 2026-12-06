@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -112,25 +110,7 @@ func parseVertexSpendConfig(data []byte, defaultProject string) (vertexSpendConf
 // vertexDefaultProject is ANTHROPIC_VERTEX_PROJECT_ID from the env block of
 // ~/.claude/settings.json, "" on any failure.
 func vertexDefaultProject() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	data, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
-	if err != nil {
-		return ""
-	}
-	var st struct {
-		Env map[string]json.RawMessage `json:"env"`
-	}
-	if json.Unmarshal(data, &st) != nil {
-		return ""
-	}
-	var v string
-	if json.Unmarshal(st.Env["ANTHROPIC_VERTEX_PROJECT_ID"], &v) != nil {
-		return ""
-	}
-	return strings.TrimSpace(v)
+	return strings.TrimSpace(claudeSettingsEnv()["ANTHROPIC_VERTEX_PROJECT_ID"])
 }
 
 // vertexPrices is the built-in table with the config's entries laid over
