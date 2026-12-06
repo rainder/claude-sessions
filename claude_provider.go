@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -23,11 +22,11 @@ const (
 // claudeSettingsEnv is the string values of ~/.claude/settings.json's env
 // block, nil on any failure.
 func claudeSettingsEnv() map[string]string {
-	home, err := os.UserHomeDir()
+	path, err := claudeSettingsPath()
 	if err != nil {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
