@@ -38,8 +38,7 @@ type LocalHub struct {
 	wakeW  int           // write end: signaled after each successful collect
 }
 
-// NewLocalHub starts the collector goroutine and returns at once. It does not
-// collect right away: the TUI paints its first frame from one synchronous
+// NewLocalHub sets the hub up; Start runs it. It does not collect right away: the TUI paints its first frame from one synchronous
 // collect of its own, so an immediate second one would only repeat it. The
 // first background collect comes after interval, or sooner on Refresh.
 func NewLocalHub(collect func() ([]Session, error), interval time.Duration) (*LocalHub, error) {
@@ -62,9 +61,14 @@ func NewLocalHub(collect func() ([]Session, error), interval time.Duration) (*Lo
 		wakeR:    p[0],
 		wakeW:    p[1],
 	}
-	go h.run()
 	return h, nil
 }
+
+// Start runs the hub's goroutine; its ticker starts then. RunTUI calls it
+// after its one synchronous first-frame collect, so a slow first collect is
+// not joined by a second, concurrent one on the hub's first tick. A kick
+// sent before Start waits in the channel and runs at once. Call it once.
+func (h *LocalHub) Start() { go h.run() }
 
 // WakeFD returns a file descriptor that becomes readable after each
 // successful collect. The caller drains it on read.

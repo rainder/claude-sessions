@@ -133,9 +133,8 @@ func fetchSessionsFromServer(
 // A fresh Tailscale retry that fails turns the Tailscale leg off for
 // localTailscaleBackoff: later refreshes try loopback only (a refusal there
 // costs about a millisecond, so a service that starts is still found at
-// once). This runs on the TUI's input loop, and with no service on this host
-// the retry can hang until the deadline (macOS drops a SYN to its own
-// Tailscale address on a closed port), freezing keys for 750ms each refresh.
+// once). It runs every interval on the TUI's LocalHub, and a failing
+// Tailscale leg costs up to the localServiceDial cap each time.
 func fetchLocalServerSessions() ([]Session, error) {
 	now := localSessionsNow()
 	localSessionsHost.Lock()
@@ -262,6 +261,11 @@ func tryLocalService(ctx context.Context, srv ServerConfig, tailscale func(conte
 		if ts := tailscale(ctx); ts != "" && ts != srv.Host {
 			srv.Host = ts
 			if derr := localServiceDial(ctx, hostPort(srv.Host, srv.Port)); derr != nil {
+				// The caller's own budget ran out during the check: that is
+				// a timeout, not proof that nothing listens.
+				if cerr := ctx.Err(); cerr != nil {
+					return srv, 0, cerr
+				}
 				return srv, 0, fmt.Errorf("%s: %w", hostPort(srv.Host, srv.Port), errNoLocalService)
 			}
 			status, err = attempt(ctx, srv)

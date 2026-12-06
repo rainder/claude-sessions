@@ -48,6 +48,7 @@ func newTestLocalHub(t *testing.T, collect func() ([]Session, error), interval t
 	if err != nil {
 		t.Fatalf("NewLocalHub: %v", err)
 	}
+	h.Start()
 	return h
 }
 

@@ -143,6 +143,17 @@ func RunTUI(interval time.Duration) error {
 	// background (see kill_async.go). Declared here (ahead of makeCtx) so
 	// makeCtx's killInFlight closure can read it directly.
 	var killJobs []*killJob
+	// killedLocal holds local sessions whose kill job succeeded but which a
+	// LocalHub snapshot may still list: the collect runs off this loop, so a
+	// snapshot taken before the process died can land after the job did.
+	// Those rows are dropped at once and kept out of later snapshots until
+	// one no longer lists them, and killInFlight keeps refusing a second
+	// Ctrl+X on them (it would reattest a dead pid and toast a false
+	// "kill failed").
+	killedLocal := map[killedKey]bool{}
+	dropKilledLocal := func(rows []Session, prune bool) []Session {
+		return filterKilledLocal(rows, killedLocal, prune)
+	}
 
 	// Remote fetches run in a background goroutine so the render loop never
 	// blocks on a slow/unreachable host (the per-host HTTP timeout is 5s,
@@ -469,7 +480,7 @@ func RunTUI(interval time.Duration) error {
 	// applyLocal takes the local hub's latest snapshot (a copy this loop owns)
 	// and settles, used when wakeLocal fires.
 	applyLocal := func() {
-		local = localHub.Snapshot()
+		local = dropKilledLocal(localHub.Snapshot(), true)
 		settleRows(true)
 		markInspectorEndedIfGone()
 	}
@@ -652,6 +663,13 @@ func RunTUI(interval time.Duration) error {
 			// re-attempt worktree removal, spuriously popping the resurrect
 			// prompt over a worktree the first job already cleaned up.
 			killInFlight: func(host string, pid int) bool {
+				if host == "" {
+					for k := range killedLocal {
+						if k.pid == pid {
+							return true
+						}
+					}
+				}
 				for _, j := range killJobs {
 					if j.session.Host != host || j.session.PID != pid {
 						continue
@@ -681,11 +699,15 @@ func RunTUI(interval time.Duration) error {
 		// diffing against a now-stale model.
 		screen.Invalidate()
 		for _, res := range done {
+			if res.err == nil && res.session.Host == "" {
+				killedLocal[killedKey{pid: res.session.PID, sessionID: res.session.SessionID}] = true
+			}
 			if msg := finishKillJob(makeCtx(), res); msg != "" {
 				toast = msg
 				toastUntil = time.Now().Add(4 * time.Second)
 			}
 		}
+		local = dropKilledLocal(local, false)
 		return true
 	}
 
@@ -832,6 +854,7 @@ func RunTUI(interval time.Duration) error {
 	} else {
 		localHub.Refresh()
 	}
+	localHub.Start()
 	settleRows(true)
 	render()
 
@@ -1712,4 +1735,38 @@ func renderHelp(sortMode string, groupSortOn bool) string {
 	fmt.Fprintln(&b)
 	fmt.Fprintln(&b, dim("press any key to return"))
 	return b.String()
+}
+
+// killedKey names a local session whose kill succeeded (see killedLocal in
+// RunTUI). The session id guards against a recycled pid.
+type killedKey struct {
+	pid       int
+	sessionID string
+}
+
+// filterKilledLocal drops rows whose session is in killed. With prune, it
+// also forgets every killed entry rows no longer list: a fresh snapshot
+// without the row means the collect saw the process gone.
+func filterKilledLocal(rows []Session, killed map[killedKey]bool, prune bool) []Session {
+	if len(killed) == 0 {
+		return rows
+	}
+	seen := map[killedKey]bool{}
+	out := rows[:0:0]
+	for _, s := range rows {
+		k := killedKey{pid: s.PID, sessionID: s.SessionID}
+		if killed[k] {
+			seen[k] = true
+			continue
+		}
+		out = append(out, s)
+	}
+	if prune {
+		for k := range killed {
+			if !seen[k] {
+				delete(killed, k)
+			}
+		}
+	}
+	return out
 }
