@@ -104,6 +104,9 @@ func (s *server) fleetAccountNames(provider string) ([]string, error) {
 	}
 	out := make([]string, 0, len(names))
 	for _, n := range names {
+		if provider != accountToolGrok && n == claudeProviderVertex {
+			continue // the name switches to Vertex; such a snapshot is unreachable
+		}
 		if accountNameOK(n) {
 			out = append(out, n)
 		}
@@ -344,7 +347,7 @@ func (s *server) fleetAccountSwitch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, fleetSwitchResult{Code: "unknown_account", Error: "no saved account by that name"})
 		return
 	}
-	done, err := s.fleetDoSwitch(provider, name, "", func(old string) (string, string, string) {
+	done, err := s.fleetDoSwitch(provider, name, "", false, func(old string) (string, string, string) {
 		prev := old
 		if prev == "" {
 			prev = "-"
@@ -399,7 +402,13 @@ var (
 // its text can name accounts by email, so it goes to stderr only. Warnings
 // go to stderr too. A switch logs one log.jsonl line, and types one event
 // line into FLEET after the lock is released.
-func (s *server) fleetDoSwitch(provider, name, from string, msgs fleetSwitchMsgs) (fleetSwitchDone, error) {
+//
+// A claude host billed through Vertex counts as on "vertex": old is "vertex",
+// so naming the live account leaves Vertex (the page chip, deliberately) and
+// the log and FLEET line say so. unlessVertex (the auto-switch loop) refuses
+// such a host with errOnVertex instead, here and again under the account lock
+// (switchAccountUnlessVertex), before anything is logged or sent.
+func (s *server) fleetDoSwitch(provider, name, from string, unlessVertex bool, msgs fleetSwitchMsgs) (fleetSwitchDone, error) {
 	f := &s.fleet
 	if !f.switchMu.TryLock() {
 		return fleetSwitchDone{}, errFleetSwitchBusy
@@ -411,13 +420,28 @@ func (s *server) fleetDoSwitch(provider, name, from string, msgs fleetSwitchMsgs
 		}
 	}()
 	old := s.fleetAccountCurrent(provider)
+	if provider == accountToolClaude && s.auto.claudeProvider() == claudeProviderVertex {
+		if unlessVertex {
+			return fleetSwitchDone{Old: claudeProviderVertex}, errOnVertex
+		}
+		old = claudeProviderVertex
+	}
 	if old == name {
 		return fleetSwitchDone{Old: old, Noop: true}, nil
 	}
 	if from != "" && old != from {
 		return fleetSwitchDone{Old: old}, errFleetSwitchMoved
 	}
-	_, warnings, err := s.switchAccountTo(provider, name)
+	var warnings []string
+	var err error
+	if unlessVertex && provider == accountToolClaude {
+		_, warnings, err = s.switchClaudeUnlessVertex(name)
+	} else {
+		_, warnings, err = s.switchAccountTo(provider, name)
+	}
+	if errors.Is(err, errOnVertex) {
+		return fleetSwitchDone{Old: claudeProviderVertex}, err
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fleet: %s account switch to %s failed: %v\n", provider, name, err)
 		return fleetSwitchDone{Old: old}, err

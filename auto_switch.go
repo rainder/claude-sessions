@@ -546,13 +546,19 @@ func (s *server) autoSwitchRun(cfg autoSwitchConfig, active, target claudeUsageN
 	d := &s.auto
 	fromPct, toPct := autoSwitchPct(active.SevenDay.Pct), autoSwitchPct(target.SevenDay.Pct)
 	t := autoSwitchThreshold(cfg.Threshold)
-	done, err := s.fleetDoSwitch(accountToolClaude, target.Name, active.Name, func(old string) (string, string, string) {
+	done, err := s.fleetDoSwitch(accountToolClaude, target.Name, active.Name, true, func(old string) (string, string, string) {
 		return "auto-switch",
 			fmt.Sprintf("claude account %s -> %s (7-day %d%% -> %d%%, threshold %s%%)", old, target.Name, fromPct, toPct, t),
 			autoSwitchEventText(old, target.Name, fromPct, toPct, cfg.Threshold)
 	})
 	if errors.Is(err, errFleetSwitchBusy) {
 		d.logf("busy: another switch is running; retry next poll")
+		return
+	}
+	if errors.Is(err, errOnVertex) {
+		// The host went onto Vertex after this tick's check. Never taken off
+		// it automatically: a quiet skip, no record, no FLEET line.
+		d.logf("skipped code=%s: claude bills through vertex on this host", codeOnVertex)
 		return
 	}
 	rec := &autoSwitchRecord{From: active.Name, To: target.Name, FromPct: fromPct, ToPct: toPct,

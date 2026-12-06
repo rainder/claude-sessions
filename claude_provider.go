@@ -7,7 +7,7 @@ import (
 )
 
 // Which API this host's Claude Code bills through. A host whose
-// ~/.claude/settings.json env (or the process env) sets
+// ~/.claude/settings.json env sets
 // CLAUDE_CODE_USE_VERTEX or CLAUDE_CODE_USE_BEDROCK does not spend the live
 // subscription account, so the TUI labels it with the provider instead of
 // that account's email, and the auto-switch loop leaves it alone. A free
@@ -53,21 +53,18 @@ func claudeEnvTruthy(v string) bool {
 	return v == "1" || v == "true"
 }
 
-// claudeProvider is "vertex" or "bedrock" when this host's Claude Code bills
-// through that API (settings.json env or the process env), "" for the
-// subscription account. project is ANTHROPIC_VERTEX_PROJECT_ID for vertex
-// (settings.json first, as claude reads it), else "".
+// claudeProvider is "vertex" or "bedrock" when new Claude Code sessions on
+// this host bill through that API, "" for the subscription account. It reads
+// ~/.claude/settings.json env only, never the process env: a Claude Code
+// child process inherits settings.json's env, so a TUI or CLI started inside
+// a Vertex session would keep reading "vertex" after a switch removed the
+// keys. project is ANTHROPIC_VERTEX_PROJECT_ID for vertex, else "".
 func claudeProvider() (provider, project string) {
 	env := claudeSettingsEnv()
-	flag := func(key string) bool { return claudeEnvTruthy(env[key]) || claudeEnvTruthy(os.Getenv(key)) }
 	switch {
-	case flag("CLAUDE_CODE_USE_VERTEX"):
-		project = strings.TrimSpace(env["ANTHROPIC_VERTEX_PROJECT_ID"])
-		if project == "" {
-			project = strings.TrimSpace(os.Getenv("ANTHROPIC_VERTEX_PROJECT_ID"))
-		}
-		return claudeProviderVertex, project
-	case flag("CLAUDE_CODE_USE_BEDROCK"):
+	case claudeEnvTruthy(env["CLAUDE_CODE_USE_VERTEX"]):
+		return claudeProviderVertex, strings.TrimSpace(env["ANTHROPIC_VERTEX_PROJECT_ID"])
+	case claudeEnvTruthy(env["CLAUDE_CODE_USE_BEDROCK"]):
 		return claudeProviderBedrock, ""
 	}
 	return "", ""

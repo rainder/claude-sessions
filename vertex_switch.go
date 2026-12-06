@@ -27,6 +27,11 @@ import (
 // suffix, so snapshotAccountNames never lists it as an account.
 const vertexSnapshotFile = "provider-vertex.json"
 
+// subscriptionSnapshotFile is the other side: the Vertex-type env keys
+// (vertexProviderEnvKey) the host carried on the subscription, saved when it
+// switches to Vertex and put back when it leaves. Same shape and mode.
+const subscriptionSnapshotFile = "provider-subscription.json"
+
 // vertexGcloudTimeout bounds the readiness check run before a switch to
 // Vertex.
 const vertexGcloudTimeout = 20 * time.Second
@@ -73,6 +78,16 @@ var vertexSnapshotPath = func() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".claude", vertexSnapshotFile), nil
+}
+
+// subscriptionSnapshotPath is ~/.claude/provider-subscription.json. A seam
+// like claudeSettingsPath.
+var subscriptionSnapshotPath = func() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".claude", subscriptionSnapshotFile), nil
 }
 
 // vertexGcloudReady checks that `gcloud auth application-default
@@ -223,30 +238,23 @@ func encodeJSONObjectRaw(m map[string]json.RawMessage) []byte {
 	return b.Bytes()
 }
 
-// vertexSnapshot is provider-vertex.json's shape.
-type vertexSnapshot struct {
+// providerEnvSnapshot is provider-vertex.json's and
+// provider-subscription.json's shape.
+type providerEnvSnapshot struct {
 	Env map[string]string `json:"env"`
 }
 
-// readVertexSnapshot is the saved Vertex env, Vertex keys only (a hand-edited
-// file cannot smuggle any other key into settings.json). A missing or empty
-// file, or one without a truthy CLAUDE_CODE_USE_VERTEX, is
-// errNoVertexSnapshot: restoring it would not put the host on Vertex.
-func readVertexSnapshot() (map[string]string, error) {
-	path, err := vertexSnapshotPath()
-	if err != nil {
-		return nil, err
-	}
+// readProviderEnvSnapshot reads one provider env snapshot, Vertex-type keys
+// only (a hand-edited file cannot smuggle any other key into settings.json).
+// A missing file is os.ErrNotExist (wrapped).
+func readProviderEnvSnapshot(path, base string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w on this host (%s is missing) — it is saved the first time the host switches from Vertex to an account", errNoVertexSnapshot, vertexSnapshotFile)
-	}
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", vertexSnapshotFile, err)
+		return nil, fmt.Errorf("read %s: %w", base, err)
 	}
-	var snap vertexSnapshot
+	var snap providerEnvSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
-		return nil, fmt.Errorf("%w: %s does not parse: %v", errNoVertexSnapshot, vertexSnapshotFile, err)
+		return nil, fmt.Errorf("%s does not parse: %v", base, err)
 	}
 	env := make(map[string]string, len(snap.Env))
 	for k, v := range snap.Env {
@@ -254,23 +262,100 @@ func readVertexSnapshot() (map[string]string, error) {
 			env[k] = v
 		}
 	}
+	return env, nil
+}
+
+// writeProviderEnvSnapshot saves env to path, 0600, atomically.
+func writeProviderEnvSnapshot(path string, env map[string]string) error {
+	if env == nil {
+		env = map[string]string{}
+	}
+	data, err := json.MarshalIndent(providerEnvSnapshot{Env: env}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(data, '\n'), 0600)
+}
+
+// readVertexSnapshot is the saved Vertex env. A missing or unparsable file,
+// or one without a truthy CLAUDE_CODE_USE_VERTEX, is errNoVertexSnapshot:
+// restoring it would not put the host on Vertex.
+func readVertexSnapshot() (map[string]string, error) {
+	path, err := vertexSnapshotPath()
+	if err != nil {
+		return nil, err
+	}
+	env, err := readProviderEnvSnapshot(path, vertexSnapshotFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w on this host (%s is missing) — it is saved the first time the host switches from Vertex to an account", errNoVertexSnapshot, vertexSnapshotFile)
+	}
+	if err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", errNoVertexSnapshot, err)
+	}
 	if !claudeEnvTruthy(env["CLAUDE_CODE_USE_VERTEX"]) {
 		return nil, fmt.Errorf("%w: %s does not turn CLAUDE_CODE_USE_VERTEX on", errNoVertexSnapshot, vertexSnapshotFile)
 	}
 	return env, nil
 }
 
-// writeVertexSnapshot saves env as provider-vertex.json, 0600, atomically.
+// writeVertexSnapshot saves env as provider-vertex.json.
 func writeVertexSnapshot(env map[string]string) error {
 	path, err := vertexSnapshotPath()
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(vertexSnapshot{Env: env}, "", "  ")
+	return writeProviderEnvSnapshot(path, env)
+}
+
+// readSubscriptionSnapshot is the Vertex-type keys the host carried on the
+// subscription side (a subscription-form ANTHROPIC_DEFAULT_OPUS_MODEL, say),
+// saved when it last switched to Vertex. Missing or unparsable is none: a
+// stray file must not keep a host on Vertex. A truthy CLAUDE_CODE_USE_VERTEX
+// is dropped, so restoring it never puts the host back on Vertex.
+func readSubscriptionSnapshot() map[string]string {
+	path, err := subscriptionSnapshotPath()
+	if err != nil {
+		return nil
+	}
+	env, err := readProviderEnvSnapshot(path, subscriptionSnapshotFile)
+	if err != nil {
+		return nil
+	}
+	if claudeEnvTruthy(env["CLAUDE_CODE_USE_VERTEX"]) {
+		delete(env, "CLAUDE_CODE_USE_VERTEX")
+	}
+	return env
+}
+
+// writeSubscriptionSnapshot saves env as provider-subscription.json.
+func writeSubscriptionSnapshot(env map[string]string) error {
+	path, err := subscriptionSnapshotPath()
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, append(data, '\n'), 0600)
+	return writeProviderEnvSnapshot(path, env)
+}
+
+// settingsProviderKeys is settings.json env's Vertex-type keys with string
+// values: the set a provider switch saves and removes. Non-string values are
+// neither saved nor removed, so every restore is exact.
+func settingsProviderKeys(env map[string]string) map[string]string {
+	out := make(map[string]string)
+	for k, v := range env {
+		if vertexProviderEnvKey(k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// keyIn is a patchClaudeSettingsEnv remove func for exactly env's keys.
+func keyIn(env map[string]string) func(string) bool {
+	return func(k string) bool { _, ok := env[k]; return ok }
 }
 
 // vertexSwitchLabel is what a switch to Vertex reports where an account
@@ -286,9 +371,12 @@ func vertexSwitchLabel(project string) string {
 // already holding the account lock. The step order is the contract: refuse
 // while the pending-switch marker is armed → no-op when the host already
 // bills through Vertex (touch nothing) → require the saved Vertex env
-// (errNoVertexSnapshot) → gcloud readiness (errGcloudNotReady) → warn about
-// live sessions (never refuse) → patch settings.json env. The OAuth
-// credential and ~/.claude.json are never touched.
+// (errNoVertexSnapshot) → gcloud readiness (errGcloudNotReady; skipped when
+// that env sets CLAUDE_CODE_SKIP_VERTEX_AUTH) → warn about live sessions
+// (never refuse) → save the subscription side's Vertex-type keys to
+// provider-subscription.json → one settings.json write that removes them and
+// sets the Vertex env. The OAuth credential and ~/.claude.json are never
+// touched.
 func switchToVertexLocked() (string, []string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -304,12 +392,18 @@ func switchToVertexLocked() (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if err := vertexGcloudReady(context.Background()); err != nil {
-		return "", nil, fmt.Errorf("%w on this host (%v) — run 'gcloud auth application-default login' there first",
-			errGcloudNotReady, err)
+	if !claudeEnvTruthy(env["CLAUDE_CODE_SKIP_VERTEX_AUTH"]) {
+		if err := vertexGcloudReady(context.Background()); err != nil {
+			return "", nil, fmt.Errorf("%w on this host (%v) — run 'gcloud auth application-default login' there first",
+				errGcloudNotReady, err)
+		}
 	}
 	warnings := vertexSessionWarnings()
-	if err := patchClaudeSettingsEnv(env, nil); err != nil {
+	sub := settingsProviderKeys(claudeSettingsEnv())
+	if err := writeSubscriptionSnapshot(sub); err != nil {
+		return "", warnings, fmt.Errorf("save the subscription settings to %s: %w", subscriptionSnapshotFile, err)
+	}
+	if err := patchClaudeSettingsEnv(env, keyIn(sub)); err != nil {
 		return "", warnings, fmt.Errorf("write the Vertex settings into settings.json: %w", err)
 	}
 	return vertexSwitchLabel(env["ANTHROPIC_VERTEX_PROJECT_ID"]), warnings, nil
@@ -317,32 +411,29 @@ func switchToVertexLocked() (string, []string, error) {
 
 // leaveVertexLocked takes a host billed through Vertex in settings.json off
 // it, already holding the account lock: the Vertex env keys are saved to
-// provider-vertex.json, then removed from settings.json. It returns the
-// function that puts them back, or nil (and does nothing) when settings.json
-// does not turn Vertex on. Only string values are saved, and only the saved
-// keys are removed, so the restore is exact.
+// provider-vertex.json, then one settings.json write removes them and puts
+// back provider-subscription.json's keys (if any). It returns the function
+// that undoes that write, or nil (and does nothing) when settings.json does
+// not turn Vertex on.
 func leaveVertexLocked() (func() error, error) {
 	env := claudeSettingsEnv()
 	if !claudeEnvTruthy(env["CLAUDE_CODE_USE_VERTEX"]) {
 		return nil, nil
 	}
-	saved := make(map[string]string)
-	for k, v := range env {
-		if vertexProviderEnvKey(k) {
-			saved[k] = v
-		}
-	}
+	saved := settingsProviderKeys(env)
 	if err := writeVertexSnapshot(saved); err != nil {
 		return nil, fmt.Errorf("save the Vertex settings to %s: %w", vertexSnapshotFile, err)
 	}
-	if err := patchClaudeSettingsEnv(nil, func(k string) bool { _, ok := saved[k]; return ok }); err != nil {
+	sub := readSubscriptionSnapshot()
+	if err := patchClaudeSettingsEnv(sub, keyIn(saved)); err != nil {
 		return nil, fmt.Errorf("remove the Vertex settings from settings.json: %w", err)
 	}
-	return func() error { return patchClaudeSettingsEnv(saved, nil) }, nil
+	return func() error { return patchClaudeSettingsEnv(saved, keyIn(sub)) }, nil
 }
 
 // vertexSessionWarnings is a switch to Vertex's advisory list: sessions
-// already running keep billing the way they started. A collection failure
+// already running may keep billing the way they started (whether Claude Code
+// re-reads settings.json env mid-session is unverified). A collection failure
 // yields none, as in switchSessionWarnings.
 func vertexSessionWarnings() []string {
 	sessions, err := collectSessionsForSwitch()
@@ -350,12 +441,38 @@ func vertexSessionWarnings() []string {
 		return nil
 	}
 	n, list := sessionPIDList(sessions)
-	noun, verb := "session is", "It keeps"
+	noun, verb := "session is", "It may keep"
 	if n != 1 {
-		noun, verb = "sessions are", "They keep"
+		noun, verb = "sessions are", "They may keep"
 	}
 	return []string{fmt.Sprintf("%d Claude Code %s still running (pid %s). %s billing the subscription "+
-		"account until restarted; only sessions started from now on use Vertex.", n, noun, list, verb)}
+		"account until restarted; sessions started from now on use Vertex.", n, noun, list, verb)}
+}
+
+// errOnVertex: switchAccountUnlessVertex refused because settings.json bills
+// this host through Vertex. The auto-switch loop reads it as a quiet skip.
+var errOnVertex = errors.New("this host bills through Vertex")
+
+// codeOnVertex is errOnVertex's code in the auto-switch log.
+const codeOnVertex = "on_vertex"
+
+// switchAccountUnlessVertex is switchAccount for a caller that must never
+// take a host off Vertex (the auto-switch loop): under the same account lock,
+// it refuses with errOnVertex while settings.json turns Vertex on, so a
+// switch to Vertex landing between the caller's check and this call cannot
+// be undone.
+func switchAccountUnlessVertex(name string) (string, []string, error) {
+	var email string
+	var warnings []string
+	err := withAccountLock(func() error {
+		if claudeEnvTruthy(claudeSettingsEnv()["CLAUDE_CODE_USE_VERTEX"]) {
+			return errOnVertex
+		}
+		var err error
+		email, warnings, err = switchAccountLocked(name)
+		return err
+	})
+	return email, warnings, err
 }
 
 // vertexAccountEntry is GET /usage's knownAccounts entry for Vertex

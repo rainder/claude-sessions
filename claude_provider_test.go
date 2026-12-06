@@ -39,11 +39,14 @@ func TestClaudeProvider(t *testing.T) {
 		{"settings 0", `{"CLAUDE_CODE_USE_VERTEX":"0"}`, nil, "", ""},
 		{"settings empty", `{"CLAUDE_CODE_USE_VERTEX":""}`, nil, "", ""},
 		{"settings non-string", `{"CLAUDE_CODE_USE_VERTEX":1}`, nil, "", ""},
-		{"process env vertex", "", map[string]string{"CLAUDE_CODE_USE_VERTEX": "true", "ANTHROPIC_VERTEX_PROJECT_ID": "env-p"}, "vertex", "env-p"},
-		{"settings project wins", `{"ANTHROPIC_VERTEX_PROJECT_ID":"set-p"}`, map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "env-p"}, "vertex", "set-p"},
+		// The process env never counts: a Claude child process inherits
+		// settings.json's env, which may no longer be on disk.
+		{"process env vertex ignored", "", map[string]string{"CLAUDE_CODE_USE_VERTEX": "true", "ANTHROPIC_VERTEX_PROJECT_ID": "env-p"}, "", ""},
+		{"process env flag ignored beside a settings project", `{"ANTHROPIC_VERTEX_PROJECT_ID":"set-p"}`, map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_VERTEX_PROJECT_ID": "env-p"}, "", ""},
+		{"process env project ignored", `{"CLAUDE_CODE_USE_VERTEX":"1"}`, map[string]string{"ANTHROPIC_VERTEX_PROJECT_ID": "env-p"}, "vertex", ""},
 		{"process env false", "", map[string]string{"CLAUDE_CODE_USE_VERTEX": "no"}, "", ""},
 		{"settings bedrock", `{"CLAUDE_CODE_USE_BEDROCK":"1","ANTHROPIC_VERTEX_PROJECT_ID":"p"}`, nil, "bedrock", ""},
-		{"process env bedrock", "", map[string]string{"CLAUDE_CODE_USE_BEDROCK": "True"}, "bedrock", ""},
+		{"process env bedrock ignored", "", map[string]string{"CLAUDE_CODE_USE_BEDROCK": "True"}, "", ""},
 		{"vertex before bedrock", `{"CLAUDE_CODE_USE_BEDROCK":"1","CLAUDE_CODE_USE_VERTEX":"1"}`, nil, "vertex", ""},
 		{"torn settings", `{`, nil, "", ""},
 	}

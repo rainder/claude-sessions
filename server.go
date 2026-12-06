@@ -973,6 +973,16 @@ func (s *server) switchAccountTo(tool, name string) (string, []string, error) {
 	}
 }
 
+// switchClaudeUnlessVertex is switchAccountTo for claude through
+// switchAccountUnlessVertex (the auto-switch loop's path); the switchAcct
+// seam stands in for both.
+func (s *server) switchClaudeUnlessVertex(name string) (string, []string, error) {
+	if s.switchAcct != nil {
+		return s.switchAcct(accountToolClaude, name)
+	}
+	return switchAccountUnlessVertex(name)
+}
+
 // attestSession re-reads the one file that establishes identity for pid,
 // picking the store the row's own tool names. Claude's per-pid session file is
 // behind the s.attest seam; grok's registry is behind grokSessionLookup

@@ -505,17 +505,18 @@ func TestSwitchAccountLeavesVertexForOtherAccount(t *testing.T) {
 // Vertex keys were removed, so they are put back and the host stays on Vertex.
 func TestSwitchAccountLeavingVertexRollsBack(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(f *accountFixture)
+		name      string
+		setup     func(f *accountFixture)
+		wantArmed bool
 	}{
 		{"credential validation", func(f *accountFixture) {
 			f.setSnapshotCred("home", credBlobAt("tok-home", time.Time{}, time.Now().Add(-time.Hour)))
-		}},
+		}, false},
 		{"snapshot rotation", func(f *accountFixture) {
 			stubOAuthRefresh(f.t, func(string, []string) (*oauthTokenResponse, error) {
 				return nil, &oauthRefreshError{Status: 400, Code: "invalid_grant"}
 			})
-		}},
+		}, false},
 		{"credential write", func(f *accountFixture) {
 			if runtime.GOOS != "darwin" {
 				f.t.Skip("the live credential goes through the keychain seam on darwin only")
@@ -523,7 +524,7 @@ func TestSwitchAccountLeavingVertexRollsBack(t *testing.T) {
 			prev := keychainWrite
 			keychainWrite = func([]byte) error { return errors.New("keychain write: exit status 1") }
 			f.t.Cleanup(func() { keychainWrite = prev })
-		}},
+		}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -534,6 +535,11 @@ func TestSwitchAccountLeavingVertexRollsBack(t *testing.T) {
 			f.setLive("tok-work")
 			f.setIdentity("andy@work.example")
 			c.setup(f)
+			// The subscription side's keys are set by the leave and must be
+			// taken out again by the rollback.
+			if err := writeSubscriptionSnapshot(map[string]string{"ANTHROPIC_MODEL": "sub-model", "ANTHROPIC_DEFAULT_OPUS_MODEL": "sub-opus"}); err != nil {
+				t.Fatal(err)
+			}
 			envBefore := readSettingsEnvRaw(t, path)
 
 			_, _, err := switchAccount("home")
@@ -557,6 +563,13 @@ func TestSwitchAccountLeavingVertexRollsBack(t *testing.T) {
 			}
 			if p, _ := claudeProvider(); p != claudeProviderVertex {
 				t.Fatalf("provider = %q after rollback", p)
+			}
+			armed := readPendingSwitchMarker(f.home) != ""
+			if armed != c.wantArmed {
+				t.Fatalf("pending marker armed = %v, want %v", armed, c.wantArmed)
+			}
+			if mentions := strings.Contains(err.Error(), "pending-switch marker is armed"); mentions != c.wantArmed {
+				t.Fatalf("err = %v, marker mention = %v, want %v", err, mentions, c.wantArmed)
 			}
 		})
 	}
@@ -740,7 +753,191 @@ func TestLocalPickerRowsVertex(t *testing.T) {
 
 func TestAccountSwitchToastVertexWarning(t *testing.T) {
 	got := accountSwitchToast("local", "vertex", "trecs-x", []string{"w"})
-	if got != "local: switched to vertex (trecs-x) — warning: running Claude sessions keep their old billing until restarted" {
+	if got != "local: switched to vertex (trecs-x) — warning: running Claude sessions may keep their old billing until restarted" {
 		t.Fatalf("toast = %q", got)
+	}
+	// A remote's answer is display-scrubbed.
+	if got := accountSwitchToast("box", "vertex", "p\x1b[2J\nx", nil); strings.ContainsAny(got, "\x1b\n") {
+		t.Fatalf("toast not scrubbed: %q", got)
+	}
+}
+
+// TestClaudeProviderIgnoresInheritedEnv: a TUI or CLI started inside a
+// Vertex session inherits CLAUDE_CODE_USE_VERTEX; once settings.json no
+// longer has it the host is on the subscription, and switch vertex patches.
+func TestClaudeProviderIgnoresInheritedEnv(t *testing.T) {
+	f, path := vertexFixture(t, `{"env": {"KEEP": "1"}}`)
+	f.setLive("tok-work")
+	t.Setenv("CLAUDE_CODE_USE_VERTEX", "1")
+	t.Setenv("ANTHROPIC_VERTEX_PROJECT_ID", "env-p")
+	if p, proj := claudeProvider(); p != "" || proj != "" {
+		t.Fatalf("claudeProvider = %q %q, want the subscription", p, proj)
+	}
+	writeVertexSnapshotFixture(t)
+	stubGcloudReady(t, func() error { return nil })
+	if _, _, err := switchAccount(claudeProviderVertex); err != nil {
+		t.Fatal(err)
+	}
+	if string(readSettingsEnvRaw(t, path)["CLAUDE_CODE_USE_VERTEX"]) != `"1"` {
+		t.Fatal("switch vertex no-opped on an inherited env")
+	}
+}
+
+func TestSwitchToVertexSkipsGcloudWithSkipAuth(t *testing.T) {
+	f, path := vertexFixture(t, `{}`) // the fixture's gcloud stub fails the test if it runs
+	f.setLive("tok-work")
+	if err := writeVertexSnapshot(map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "CLAUDE_CODE_SKIP_VERTEX_AUTH": "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := switchAccount(claudeProviderVertex); err != nil {
+		t.Fatal(err)
+	}
+	if string(readSettingsEnvRaw(t, path)["CLAUDE_CODE_SKIP_VERTEX_AUTH"]) != `"true"` {
+		t.Fatal("snapshot not applied")
+	}
+}
+
+// TestSubscriptionKeysSurviveRoundTrip: a subscription-form model key moves
+// to provider-subscription.json while on Vertex and comes back after.
+func TestSubscriptionKeysSurviveRoundTrip(t *testing.T) {
+	f, path := vertexFixture(t, `{"env": {"KEEP": "1", "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-5"}}`)
+	f.snapshot("work", "tok-work", "andy@work.example")
+	f.setLive("tok-work")
+	f.setIdentity("andy@work.example")
+	if err := writeVertexSnapshot(map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-5@20251101"}); err != nil {
+		t.Fatal(err)
+	}
+	stubGcloudReady(t, func() error { return nil })
+
+	if _, _, err := switchAccount(claudeProviderVertex); err != nil {
+		t.Fatal(err)
+	}
+	env := readSettingsEnvRaw(t, path)
+	if string(env["ANTHROPIC_DEFAULT_OPUS_MODEL"]) != `"claude-opus-4-5@20251101"` || string(env["KEEP"]) != `"1"` {
+		t.Fatalf("on Vertex env = %v", env)
+	}
+	if sub := readSubscriptionSnapshot(); sub["ANTHROPIC_DEFAULT_OPUS_MODEL"] != "claude-opus-4-5" || len(sub) != 1 {
+		t.Fatalf("subscription snapshot = %v", sub)
+	}
+
+	if _, _, err := switchAccount("work"); err != nil {
+		t.Fatal(err)
+	}
+	env = readSettingsEnvRaw(t, path)
+	if string(env["ANTHROPIC_DEFAULT_OPUS_MODEL"]) != `"claude-opus-4-5"` || string(env["KEEP"]) != `"1"` || len(env) != 2 {
+		t.Fatalf("back on the subscription env = %v", env)
+	}
+	if snap, _ := readVertexSnapshot(); snap["ANTHROPIC_DEFAULT_OPUS_MODEL"] != "claude-opus-4-5@20251101" {
+		t.Fatalf("vertex snapshot = %v", snap)
+	}
+}
+
+func TestReadSubscriptionSnapshotNeverTurnsVertexOn(t *testing.T) {
+	settingsHome(t, "")
+	if got := readSubscriptionSnapshot(); len(got) != 0 {
+		t.Fatalf("missing = %v", got)
+	}
+	if err := writeSubscriptionSnapshot(map[string]string{"CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_MODEL": "m", "PATH": "/x"}); err != nil {
+		t.Fatal(err)
+	}
+	got := readSubscriptionSnapshot()
+	if len(got) != 1 || got["ANTHROPIC_MODEL"] != "m" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestSwitchAccountUnlessVertex(t *testing.T) {
+	f, _ := vertexFixture(t, `{"env": {`+vertexEnvJSON+`}}`)
+	f.snapshot("work", "tok-work", "andy@work.example")
+	f.snapshot("home", "tok-home", "andy@home.example")
+	f.setLive("tok-work")
+	f.setIdentity("andy@work.example")
+	before := treeState(t, f.home)
+	if _, _, err := switchAccountUnlessVertex("home"); !errors.Is(err, errOnVertex) {
+		t.Fatalf("err = %v, want errOnVertex", err)
+	}
+	assertTreeUnchanged(t, f.home, before)
+
+	settings := filepath.Join(f.home, ".claude", "settings.json")
+	if err := os.WriteFile(settings, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if email, _, err := switchAccountUnlessVertex("home"); err != nil || email != "andy@home.example" {
+		t.Fatalf("off Vertex: %q %v", email, err)
+	}
+}
+
+// TestFleetChipLeavesVertexAndSaysSo: tapping the live account on a Vertex
+// host leaves Vertex, and the log and FLEET line name vertex as the old one.
+func TestFleetChipLeavesVertexAndSaysSo(t *testing.T) {
+	s, switches, events, _ := fleetAccountServer(t, []Session{{PID: 1, Name: "FLEET", Tmux: "FLEET-row:0.0"}})
+	s.auto.provider = func() string { return claudeProviderVertex }
+	w, out := postFleetSwitch(s, `{"provider":"claude","name":"home"}`, nil)
+	if w.Code != http.StatusOK || !out.OK || out.Noop || out.Previous != "vertex" {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if len(*switches) != 1 || (*switches)[0] != (fleetSwitchCall{"claude", "home"}) {
+		t.Fatalf("switches %v", *switches)
+	}
+	if len(*events) != 1 || !strings.Contains((*events)[0].text, "switched from vertex to home") {
+		t.Fatalf("events %v", *events)
+	}
+	lines := readFleetLogLines(t, s)
+	if len(lines) != 1 || lines[0].Text != "claude account vertex -> home" {
+		t.Fatalf("log %+v", lines)
+	}
+}
+
+// TestAutoSwitchNeverLeavesVertex: a host that went onto Vertex after the
+// tick's check is a quiet skip, whether fleetDoSwitch or the account lock
+// sees it.
+func TestAutoSwitchNeverLeavesVertex(t *testing.T) {
+	t.Run("seen before the switch", func(t *testing.T) {
+		h := autoSwitchTestServer(t)
+		calls := 0
+		h.s.auto.provider = func() string {
+			calls++
+			if calls == 1 {
+				return ""
+			}
+			return claudeProviderVertex
+		}
+		*h.usage = []claudeUsageNumbers{acct("home", true, 96), acct("work", false, 10)}
+		h.s.autoSwitchTick()
+		if len(*h.switches) != 0 || len(*h.events) != 0 {
+			t.Fatalf("switches %v events %v", *h.switches, *h.events)
+		}
+		if st := h.state(t); st.Last != nil {
+			t.Fatalf("recorded %+v", st.Last)
+		}
+		if l := h.autoLog(t); !strings.Contains(l, "code=on_vertex") {
+			t.Fatalf("auto log %q", l)
+		}
+	})
+	t.Run("seen under the account lock", func(t *testing.T) {
+		h := autoSwitchTestServer(t)
+		h.s.switchAcct = func(string, string) (string, []string, error) { return "", nil, errOnVertex }
+		*h.usage = []claudeUsageNumbers{acct("home", true, 96), acct("work", false, 10)}
+		h.s.autoSwitchTick()
+		if len(*h.events) != 0 {
+			t.Fatalf("events %v", *h.events)
+		}
+		if st := h.state(t); st.Last != nil {
+			t.Fatalf("recorded %+v", st.Last)
+		}
+		if l := h.autoLog(t); !strings.Contains(l, "code=on_vertex") {
+			t.Fatalf("auto log %q", l)
+		}
+	})
+}
+
+func TestFleetAccountNamesDropVertex(t *testing.T) {
+	s, _, _, _ := fleetAccountServer(t, nil)
+	s.fleet.accountNames = func(string) ([]string, error) { return []string{"vertex", "work"}, nil }
+	if got, _ := s.fleetAccountNames(accountToolClaude); len(got) != 1 || got[0] != "work" {
+		t.Fatalf("claude names = %v", got)
+	}
+	if got, _ := s.fleetAccountNames(accountToolGrok); len(got) != 2 {
+		t.Fatalf("grok names = %v", got)
 	}
 }

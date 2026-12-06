@@ -542,14 +542,17 @@ func applyAccountSwitch(host, name, tool string) (string, []string, error) {
 // (printAccountWarnings), which has a scrollback to land in.
 //
 // For vertex, email is the Vertex project (or "vertex") and the warning is
-// that running sessions keep their old billing.
+// that running sessions may keep their old billing.
 func accountSwitchToast(host, name, email string, warnings []string) string {
+	// email comes from the host that switched (a remote's answer), so it is
+	// display-scrubbed like any other remote text.
+	email = strings.ReplaceAll(fleetDisplayText(email), "\n", " ")
 	line := fmt.Sprintf("%s: switched to %s (%s)", host, name, email)
 	if len(warnings) == 0 {
 		return line
 	}
 	if name == claudeProviderVertex {
-		return line + " — warning: running Claude sessions keep their old billing until restarted"
+		return line + " — warning: running Claude sessions may keep their old billing until restarted"
 	}
 	return line + " — warning: running Claude sessions may overwrite this credential"
 }

@@ -60,16 +60,18 @@ func TestMain(m *testing.M) {
 	}
 	// A switch to Vertex runs gcloud's readiness check first.
 	vertexGcloudReady = func(context.Context) error { panic("test reached the real gcloud (readiness)") }
-	// settings.json and provider-vertex.json resolve under HOME, and a test
+	// settings.json and the provider-*.json snapshots resolve under HOME, and a test
 	// that forgets to isolate HOME must not read or patch the developer's
 	// real files (this Mac's settings.json bills through Vertex). Paths under
 	// the real home are an error, which reads as "no file".
 	realHome, _ := os.UserHomeDir()
 	claudeSettingsPath = isolatedClaudePath(realHome, "settings.json")
 	vertexSnapshotPath = isolatedClaudePath(realHome, vertexSnapshotFile)
+	subscriptionSnapshotPath = isolatedClaudePath(realHome, subscriptionSnapshotFile)
 	_ = os.Unsetenv("GROK_HOME")
-	// claudeProvider reads the process env too: a test run from a shell on a
-	// Vertex-billed host must not see that host's provider.
+	// claudeProvider reads settings.json only, but a test run from a shell on
+	// a Vertex-billed host still must not carry that host's provider env into
+	// anything that execs a child.
 	for _, k := range []string{"CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_VERTEX_PROJECT_ID"} {
 		_ = os.Unsetenv(k)
 	}

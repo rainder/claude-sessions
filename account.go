@@ -223,6 +223,13 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(name)
 		return err
 	}
+	// Flushed before the rename, so a crash cannot leave the new name
+	// pointing at an empty or partial file.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(name)
 		return err
@@ -234,6 +241,11 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.Rename(name, path); err != nil {
 		_ = os.Remove(name)
 		return err
+	}
+	// Best effort: make the rename itself durable.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
@@ -388,6 +400,12 @@ func switchAccountLocked(name string) (string, []string, error) {
 				"(they are saved in %s; 'claude-sessions account claude switch vertex' restores them)", err, rerr, vertexSnapshotFile)
 		} else {
 			err = fmt.Errorf("%w (this host stays on Vertex: its settings were put back)", err)
+		}
+		// A failure after step 4.5 (credential write, identity patch) leaves
+		// the marker armed: the parked credential may already be the target's.
+		if refusal := pendingSwitchRefusal(plan.home); refusal != nil {
+			err = fmt.Errorf("%w; the live credential may already have changed and the pending-switch marker "+
+				"is armed, so the next switch will refuse until it is cleared: %v", err, refusal)
 		}
 	}
 	return email, warnings, err
