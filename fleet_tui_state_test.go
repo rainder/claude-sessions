@@ -891,7 +891,7 @@ func fleetPanelSend(t *testing.T, st *fleetViewState, digit string, now time.Tim
 	return *st.send
 }
 
-// fleetDrawn is st after the list screen drew it at now, which starts r's
+// fleetDrawn is st after the list screen drew it at now, which starts R's
 // fleetLeanPickDelay on the selected card.
 func fleetDrawn(st *fleetViewState, now time.Time) *fleetViewState {
 	renderFleetView(st, 120, 40, now)
@@ -911,7 +911,7 @@ func TestFleetViewLeanPick(t *testing.T) {
 	t.Run("sends what the panel would", func(t *testing.T) {
 		want := fleetPanelSend(t, fleetTestState(leanView(), now), "2", now)
 		st := drawn(leanView())
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdSend {
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdSend {
 			t.Fatalf("cmd = %v, want send", cmd)
 		}
 		if st.panel != nil || !st.sending || st.send == nil || *st.send != want {
@@ -948,14 +948,14 @@ func TestFleetViewLeanPick(t *testing.T) {
 			c := fleetLeanCard()
 			tc.edit(&c)
 			st := drawn(fleetTestView(c))
-			if cmd := st.handleKey("r", false, at); cmd != fleetCmdRender || st.send != nil || st.sending || st.panel != nil {
+			if cmd := st.handleKey("R", false, at); cmd != fleetCmdRender || st.send != nil || st.sending || st.panel != nil {
 				t.Fatalf("cmd = %v send = %v sending = %v panel = %v", cmd, st.send, st.sending, st.panel)
 			}
 			if st.toast != tc.toast || st.toastKind != fleetToastWarn {
 				t.Fatalf("toast = %q kind = %v, want warn %q", st.toast, st.toastKind, tc.toast)
 			}
 			if st.leanPickable() {
-				t.Error("leanPickable on a card r refuses")
+				t.Error("leanPickable on a card R refuses")
 			}
 		})
 	}
@@ -967,7 +967,7 @@ func TestFleetViewLeanPick(t *testing.T) {
 		st.sel = fleetItemIndex(st.items, "a")
 		fleetDrawn(st, now)
 		const toast = "answered — press c, then a digit, to correct"
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdRender || st.send != nil || st.sending || st.toast != toast {
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdRender || st.send != nil || st.sending || st.toast != toast {
 			t.Fatalf("answered: cmd = %v send = %v toast = %q", cmd, st.send, st.toast)
 		}
 		st.handleKey("c", false, at)
@@ -975,37 +975,51 @@ func TestFleetViewLeanPick(t *testing.T) {
 			t.Fatalf("unlocked = %q leanPickable = %v", st.unlocked, st.leanPickable())
 		}
 		st.toast = ""
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdRender || st.send != nil || st.sending || st.toast != toast {
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdRender || st.send != nil || st.sending || st.toast != toast {
 			t.Fatalf("after c: cmd = %v send = %v toast = %q", cmd, st.send, st.toast)
 		}
-		if row := stripANSI(fleetBottomRow(st, at)); strings.Contains(row, "r FLEET's pick") {
+		if row := stripANSI(fleetBottomRow(st, at)); strings.Contains(row, "R FLEET's pick") {
 			t.Errorf("answered card: help row = %q", row)
+		}
+	})
+
+	t.Run("lowercase r is no key", func(t *testing.T) {
+		st := drawn(leanView())
+		if cmd := st.handleKey("r", false, at); cmd != fleetCmdNone || st.send != nil || st.sending || st.batch != nil || st.panel != nil || st.toast != "" {
+			t.Fatalf("r: cmd = %v send = %v batch = %v panel = %v toast = %q", cmd, st.send, st.batch, st.panel, st.toast)
+		}
+		if cmd := st.handleKey("A", false, at); cmd != fleetCmdRender || st.batch == nil || st.send != nil {
+			t.Fatalf("A: cmd = %v batch = %v send = %v", cmd, st.batch, st.send)
+		}
+		st.handleKey(KeyEsc, false, at)
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdSend || st.send == nil || st.send.CardID != "a" {
+			t.Fatalf("R: cmd = %v send = %+v", cmd, st.send)
 		}
 	})
 
 	t.Run("paste batch", func(t *testing.T) {
 		st := drawn(leanView())
-		if cmd := st.handleKey("r", true, at); cmd != fleetCmdNone || st.send != nil || st.sending {
-			t.Fatalf("batched r: cmd = %v send = %v", cmd, st.send)
+		if cmd := st.handleKey("R", true, at); cmd != fleetCmdNone || st.send != nil || st.sending {
+			t.Fatalf("batched R: cmd = %v send = %v", cmd, st.send)
 		}
 	})
 
 	t.Run("send in flight", func(t *testing.T) {
 		st := drawn(leanView())
 		st.sending = true
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdNone || st.send != nil {
-			t.Fatalf("r while sending: cmd = %v send = %v", cmd, st.send)
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdNone || st.send != nil {
+			t.Fatalf("R while sending: cmd = %v send = %v", cmd, st.send)
 		}
 	})
 
 	t.Run("just sent and unclear", func(t *testing.T) {
 		st := drawn(leanView())
 		st.justSent = "a"
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdRender || st.send != nil {
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdRender || st.send != nil {
 			t.Fatalf("justSent: cmd = %v send = %v", cmd, st.send)
 		}
 		st.justSent, st.unclear = "", "a"
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdRender || st.send != nil {
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdRender || st.send != nil {
 			t.Fatalf("unclear: cmd = %v send = %v", cmd, st.send)
 		}
 	})
@@ -1014,7 +1028,7 @@ func TestFleetViewLeanPick(t *testing.T) {
 		v := leanView()
 		delete(v.CardHashes, "a")
 		st := drawn(v)
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdNone || st.send != nil {
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdNone || st.send != nil {
 			t.Fatalf("cmd = %v send = %v", cmd, st.send)
 		}
 	})
@@ -1026,8 +1040,8 @@ func TestFleetViewLeanPick(t *testing.T) {
 		if !st.shipOn() {
 			t.Fatal("want the ship screen")
 		}
-		if cmd := st.handleKey("r", false, at); cmd == fleetCmdSend || st.send != nil || st.sending {
-			t.Fatalf("r on the ship: cmd = %v send = %v", cmd, st.send)
+		if cmd := st.handleKey("R", false, at); cmd == fleetCmdSend || st.send != nil || st.sending {
+			t.Fatalf("R on the ship: cmd = %v send = %v", cmd, st.send)
 		}
 	})
 
@@ -1035,24 +1049,24 @@ func TestFleetViewLeanPick(t *testing.T) {
 		st := drawn(leanView())
 		st.clarify = &fleetClarifyMode{item: st.items[st.sel], openedAt: now}
 		fleetDrawn(st, now)
-		if cmd := st.handleKey("r", false, at); cmd == fleetCmdSend || st.send != nil || st.sending {
-			t.Fatalf("r in Clarify: cmd = %v send = %v", cmd, st.send)
+		if cmd := st.handleKey("R", false, at); cmd == fleetCmdSend || st.send != nil || st.sending {
+			t.Fatalf("R in Clarify: cmd = %v send = %v", cmd, st.send)
 		}
-		// Back on the list, the card needs a fresh second on screen.
+		// Back on the list, the card needs a fresh delay on screen.
 		st.clarify = nil
 		fleetDrawn(st, at)
-		if cmd := st.handleKey("r", false, at.Add(fleetLeanPickDelay/2)); cmd != fleetCmdNone || st.send != nil {
-			t.Fatalf("r right after Clarify: cmd = %v send = %v", cmd, st.send)
+		if cmd := st.handleKey("R", false, at.Add(fleetLeanPickDelay/2)); cmd != fleetCmdNone || st.send != nil {
+			t.Fatalf("R right after Clarify: cmd = %v send = %v", cmd, st.send)
 		}
 	})
 
 	t.Run("help row", func(t *testing.T) {
 		st := drawn(leanView())
-		if row := stripANSI(fleetBottomRow(st, now)); !strings.Contains(row, "1-9 pick option · r FLEET's pick · R all picks · o other") {
+		if row := stripANSI(fleetBottomRow(st, now)); !strings.Contains(row, "1-9 pick option · R FLEET's pick · A all picks · o other") {
 			t.Errorf("lean card: help row = %q", row)
 		}
 		st.sel = fleetItemIndex(st.items, "b") // no lean
-		if row := stripANSI(fleetBottomRow(st, now)); strings.Contains(row, "r FLEET's pick") {
+		if row := stripANSI(fleetBottomRow(st, now)); strings.Contains(row, "R FLEET's pick") {
 			t.Errorf("card without a lean: help row = %q", row)
 		}
 		st.sel = fleetItemIndex(st.items, "a")
@@ -1061,12 +1075,12 @@ func TestFleetViewLeanPick(t *testing.T) {
 			t.Error("leanPickable while sending")
 		}
 		st.sending = false
-		st.handleKey("2", false, now) // panel open: r types into the comment
+		st.handleKey("2", false, now) // panel open: R types into the comment
 		if st.leanPickable() {
 			t.Error("leanPickable with the panel open")
 		}
-		if cmd := st.handleKey("r", false, at); cmd == fleetCmdSend || st.panel.comment != "r" {
-			t.Fatalf("r on the panel: cmd = %v comment = %q", cmd, st.panel.comment)
+		if cmd := st.handleKey("R", false, at); cmd == fleetCmdSend || st.panel.comment != "R" {
+			t.Fatalf("R on the panel: cmd = %v comment = %q", cmd, st.panel.comment)
 		}
 	})
 }
@@ -1077,47 +1091,47 @@ func TestFleetViewLeanPickDrawDelay(t *testing.T) {
 	b.Lean = "yes"
 	views := func() fleetStateView { return fleetTestView(fleetLeanCard(), b) }
 
-	t.Run("one second of draw time", func(t *testing.T) {
+	t.Run("the draw delay", func(t *testing.T) {
 		st := fleetDrawn(fleetTestState(views(), now), now)
-		fleetDrawn(st, now.Add(500*time.Millisecond)) // redrawing the same card keeps its time
-		if cmd := st.handleKey("r", false, now.Add(fleetLeanPickDelay-time.Millisecond)); cmd != fleetCmdNone || st.send != nil || st.toast != "" {
-			t.Fatalf("r before 1 s: cmd = %v send = %v toast = %q", cmd, st.send, st.toast)
+		fleetDrawn(st, now.Add(fleetLeanPickDelay/2)) // redrawing the same card keeps its time
+		if cmd := st.handleKey("R", false, now.Add(fleetLeanPickDelay-time.Millisecond)); cmd != fleetCmdNone || st.send != nil || st.toast != "" {
+			t.Fatalf("R before the delay: cmd = %v send = %v toast = %q", cmd, st.send, st.toast)
 		}
-		if cmd := st.handleKey("r", false, now.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardID != "a" {
-			t.Fatalf("r at 1 s: cmd = %v send = %+v", cmd, st.send)
+		if cmd := st.handleKey("R", false, now.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardID != "a" {
+			t.Fatalf("R at the delay: cmd = %v send = %+v", cmd, st.send)
 		}
 	})
 
 	t.Run("not drawn yet", func(t *testing.T) {
 		st := fleetTestState(views(), now)
-		if cmd := st.handleKey("r", false, now.Add(time.Hour)); cmd != fleetCmdNone || st.send != nil {
-			t.Fatalf("r before any draw: cmd = %v send = %v", cmd, st.send)
+		if cmd := st.handleKey("R", false, now.Add(time.Hour)); cmd != fleetCmdNone || st.send != nil {
+			t.Fatalf("R before any draw: cmd = %v send = %v", cmd, st.send)
 		}
 	})
 
-	t.Run("hash change needs a fresh second", func(t *testing.T) {
+	t.Run("hash change needs a fresh delay", func(t *testing.T) {
 		st := fleetDrawn(fleetTestState(views(), now), now)
 		at := now.Add(5 * time.Second)
 		v := views()
 		v.CardHashes["a"] = "h-a2"
 		st.applyState(v, nil, at)
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdNone || st.send != nil {
-			t.Fatalf("r before the changed card is drawn: cmd = %v", cmd)
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdNone || st.send != nil {
+			t.Fatalf("R before the changed card is drawn: cmd = %v", cmd)
 		}
 		fleetDrawn(st, at)
-		if cmd := st.handleKey("r", false, at.Add(fleetLeanPickDelay/2)); cmd != fleetCmdNone || st.send != nil {
-			t.Fatalf("r half a second after the redraw: cmd = %v", cmd)
+		if cmd := st.handleKey("R", false, at.Add(fleetLeanPickDelay/2)); cmd != fleetCmdNone || st.send != nil {
+			t.Fatalf("R half the delay after the redraw: cmd = %v", cmd)
 		}
-		if cmd := st.handleKey("r", false, at.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardHash != "h-a2" {
-			t.Fatalf("r a second after the redraw: cmd = %v send = %+v", cmd, st.send)
+		if cmd := st.handleKey("R", false, at.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardHash != "h-a2" {
+			t.Fatalf("R the delay after the redraw: cmd = %v send = %+v", cmd, st.send)
 		}
 	})
 
 	t.Run("state moves the selection after a send", func(t *testing.T) {
 		st := fleetDrawn(fleetTestState(views(), now), now)
 		at := now.Add(fleetLeanPickDelay)
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdSend {
-			t.Fatalf("first r: cmd = %v", cmd)
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdSend {
+			t.Fatalf("first R: cmd = %v", cmd)
 		}
 		st.send = nil
 		st.applySend(fleetSendResult{CardID: "a", Out: fleetSayOutcome{Status: 200, Result: fleetSayResult{OK: true}}}, at)
@@ -1129,11 +1143,11 @@ func TestFleetViewLeanPickDrawDelay(t *testing.T) {
 		if st.items[st.sel].Card.ID != "b" {
 			t.Fatalf("selected %q, want b", st.items[st.sel].Card.ID)
 		}
-		if cmd := st.handleKey("r", false, moved.Add(200*time.Millisecond)); cmd != fleetCmdNone || st.send != nil {
-			t.Fatalf("double-tap r: cmd = %v send = %v", cmd, st.send)
+		if cmd := st.handleKey("R", false, moved.Add(fleetLeanPickDelay/2)); cmd != fleetCmdNone || st.send != nil {
+			t.Fatalf("double-tap R: cmd = %v send = %v", cmd, st.send)
 		}
-		if cmd := st.handleKey("r", false, moved.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardID != "b" {
-			t.Fatalf("r a second later: cmd = %v send = %+v", cmd, st.send)
+		if cmd := st.handleKey("R", false, moved.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardID != "b" {
+			t.Fatalf("R the delay later: cmd = %v send = %+v", cmd, st.send)
 		}
 	})
 
@@ -1141,12 +1155,12 @@ func TestFleetViewLeanPickDrawDelay(t *testing.T) {
 		st := fleetDrawn(fleetTestState(views(), now), now)
 		at := now.Add(5 * time.Second)
 		st.handleKey(KeyDown, false, at)
-		if cmd := st.handleKey("r", false, at); cmd != fleetCmdNone || st.send != nil {
-			t.Fatalf("r right after an arrow: cmd = %v", cmd)
+		if cmd := st.handleKey("R", false, at); cmd != fleetCmdNone || st.send != nil {
+			t.Fatalf("R right after an arrow: cmd = %v", cmd)
 		}
 		fleetDrawn(st, at)
-		if cmd := st.handleKey("r", false, at.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardID != "b" {
-			t.Fatalf("r a second after the arrow's draw: cmd = %v send = %+v", cmd, st.send)
+		if cmd := st.handleKey("R", false, at.Add(fleetLeanPickDelay)); cmd != fleetCmdSend || st.send.CardID != "b" {
+			t.Fatalf("R the delay after the arrow's draw: cmd = %v send = %+v", cmd, st.send)
 		}
 	})
 
@@ -1154,7 +1168,7 @@ func TestFleetViewLeanPickDrawDelay(t *testing.T) {
 		{kind: eventMouse, mouse: mouseEvent{button: mouseWheelDown}},
 		{kind: eventMouse, mouse: mouseEvent{button: mouseLeft}},
 	} {
-		t.Run(fmt.Sprintf("mouse %v plus r in one read", ev.mouse.button), func(t *testing.T) {
+		t.Run(fmt.Sprintf("mouse %v plus R in one read", ev.mouse.button), func(t *testing.T) {
 			st := fleetDrawn(fleetTestState(views(), now), now)
 			// Aim at card b's list row from the hit map the draw recorded.
 			for y := 0; y < 40; y++ {
@@ -1166,7 +1180,7 @@ func TestFleetViewLeanPickDrawDelay(t *testing.T) {
 				ev.mouse.y = st.hit.listY
 			}
 			at := now.Add(5 * time.Second)
-			events := []inputEvent{ev, {kind: eventKey, key: "r"}}
+			events := []inputEvent{ev, {kind: eventKey, key: "R"}}
 			batch := fleetKeyBatch(events)
 			for _, e := range events {
 				if cmd := st.handleEvent(e, batch, at); cmd == fleetCmdSend {

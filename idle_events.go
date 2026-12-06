@@ -1014,7 +1014,7 @@ func (d *idleDeps) logGateLocked(key string) bool {
 // Under sayMu, like /fleet/session/say: a fresh collect, exactly one row
 // whose tmux session or session id is target — or, for an empty target, the
 // one FLEET row findFleet picks on that same list — else target_missing /
-// target_ambiguous, nothing typed; then the shared 1 s gap, and fleetTypeInto
+// target_ambiguous, nothing typed; then the shared say gap, and fleetTypeInto
 // (exact "=" pane, dialog, idle-event busy-grok and copy-mode refusals, an empty input
 // box, Enter only when the box holds the text). A claude or a grok row is a
 // target alike. It skips fleetCleanSayText on purpose:

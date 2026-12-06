@@ -7,17 +7,17 @@ import (
 	"time"
 )
 
-// R on the Fleet view's card list: send FLEET's pick (the lean option r
+// A on the Fleet view's card list: send FLEET's pick (the lean option R
 // sends) on every open card at once, after one confirm panel. The set is
-// what r would accept on each card; the job sends the cards one by one
-// through the same send path as r, spaced past the server's /fleet/say gap.
+// what R would accept on each card; the job sends the cards one by one
+// through the same send path as R, spaced past the server's /fleet/say gap.
 
 // fleetBatchGap is the wait between two sends of one batch: the server's
-// /fleet/say refuses a send within fleetSayGap (1 s) of the last one and does
-// not hold card answers for later.
-const fleetBatchGap = 1100 * time.Millisecond
+// /fleet/say refuses a send within fleetSayGap (200 ms) of the last one and
+// does not hold card answers for later, so it must stay above fleetSayGap.
+const fleetBatchGap = 300 * time.Millisecond
 
-// fleetBatchItem is one card of the batch: the request r would make for it,
+// fleetBatchItem is one card of the batch: the request R would make for it,
 // snapshotted when the panel opened, and the names the panel and the result
 // toast show (already sanitized view fields).
 type fleetBatchItem struct {
@@ -31,7 +31,7 @@ type fleetBatchSkip struct {
 	Name, Reason string
 }
 
-// fleetBatchPanel is the open R confirm panel.
+// fleetBatchPanel is the open A confirm panel.
 type fleetBatchPanel struct {
 	items    []fleetBatchItem
 	skipped  []fleetBatchSkip
@@ -87,9 +87,9 @@ func fleetLeanSkipReason(c fleetCardView) string {
 	return "pick is past option 9"
 }
 
-// leanBatch is what R would send: every open card in list order that r would
+// leanBatch is what A would send: every open card in list order that R would
 // answer (unanswered, not locked, pickRefusal passes, a card hash, a lean that
-// resolves to one sendable option), each with r's request, and the open
+// resolves to one sendable option), each with R's request, and the open
 // unanswered cards whose lean does not resolve. Answered, locked and
 // hash-less cards are left out of both.
 func (st *fleetViewState) leanBatch() (items []fleetBatchItem, skipped []fleetBatchSkip) {
@@ -119,7 +119,7 @@ func (st *fleetViewState) leanBatch() (items []fleetBatchItem, skipped []fleetBa
 	return items, skipped
 }
 
-// batchPickable reports whether R would open its panel with a card to send,
+// batchPickable reports whether A would open its panel with a card to send,
 // which is when the key help offers it.
 func (st *fleetViewState) batchPickable() bool {
 	if !st.loaded || len(st.view.Ambiguous) > 0 || !st.view.Fleet.Alive ||
@@ -130,7 +130,7 @@ func (st *fleetViewState) batchPickable() bool {
 	return len(items) > 0
 }
 
-// openBatch is R: open the confirm panel over the cards leanBatch finds, or
+// openBatch is A: open the confirm panel over the cards leanBatch finds, or
 // say there is nothing to send.
 func (st *fleetViewState) openBatch(now time.Time) fleetCmd {
 	if st.err != "" || !st.loaded || len(st.view.Ambiguous) > 0 || !st.view.Fleet.Alive || st.sending {
@@ -149,7 +149,7 @@ func (st *fleetViewState) openBatch(now time.Time) fleetCmd {
 	return fleetCmdRender
 }
 
-// handleBatchKey is handleKey while the R panel is open. Enter has the
+// handleBatchKey is handleKey while the A panel is open. Enter has the
 // option panel's arming: nothing for fleetArmDelay after the panel opened,
 // and never in a paste. It also sends nothing until a frame has drawn every
 // card line (seenAll): a panel too short for them is scrolled first.
@@ -293,7 +293,7 @@ func (st *fleetViewState) applyBatch(r fleetBatchResult, now time.Time) (refetch
 	return true
 }
 
-// batchCloseReason is why a new state closes the open R panel, "" when it
+// batchCloseReason is why a new state closes the open A panel, "" when it
 // stays: FLEET gone, ambiguous or on another host, or a card it lists no
 // longer asked with its hash or answered since (the option panel's rule).
 // The panel never closes under a running job, whose own re-checks decide.
@@ -311,16 +311,16 @@ func (st *fleetViewState) batchCloseReason(v fleetStateView, err error) string {
 	for _, it := range b.items {
 		id := it.Req.CardID
 		if !fleetCardStillAsked(v, id, it.Req.CardHash) {
-			return "a card changed — press R again"
+			return "a card changed — press A again"
 		}
 		if _, answered := v.Answered[id]; answered {
-			return "a card was answered — press R again"
+			return "a card was answered — press A again"
 		}
 	}
 	return ""
 }
 
-// fleetBatchPanelLines is the R confirm panel in h rows (h < 0: all of it):
+// fleetBatchPanelLines is the A confirm panel in h rows (h < 0: all of it):
 // the title pinned on the first row, the key line on the last, and between
 // them one line per card then the skipped cards, which scroll (PgUp/PgDn,
 // b.scroll). It sets b.seenAll once the window has shown the last card line;

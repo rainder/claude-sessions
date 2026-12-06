@@ -12,7 +12,7 @@ import (
 
 // The outbox holds plain page messages to FLEET (POST /fleet/say with no
 // cardId) that could not be typed at once: the input box held text, a
-// dialog was open, a grok turn was busy, the pane was in copy mode, the 1 s
+// dialog was open, a grok turn was busy, the pane was in copy mode, the say
 // gap had not run, or earlier messages were still held (FIFO). A worker
 // (runFleetOutbox) types the head item when the box is clear. Card answers
 // never come here: their guards must run at the moment of typing, and the
@@ -306,7 +306,7 @@ func (s *server) fleetHold(w http.ResponseWriter, text, code string, tried bool,
 	writeJSON(w, http.StatusOK, fleetSayResult{OK: true, Held: true, OutboxID: id})
 }
 
-// fleetOutboxTick tries the head item once, under sayMu: the 1 s gap (not
+// fleetOutboxTick tries the head item once, under sayMu: the say gap (not
 // the double tap: the item passed that when it was queued), a fresh FLEET
 // (fleetSendTarget), then fleetTypeInto with refusal logging gated. OK →
 // sent, plus the web-say log line; not_submitted or send_failed →

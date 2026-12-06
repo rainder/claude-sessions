@@ -197,7 +197,7 @@ type fleetLoop struct {
 
 	states    []*fleetJob[fleetStateFetch]
 	sends     []*fleetJob[fleetSendResult]
-	batches   []*fleetJob[fleetBatchResult] // R: at most one, since R needs no send in flight
+	batches   []*fleetJob[fleetBatchResult] // A: at most one, since A needs no send in flight
 	dismisses []*fleetJob[fleetDismissResult]
 	// clarifies holds at most one job: a chat request is never sent beside
 	// another, so a read cannot land after a newer ask's answer.
@@ -315,7 +315,7 @@ func (l *fleetLoop) reap(now time.Time) {
 
 // tellFleetChat sends FLEET the card's chat notice (chatNoticeFor) after a
 // message reached that card's session. It goes only after Andy's own
-// message is done, never beside it: the server's 1 s gap after any say
+// message is done, never beside it: the server's say gap after any say
 // (fleetSayGateLocked) is shared by FLEET and the sessions, and a no-card
 // line that hits it is held in FLEET's outbox and typed later, while a
 // session say that hit it would be refused. So Andy's message always goes
@@ -981,11 +981,11 @@ const (
 	// fleetHelpChatHint goes after "o other" (after "k clarify" when both
 	// show) when f opens the chat with FLEET.
 	fleetHelpChatHint = "f FLEET chat"
-	// fleetHelpLeanHint goes after "1-9 pick option" when r would send the
+	// fleetHelpLeanHint goes after "1-9 pick option" when R would send the
 	// selected card's lean option.
-	fleetHelpLeanHint = "r FLEET's pick"
-	// fleetHelpBatchHint goes after those when R would send at least one card.
-	fleetHelpBatchHint = "R all picks"
+	fleetHelpLeanHint = "R FLEET's pick"
+	// fleetHelpBatchHint goes after those when A would send at least one card.
+	fleetHelpBatchHint = "A all picks"
 	// fleetHelpCorrectHint and fleetHelpDismissHint go after "t raw text"
 	// when c and x would act on the selected card (canCorrect, canDismiss).
 	fleetHelpCorrectHint = "c correct"

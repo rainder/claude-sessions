@@ -412,15 +412,15 @@ func TestFleetSayRateLimitAndDoubleTap(t *testing.T) {
 	rig := newSayRig(t, []Session{fleetRow()})
 	sayCards(t, rig, dr1Card)
 	rig.post(t, `{"text":"A"}`, nil)
-	rig.now = rig.now.Add(500 * time.Millisecond)
-	// A card answer inside the 1 s gap is refused; a plain message is held.
+	rig.now = rig.now.Add(fleetSayGap / 2)
+	// A card answer inside the say gap is refused; a plain message is held.
 	if _, res := rig.post(t, `{"text":"B","cardId":"dr-1"}`, nil); res.Code != "rate_limited" {
 		t.Fatalf("%+v", res)
 	}
 	if _, res := rig.post(t, `{"text":"A"}`, nil); res.Code != "double_tap" {
 		t.Fatalf("A again inside the gap must be a double tap, not held: %+v", res)
 	}
-	rig.now = rig.now.Add(1500 * time.Millisecond) // t=2s
+	rig.now = rig.now.Add(2*time.Second - fleetSayGap/2) // t=2s
 	if _, res := rig.post(t, `{"text":"B","cardId":"dr-1"}`, nil); !res.OK || res.Held {
 		t.Fatalf("B at 2s: %+v", res)
 	}
@@ -446,9 +446,9 @@ func TestFleetSayStampsAtCompletion(t *testing.T) {
 	}
 	sayCards(t, rig, dr1Card)
 	rig.post(t, `{"text":"one"}`, nil)
-	rig.now = rig.now.Add(500 * time.Millisecond)
+	rig.now = rig.now.Add(fleetSayGap / 2)
 	if _, res := rig.post(t, `{"text":"two","cardId":"dr-1"}`, nil); res.Code != "rate_limited" {
-		t.Fatalf("0.5 s after a slow send finished must still be rate limited: %+v", res)
+		t.Fatalf("half the gap after a slow send finished must still be rate limited: %+v", res)
 	}
 }
 

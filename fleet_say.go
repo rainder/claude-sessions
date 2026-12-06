@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	fleetSayGap       = time.Second
+	fleetSayGap       = 200 * time.Millisecond
 	fleetSayDoubleTap = 10 * time.Second
 	// fleetLandPolls × fleetLandEvery is how long a typed text has to show
 	// in the box before Enter: 3 s, for a slow-to-redraw FLEET.
@@ -418,9 +418,9 @@ func fleetCleanText(raw string, sanitize func(string) (string, error)) (text, co
 	return text, "", ""
 }
 
-// fleetSayGateLocked applies the limits every page send shares: a 1 s gap
-// after any send (FLEET or another session), and no second send of the same
-// key within 10 s. Caller holds sayMu.
+// fleetSayGateLocked applies the limits every page send shares: a
+// fleetSayGap (200 ms) gap after any send (FLEET or another session), and
+// no second send of the same key within 10 s. Caller holds sayMu.
 func (s *server) fleetSayGateLocked(key string) *fleetSayResult {
 	f := &s.fleet
 	now := s.fleetNow()
@@ -789,7 +789,7 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, *res)
 			return
 		}
-		// The gate reports the 1 s gap before a double tap; a second tap
+		// The gate reports the say gap before a double tap; a second tap
 		// right after the first finished is still a double tap.
 		if _, dup := f.saidAt[text]; dup {
 			refuse("double_tap", "same text sent less than 10 s ago")

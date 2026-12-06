@@ -302,21 +302,22 @@ types into panes. Spec and plan: `docs/superpowers/`.
   servers.yaml host. Views carry `Source`; send, dismiss and attach refuse
   when the chosen host moved. Network calls run only in `fleetJob`s or the
   badge hub, never on the render path.
-- **TUI keys:** a digit opens a confirm panel; `r` sends the option whose
+- **TUI keys:** a digit opens a confirm panel; `R` sends the option whose
   `Key == card.Lean` (exactly one match) with no panel, and only on an
-  unanswered card (a correction is `c`, a digit and the panel). Both share
+  unanswered card (a correction is `c`, a digit and the panel; plain `r`
+  is no key). Both share
   `pickRefusal` and `sendOption` (same request, hash, `Source` and send job).
-  `r` does nothing in a paste batch, or unless the list screen has drawn
+  `R` does nothing in a paste batch, or unless the list screen has drawn
   that exact card (id and hash, `st.drawn`, recorded by `renderFleetView`)
-  for `fleetLeanPickDelay` (1s): any other frame or a changed pair restarts
+  for `fleetLeanPickDelay` (400ms): any other frame or a changed pair restarts
   the wait, so a double-tap, a mouse move or a new state cannot answer an
-  unseen card. `R` builds the set of cards `r` would answer (`leanBatch`),
+  unseen card. `A` builds the set of cards `R` would answer (`leanBatch`),
   lists it with the skipped ones on a confirm panel (option panel's arming;
   Enter also waits until a frame drew the last card line, `seenAll`; a new
   state that moves FLEET or any listed card closes it), and sends it in one
-  `fleetBatchJob` through the same send path, 1.1s apart; a host move,
-  failed re-check, unclear result, 401 or a FLEET-wide refusal
-  (`fleetBatchStopCodes`) stops it. Sent cards lock in `batchSent` as
+  `fleetBatchJob` through the same send path, 300ms apart (`fleetBatchGap`,
+  above `fleetSayGap`); a host move, failed re-check, unclear result, 401
+  or a FLEET-wide refusal (`fleetBatchStopCodes`) stops it. Sent cards lock in `batchSent` as
   `justSent` does. `f` (list or ship screen, no panel/batch/Clarify open)
   opens the chat with FLEET (fleet_tui_chat.go): `/fleet/chat` read in a
   `fleetJob` every 2s while open, pinned to `Source`; the composer is the
@@ -332,7 +333,7 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `Source`; `gone`/`not_session` end it), one draft per tmux+sid beside
   FLEET's. Opening tells FLEET nothing; the first send to that session
   that goes through tells FLEET "Andy opened chat on card <id> (<tmux>)",
-  once per card id per run, after Andy's send (the server's 1 s say gap
+  once per card id per run, after Andy's send (the server's 200ms say gap
   is shared, and a no-card line that hits it is held, never refused), and
   marks the card told only once sent (no card id; id and tmux must pass
   `fleetSessionNameRe`; a refusal is a toast). `?` (list or ship screen)

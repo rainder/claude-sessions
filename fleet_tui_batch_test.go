@@ -87,16 +87,16 @@ func TestFleetLeanBatchSet(t *testing.T) {
 		t.Fatalf("skipped = %q\nwant %q", reasons, want)
 	}
 
-	// Each request is the one r makes on that card.
+	// Each request is the one R makes on that card.
 	for _, it := range items {
 		rs := fleetTestState(v, now)
 		rs.sel = fleetItemIndex(rs.items, it.Req.CardID)
 		fleetDrawn(rs, now)
-		if cmd := rs.handleKey("r", false, now.Add(fleetLeanPickDelay)); cmd != fleetCmdSend {
-			t.Fatalf("r on %s: cmd = %v", it.Req.CardID, cmd)
+		if cmd := rs.handleKey("R", false, now.Add(fleetLeanPickDelay)); cmd != fleetCmdSend {
+			t.Fatalf("R on %s: cmd = %v", it.Req.CardID, cmd)
 		}
 		if *rs.send != it.Req {
-			t.Fatalf("%s: batch request %+v, r sends %+v", it.Req.CardID, it.Req, *rs.send)
+			t.Fatalf("%s: batch request %+v, R sends %+v", it.Req.CardID, it.Req, *rs.send)
 		}
 	}
 
@@ -104,7 +104,7 @@ func TestFleetLeanBatchSet(t *testing.T) {
 		v := fleetBatchView()
 		v.Fleet.Alive = false
 		st := fleetTestState(v, now)
-		if cmd := st.handleKey("R", false, now); cmd != fleetCmdNone || st.batch != nil || st.toast != "" {
+		if cmd := st.handleKey("A", false, now); cmd != fleetCmdNone || st.batch != nil || st.toast != "" {
 			t.Fatalf("cmd = %v batch = %v toast = %q", cmd, st.batch, st.toast)
 		}
 	})
@@ -114,7 +114,7 @@ func TestFleetBatchNothingToSend(t *testing.T) {
 	now := time.Unix(1000, 0)
 	t.Run("skipped only", func(t *testing.T) {
 		st := fleetTestState(fleetTestView(fleetBatchCard("c", "needs-you", ""), fleetBatchCard("d", "needs-you", "maybe")), now)
-		if cmd := st.handleKey("R", false, now); cmd != fleetCmdRender || st.batch != nil {
+		if cmd := st.handleKey("A", false, now); cmd != fleetCmdRender || st.batch != nil {
 			t.Fatalf("cmd = %v batch = %v", cmd, st.batch)
 		}
 		if st.toast != "no FLEET picks to send · 2 skipped" {
@@ -126,7 +126,7 @@ func TestFleetBatchNothingToSend(t *testing.T) {
 		v.Answered["a"] = fleetAnswerWith(fleetAttemptUnconfirmed)
 		st := fleetTestState(v, now)
 		st.justSent = "b"
-		if cmd := st.handleKey("R", false, now); cmd != fleetCmdRender || st.batch != nil || st.toast != "no FLEET picks to send" {
+		if cmd := st.handleKey("A", false, now); cmd != fleetCmdRender || st.batch != nil || st.toast != "no FLEET picks to send" {
 			t.Fatalf("cmd = %v batch = %v toast = %q", cmd, st.batch, st.toast)
 		}
 	})
@@ -136,8 +136,8 @@ func TestFleetBatchPanelKeys(t *testing.T) {
 	now := time.Unix(1000, 0)
 	open := func() *fleetViewState {
 		st := fleetTestState(fleetBatchView(), now)
-		if cmd := st.handleKey("R", false, now); cmd != fleetCmdRender || st.batch == nil {
-			t.Fatalf("R: cmd = %v batch = %v", cmd, st.batch)
+		if cmd := st.handleKey("A", false, now); cmd != fleetCmdRender || st.batch == nil {
+			t.Fatalf("A: cmd = %v batch = %v", cmd, st.batch)
 		}
 		renderFleetView(st, 120, 40, now) // every card line on screen
 		return st
@@ -179,7 +179,7 @@ func TestFleetBatchPanelKeys(t *testing.T) {
 
 	t.Run("other keys do nothing", func(t *testing.T) {
 		st := open()
-		for _, k := range []string{"1", "r", "R", "x", "c", "o", "a", "k", KeyDown} {
+		for _, k := range []string{"1", "R", "A", "x", "c", "o", "a", "k", KeyDown} {
 			if cmd := st.handleKey(k, false, now.Add(time.Second)); cmd != fleetCmdNone || st.batch == nil || st.panel != nil || st.sending {
 				t.Fatalf("%q: cmd = %v batch = %v panel = %v", k, cmd, st.batch, st.panel)
 			}
@@ -218,17 +218,17 @@ func TestFleetBatchPanelKeys(t *testing.T) {
 			v.Source = "http://other:8765"
 			return v
 		}, nil},
-		{"hash moved", "a card changed — press R again", func() fleetStateView {
+		{"hash moved", "a card changed — press A again", func() fleetStateView {
 			v := fleetBatchView()
 			v.CardHashes["a"] = "h-a2"
 			return v
 		}, nil},
-		{"card gone", "a card changed — press R again", func() fleetStateView {
+		{"card gone", "a card changed — press A again", func() fleetStateView {
 			v := fleetBatchView()
 			v.Cards = v.Cards[1:]
 			return v
 		}, nil},
-		{"answered", "a card was answered — press R again", func() fleetStateView {
+		{"answered", "a card was answered — press A again", func() fleetStateView {
 			v := fleetBatchView()
 			v.Answered["b"] = fleetAnswerWith(fleetAttemptSent)
 			return v
@@ -273,7 +273,7 @@ func TestFleetBatchEnterNeedsEveryCardSeen(t *testing.T) {
 	}
 	open := func() *fleetViewState {
 		st := fleetTestState(fleetTestView(cards...), now)
-		st.handleKey("R", false, now)
+		st.handleKey("A", false, now)
 		return st
 	}
 
@@ -323,7 +323,7 @@ func TestFleetBatchEnterNeedsEveryCardSeen(t *testing.T) {
 	for _, h := range []int{1, 2} {
 		t.Run(fmt.Sprintf("panel of %d rows", h), func(t *testing.T) {
 			st := fleetTestState(fleetTestView(cards[0]), now)
-			st.handleKey("R", false, now)
+			st.handleKey("A", false, now)
 			for range 3 {
 				fleetBatchPanelLines(st.batch, h, at)
 				st.handleKey(KeyPageDown, false, at)
@@ -339,7 +339,7 @@ func TestFleetBatchEnterNeedsEveryCardSeen(t *testing.T) {
 
 	t.Run("title and one line", func(t *testing.T) {
 		st := fleetTestState(fleetTestView(cards[0]), now)
-		st.handleKey("R", false, now)
+		st.handleKey("A", false, now)
 		lines := fleetBatchPanelLines(st.batch, 3, at)
 		if len(lines) != 3 || !st.batch.seenAll || !strings.Contains(stripANSI(lines[1]), "DR-00 → Merge now") {
 			t.Fatalf("lines = %q seenAll = %v", lines, st.batch.seenAll)
@@ -350,7 +350,7 @@ func TestFleetBatchEnterNeedsEveryCardSeen(t *testing.T) {
 func TestFleetBatchPanelLines(t *testing.T) {
 	now := time.Unix(1000, 0)
 	st := fleetTestState(fleetBatchView(), now)
-	st.handleKey("R", false, now)
+	st.handleKey("A", false, now)
 
 	frame := stripANSI(renderFleetView(st, 100, 40, now))
 	for _, want := range []string{
@@ -374,12 +374,12 @@ func TestFleetBatchPanelLines(t *testing.T) {
 		t.Errorf("armed frame:\n%s", frame)
 	}
 	if st.drawn.id != "" {
-		t.Error("the R panel counted as drawing a card for r")
+		t.Error("the A panel counted as drawing a card for R")
 	}
 
 	t.Run("one card", func(t *testing.T) {
 		st := fleetTestState(fleetTestView(fleetBatchCard("a", "needs-you", "yes")), now)
-		st.handleKey("R", false, now)
+		st.handleKey("A", false, now)
 		lines := fleetBatchPanelLines(st.batch, -1, now.Add(time.Second))
 		if stripANSI(lines[0]) != "Send FLEET's pick on 1 card?" || strings.Contains(strings.Join(lines, "\n"), "Skipped") {
 			t.Fatalf("lines = %q", lines)
@@ -392,7 +392,7 @@ func TestFleetBatchPanelLines(t *testing.T) {
 			cards = append(cards, fleetBatchCard(fmt.Sprintf("%02d", i), "needs-you", "yes"))
 		}
 		st := fleetTestState(fleetTestView(cards...), now)
-		st.handleKey("R", false, now)
+		st.handleKey("A", false, now)
 		at := now.Add(time.Second)
 		const h = 6
 		top := fleetBatchPanelLines(st.batch, h, at)
@@ -457,8 +457,12 @@ func TestFleetBatchJob(t *testing.T) {
 		if !at[0].Equal(start) {
 			t.Fatalf("first send waited %v", at[0].Sub(start))
 		}
+		// The server refuses a card answer inside fleetSayGap.
+		if fleetBatchGap <= fleetSayGap {
+			t.Fatalf("fleetBatchGap %v must exceed fleetSayGap %v", fleetBatchGap, fleetSayGap)
+		}
 		for i := 1; i < len(at); i++ {
-			if gap := at[i].Sub(at[i-1]); gap < 1100*time.Millisecond {
+			if gap := at[i].Sub(at[i-1]); gap < fleetBatchGap {
 				t.Fatalf("gap %d = %v", i, gap)
 			}
 		}
@@ -577,7 +581,7 @@ func TestFleetBatchSentLocks(t *testing.T) {
 		}
 	}
 	if items, _ := st.leanBatch(); len(items) != 0 {
-		t.Fatalf("R would send locked cards again: %v", fleetBatchNames(items))
+		t.Fatalf("A would send locked cards again: %v", fleetBatchNames(items))
 	}
 	// A locked card's options are greyed, so its lean loses its colour.
 	if opts := strings.Join(fleetOptionLines(st, st.items[fleetItemIndex(st.items, "a")], 100), "\n"); strings.Contains(opts, colorize(fleetSGRDecide, "★ FLEET recommends")) {
@@ -600,7 +604,7 @@ func TestFleetBatchKeysWhileSending(t *testing.T) {
 	v.Answered["c"] = fleetAnswerWith(fleetAttemptUnconfirmed)
 	st := fleetTestState(v, now)
 	fleetDrawn(st, now)
-	st.handleKey("R", false, now)
+	st.handleKey("A", false, now)
 	renderFleetView(st, 120, 40, now)
 	if cmd := st.handleKey(KeyEnter, false, now.Add(time.Second)); cmd != fleetCmdSendBatch {
 		t.Fatalf("Enter: cmd = %v", cmd)
@@ -614,7 +618,7 @@ func TestFleetBatchKeysWhileSending(t *testing.T) {
 			t.Fatalf("%q while sending: cmd = %v toast = %q", k, cmd, st.toast)
 		}
 	}
-	for _, k := range []string{"1", "2", "r", "R", "x", "c"} {
+	for _, k := range []string{"1", "2", "R", "A", "x", "c"} {
 		for _, id := range []string{"a", "c"} {
 			st.sel = fleetItemIndex(st.items, id)
 			if cmd := st.handleKey(k, false, at); cmd == fleetCmdSend || cmd == fleetCmdSendBatch || cmd == fleetCmdDismiss ||
@@ -631,18 +635,18 @@ func TestFleetBatchKeysWhileSending(t *testing.T) {
 func TestFleetBatchHelpHint(t *testing.T) {
 	now := time.Unix(1000, 0)
 	st := fleetTestState(fleetBatchView(), now)
-	st.sel = fleetItemIndex(st.items, "c") // no lean: r is off, R is on
-	if row := stripANSI(fleetBottomRow(st, now)); !strings.Contains(row, "1-9 pick option · R all picks · o other") {
+	st.sel = fleetItemIndex(st.items, "c") // no lean: R is off, A is on
+	if row := stripANSI(fleetBottomRow(st, now)); !strings.Contains(row, "1-9 pick option · A all picks · o other") {
 		t.Fatalf("help row = %q", row)
 	}
-	st.handleKey("R", false, now)
+	st.handleKey("A", false, now)
 	if row := fleetBottomRow(st, now); row != "" {
 		t.Fatalf("panel open: bottom row = %q", row)
 	}
 	st.batch = nil
 
 	none := fleetTestState(fleetTestView(fleetBatchCard("c", "needs-you", ""), fleetBatchCard("d", "needs-you", "maybe")), now)
-	if row := stripANSI(fleetBottomRow(none, now)); strings.Contains(row, "R all picks") {
+	if row := stripANSI(fleetBottomRow(none, now)); strings.Contains(row, "A all picks") {
 		t.Fatalf("nothing to send: help row = %q", row)
 	}
 	st.sending = true
@@ -668,7 +672,7 @@ func TestFleetLoopRunsBatch(t *testing.T) {
 		sleep: func(d time.Duration) { slept = append(slept, d) },
 	}
 	defer l.closeAll()
-	l.st.handleKey("R", false, now)
+	l.st.handleKey("A", false, now)
 	renderFleetView(l.st, 120, 40, now)
 	if l.run(l.st.handleKey(KeyEnter, false, now.Add(time.Second)), now) {
 		t.Fatal("the batch closed the view")
@@ -727,7 +731,7 @@ func TestFleetBatchFlattensNewlines(t *testing.T) {
 	b := fleetBatchCard("b", "needs-you", "")
 	b.Ticket, b.Title = "", "line one\r\nline two"
 	st := fleetTestState(fleetTestView(a, b), now)
-	st.handleKey("R", false, now)
+	st.handleKey("A", false, now)
 	lines := fleetBatchPanelLines(st.batch, -1, now)
 	for _, l := range lines {
 		if strings.ContainsAny(l, "\r\n") {

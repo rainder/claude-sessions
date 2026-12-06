@@ -451,18 +451,18 @@ func TestFleetSessionSaySharesTheGapWithFleetSay(t *testing.T) {
 	if _, res := rig.post(t, `{"text":"to fleet"}`, nil); !res.OK {
 		t.Fatalf("fleet say: %+v", res)
 	}
-	rig.now = rig.now.Add(500 * time.Millisecond)
+	rig.now = rig.now.Add(fleetSayGap / 2)
 	if _, out := rig.postSession(t, `{"target":"spawn-dr-1-fix","text":"to worker"}`, nil); out["code"] != "rate_limited" {
-		t.Fatalf("within 1 s of a FLEET send: %v", out)
+		t.Fatalf("within the gap of a FLEET send: %v", out)
 	}
-	rig.now = rig.now.Add(time.Second)
+	rig.now = rig.now.Add(fleetSayGap)
 	if _, out := rig.postSession(t, `{"target":"spawn-dr-1-fix","text":"to worker"}`, nil); out["ok"] != true {
 		t.Fatalf("after the gap: %v", out)
 	}
-	rig.now = rig.now.Add(500 * time.Millisecond)
+	rig.now = rig.now.Add(fleetSayGap / 2)
 	// A plain FLEET message inside the gap is held in the outbox.
 	if _, res := rig.post(t, `{"text":"to fleet again"}`, nil); !res.OK || !res.Held {
-		t.Fatalf("FLEET within 1 s of a session send: %+v", res)
+		t.Fatalf("FLEET within the gap of a session send: %+v", res)
 	}
 	// The double-tap key is per target: the same text is fine for FLEET.
 	rig.now = rig.now.Add(2 * time.Second)

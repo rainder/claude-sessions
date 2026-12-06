@@ -82,7 +82,7 @@ func TestFleetHelpRowFits(t *testing.T) {
 }
 
 // The busiest unanswered card at exactly 80 columns: every hint that can
-// show does (lean pick, R, Clarify, the FLEET chat, attach and chat), so
+// show does (lean pick, A, Clarify, the FLEET chat, attach and chat), so
 // the row overflows after every first-tier drop; "? keys" still survives,
 // whole and last, and the row fits without the final clip.
 func TestFleetHelpRowBusyAt80(t *testing.T) {
@@ -155,7 +155,7 @@ func TestFleetHelpPanel(t *testing.T) {
 		t.Fatalf("? = %v", cmd)
 	}
 	// Every other key is swallowed: no panel, no send, no chat.
-	for _, k := range []string{"1", "r", "R", "a", "f", "i", KeyRight, "x", "c", "k", "o", "t", KeyEnter} {
+	for _, k := range []string{"1", "R", "A", "a", "f", "i", KeyRight, "x", "c", "k", "o", "t", KeyEnter} {
 		if cmd := st.handleKey(k, false, now.Add(time.Hour)); cmd != fleetCmdNone {
 			t.Fatalf("%q in the help = %v", k, cmd)
 		}
@@ -175,7 +175,7 @@ func TestFleetHelpPanel(t *testing.T) {
 		t.Fatalf("help body:\n%s", out)
 	}
 	if !st.drawn.at.IsZero() {
-		t.Fatal("the help counted as drawing a card for r")
+		t.Fatal("the help counted as drawing a card for R")
 	}
 
 	// Scrolling is clamped at both ends.
@@ -211,7 +211,7 @@ func TestFleetHelpPanel(t *testing.T) {
 		t.Fatalf("wheel = %v", cmd)
 	}
 
-	// A toast that lands while the help is open (a send, R or dismiss
+	// A toast that lands while the help is open (a send, A or dismiss
 	// result) takes the key line's place until it expires.
 	st.setToast("Sent.", fleetToastInfo, now)
 	lines = strings.Split(fleetRendered(st, 80, 12, now), "\n")

@@ -394,8 +394,8 @@ func TestFleetOutboxFIFO(t *testing.T) {
 		t.Fatalf("outbox %v", ob)
 	}
 	rig.s.fleetOutboxTick()
-	rig.now = rig.now.Add(500 * time.Millisecond)
-	rig.s.fleetOutboxTick() // inside the 1 s gap: waits
+	rig.now = rig.now.Add(fleetSayGap / 2)
+	rig.s.fleetOutboxTick() // inside the say gap: waits
 	if len(p.typed) != 1 {
 		t.Fatalf("typed %q", p.typed)
 	}
@@ -412,7 +412,7 @@ func TestFleetOutboxFIFO(t *testing.T) {
 func TestFleetOutboxRateLimitedIsHeld(t *testing.T) {
 	rig, p := newPaneRig(t, []Session{fleetRow()})
 	rig.post(t, `{"text":"A"}`, nil)
-	rig.now = rig.now.Add(500 * time.Millisecond)
+	rig.now = rig.now.Add(fleetSayGap / 2)
 	_, res := rig.post(t, `{"text":"B"}`, nil)
 	if !res.OK || !res.Held || len(p.typed) != 1 {
 		t.Fatalf("%+v typed %q", res, p.typed)
@@ -559,7 +559,7 @@ func TestFleetOutboxNeverHoldsCardAnswers(t *testing.T) {
 	rig.now = rig.now.Add(500 * time.Millisecond)
 	p.box = ""
 	rig.post(t, `{"text":"plain"}`, nil) // sent; the gap now runs
-	rig.now = rig.now.Add(200 * time.Millisecond)
+	rig.now = rig.now.Add(fleetSayGap / 2)
 	if _, res := rig.post(t, `{"text":"hi","cardId":"dr-1"}`, nil); res.Held || res.Code != "rate_limited" {
 		t.Fatalf("%+v", res)
 	}

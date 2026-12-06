@@ -17,9 +17,9 @@ import (
 const fleetArmDelay = 400 * time.Millisecond
 
 // fleetLeanPickDelay is how long a card must have been drawn on the list
-// screen before r answers it; longer than fleetArmDelay so a double-tap of r,
+// screen before R answers it; at least fleetArmDelay so a double-tap of R,
 // whose first send moves the selection on, cannot answer the next card.
-const fleetLeanPickDelay = time.Second
+const fleetLeanPickDelay = 400 * time.Millisecond
 
 // fleetDrawnCard is the card the list screen's details panel shows: its id,
 // its CardHashes entry, and when that exact pair was first drawn. at is zero
@@ -101,8 +101,8 @@ type fleetViewState struct {
 	panelRows     int    // the details panel's height at the last render; 0 before one
 	unlocked      string // card id a 'c' unlocked for one answer
 	panel         *fleetPanel
-	batch         *fleetBatchPanel // the open R panel (fleet_tui_batch.go)
-	sending       bool             // a send or an R batch job runs
+	batch         *fleetBatchPanel // the open A panel (fleet_tui_batch.go)
+	sending       bool             // a send or an A batch job runs
 	dismissing    bool
 	send          *fleetSayRequest     // set with fleetCmdSend; the loop takes it
 	sendLabel     string               // the option label of the answer sending, for the result toast; "" for Other
@@ -118,9 +118,9 @@ type fleetViewState struct {
 	chatSending   bool                 // a chat send job runs (FLEET or a session)
 	nextAfter     string               // card id just sent; the next applyState selects the next open card
 	justSent      string               // card id our own answer reached; locked until a state shows it answered or gone
-	batchSent     map[string]bool      // card ids an R batch's answers reached; each locked as justSent is
+	batchSent     map[string]bool      // card ids an A batch's answers reached; each locked as justSent is
 	unclear       string               // card id whose send result is unknown; locked until the next applied state
-	drawn         fleetDrawnCard       // renderFleetView keeps it; r waits fleetLeanPickDelay on it
+	drawn         fleetDrawnCard       // renderFleetView keeps it; R waits fleetLeanPickDelay on it
 	help          *fleetHelpMode       // the open key help (?, fleet_tui_help.go); nil when closed
 	clarifyDrafts map[string]string    // Clarify input kept by Esc, by card id; memory only
 
@@ -531,7 +531,7 @@ func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time)
 }
 
 // sentLocked reports whether our own answer to card id reached FLEET (a single
-// send or an R batch) and no state has shown it recorded yet.
+// send or an A batch) and no state has shown it recorded yet.
 func (st *fleetViewState) sentLocked(id string) bool {
 	return id != "" && (id == st.justSent || st.batchSent[id])
 }
@@ -698,12 +698,12 @@ func (st *fleetViewState) handleKey(k string, inBatch bool, now time.Time) fleet
 		return st.openSessionChat(inBatch, now)
 	case "?":
 		return st.openHelp(inBatch)
-	case "r":
-		return st.pickLean(inBatch, now)
 	case "R":
+		return st.pickLean(inBatch, now)
+	case "A":
 		return st.openBatch(now)
 	case "s":
-		// The ship screen took s above; a panel, the R panel, a chat,
+		// The ship screen took s above; a panel, the A panel, a chat,
 		// Clarify and the help own input before this switch.
 		if inBatch {
 			return fleetCmdNone
@@ -761,7 +761,7 @@ func (st *fleetViewState) canDismiss() bool {
 }
 
 // pickRefusal is why no option of it may be picked now, shared by a digit and
-// r: blocked with an empty msg means the key does nothing, a msg is the toast.
+// R: blocked with an empty msg means the key does nothing, a msg is the toast.
 func (st *fleetViewState) pickRefusal(it *fleetItem) (msg string, kind fleetToastKind, blocked bool) {
 	if it.Card.ID == "" || !st.view.Fleet.Alive || st.sending {
 		return "", 0, true
@@ -801,8 +801,8 @@ func fleetLeanOption(c fleetCardView) (int, bool) {
 	return idx, n == 1
 }
 
-// fleetLeanRefusal is why r cannot send card c's lean option, on top of
-// pickRefusal. Only a digit 1-9 can pick an option, so neither can r past 9.
+// fleetLeanRefusal is why R cannot send card c's lean option, on top of
+// pickRefusal. Only a digit 1-9 can pick an option, so neither can R past 9.
 func fleetLeanRefusal(c fleetCardView) (opt int, msg string) {
 	opt, ok := fleetLeanOption(c)
 	switch {
@@ -816,11 +816,11 @@ func fleetLeanRefusal(c fleetCardView) (opt int, msg string) {
 	return opt, ""
 }
 
-// pickLean is r: send the selected unanswered card's lean option at once,
+// pickLean is R: send the selected unanswered card's lean option at once,
 // with no confirm panel, through the same guards and the same request a digit
 // pick confirmed on the panel makes. It does nothing in a paste, or unless
 // the screen has shown that exact card (id and hash) for fleetLeanPickDelay.
-// A correction goes through c, a digit and the panel, never r.
+// A correction goes through c, a digit and the panel, never R.
 func (st *fleetViewState) pickLean(inBatch bool, now time.Time) fleetCmd {
 	if inBatch || !st.drawnLongEnough(now) {
 		return fleetCmdNone
@@ -848,8 +848,8 @@ func (st *fleetViewState) pickLean(inBatch bool, now time.Time) fleetCmd {
 	return st.sendOption(*it, opt, st.view.CardHashes[it.Card.ID], st.view.Source, "", false, now)
 }
 
-// leanPickable reports whether r would send the selected card, leaving out
-// the fleetLeanPickDelay draw wait: the key help offers r during it too.
+// leanPickable reports whether R would send the selected card, leaving out
+// the fleetLeanPickDelay draw wait: the key help offers R during it too.
 func (st *fleetViewState) leanPickable() bool {
 	it := st.selected()
 	if it == nil || it.Answer != nil || !st.loaded || len(st.view.Ambiguous) > 0 || !st.view.Fleet.Alive ||
@@ -864,7 +864,7 @@ func (st *fleetViewState) leanPickable() bool {
 }
 
 // sendOption starts the answer "option opt of item": the one request a
-// confirmed panel and r both build. hash and source are the ones the answer
+// confirmed panel and R both build. hash and source are the ones the answer
 // was prepared against; the send job re-checks the card against them.
 func (st *fleetViewState) sendOption(item fleetItem, opt int, hash, source, comment string, correction bool, now time.Time) fleetCmd {
 	req := fleetOptionRequest(item, opt, hash, source, comment, correction)
@@ -877,7 +877,7 @@ func (st *fleetViewState) sendOption(item fleetItem, opt int, hash, source, comm
 }
 
 // fleetOptionRequest is the request that answers item with option opt: the
-// one a confirmed panel, r and R all send.
+// one a confirmed panel, R and A all send.
 func fleetOptionRequest(item fleetItem, opt int, hash, source, comment string, correction bool) fleetSayRequest {
 	o := item.Card.Options[opt]
 	return fleetSayRequest{

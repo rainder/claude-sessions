@@ -8,7 +8,7 @@ import (
 // The Fleet view's key help: ? on the card list or the ship screen opens a
 // scrollable panel listing every key of the view, its panels and chats.
 // It replaces the whole view like a chat does; every key it does not use is
-// swallowed, so a digit or r typed while reading it answers nothing. The
+// swallowed, so a digit or R typed while reading it answers nothing. The
 // text is fixed, so it needs no sanitizing.
 
 // fleetHelpKeys is the panel's key line.
@@ -21,8 +21,8 @@ var fleetHelpText = []string{
 	"  ↑ / ↓          select a card",
 	"  PgUp / PgDn    scroll the card's details",
 	"  1-9            pick an option (a confirm panel opens)",
-	"  r              send FLEET's pick on an unanswered card, no panel",
-	"  R              send every FLEET pick (a confirm panel lists them)",
+	"  R              send FLEET's pick on an unanswered card, no panel",
+	"  A              send every FLEET pick (a confirm panel lists them)",
 	"  o              Other: send your own answer",
 	"  c              correct an answered card (then a digit)",
 	"  x              dismiss an answer FLEET has not confirmed",
@@ -46,7 +46,7 @@ var fleetHelpText = []string{
 	"  Enter          send",
 	"  Esc            cancel",
 	"",
-	"R PANEL (all FLEET picks)",
+	"A PANEL (all FLEET picks)",
 	"  Enter          send them all",
 	"  PgUp / PgDn    scroll the list",
 	"  Esc / q        cancel",
@@ -89,7 +89,7 @@ func (h *fleetHelpMode) pageStep() int {
 }
 
 // openHelp is ? on the card list or the ship screen. handleKey routes every
-// key to an open chat, Clarify, panel or R panel first, so ? there is text
+// key to an open chat, Clarify, panel or A panel first, so ? there is text
 // or nothing. A paste never opens it.
 func (st *fleetViewState) openHelp(inBatch bool) fleetCmd {
 	if inBatch {
@@ -129,7 +129,7 @@ func (st *fleetViewState) handleHelpKey(k string) fleetCmd {
 // fleetHelpLines draws the help as the whole view: a head line, the body
 // window from h.scroll (clamped here so a key past the end moves at once on
 // the way back), and the key line, or a toast in its place while one shows
-// (a send, R or dismiss result that lands while the help is open), as the
+// (a send, A or dismiss result that lands while the help is open), as the
 // chat does. With rows > 0 the frame is exactly rows lines.
 func fleetHelpLines(st *fleetViewState, cols, rows int, now time.Time) []string {
 	h := st.help
