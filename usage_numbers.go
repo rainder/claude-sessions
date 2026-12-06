@@ -818,7 +818,7 @@ func renderUsageNumbers(w io.Writer, resp usageNumbersResponse, now time.Time) {
 			fetched = usageFetchedCell(&v.FetchedAt, now)
 		}
 		pct, amount := vertexTableCells(v, now)
-		row("vertex", v.Project, "month", pct, amount, fetched, usageStaleCell(v.Stale, false, v.Reason))
+		row("vertex", v.Project, "month", pct, amount, fetched, usageStaleCell(vertexSpendStale(v, now), false, v.Reason))
 	}
 	_ = tw.Flush()
 }

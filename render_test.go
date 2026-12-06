@@ -4269,14 +4269,37 @@ func TestVertexHeaderText(t *testing.T) {
 		{"no numbers", VertexSpend{Project: "proj", Reason: "unauthorized", BudgetUSD: 1000}, "?"},
 	}
 	for _, c := range cases {
-		if got := vertexHeaderText(c.v); got != c.want {
+		if got := vertexHeaderText(c.v, time.Now()); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
 	stale := vertexHeaderFixture(412.3, 1000)
 	stale.Stale, stale.Reason = true, "no token"
-	if got := stripANSI(vertexHeaderText(stale)); got != "$412/$1,000 41% stale" {
+	if got := stripANSI(vertexHeaderText(stale, time.Now())); got != "$412/$1,000 41% stale" {
 		t.Errorf("stale: %q", got)
+	}
+	// Old numbers read stale with no Stale flag (a server that stopped
+	// polling); a row with no numbers never does.
+	old := vertexHeaderFixture(412.3, 1000)
+	if got := stripANSI(vertexHeaderText(old, old.FetchedAt.Add(31*time.Minute))); got != "$412/$1,000 41% stale" {
+		t.Errorf("31 min old: %q", got)
+	}
+	if got := stripANSI(vertexHeaderText(old, old.FetchedAt.Add(29*time.Minute))); got != "$412/$1,000 41%" {
+		t.Errorf("29 min old: %q", got)
+	}
+	if got := vertexHeaderText(VertexSpend{Project: "p", Reason: "no token"}, time.Now().Add(time.Hour)); got != "?" {
+		t.Errorf("no numbers, later: %q", got)
+	}
+	// Unpriced tokens: an amber +unpriced, with or without a budget.
+	unpriced := vertexHeaderFixture(0, 5000)
+	unpriced.Unpriced = []string{"claude-new-9"}
+	if got := vertexHeaderText(unpriced, time.Now()); got != "$0/$5,000 "+colorize("", "0%")+" "+colorize("33", "+unpriced") {
+		t.Errorf("unpriced: %q", got)
+	}
+	unpriced.BudgetUSD, unpriced.Pct, unpriced.SpentUSD = 0, 0, 12
+	unpriced.Stale = true
+	if got := stripANSI(vertexHeaderText(unpriced, time.Now())); got != "$12 +unpriced stale" {
+		t.Errorf("unpriced no budget stale: %q", got)
 	}
 }
 
@@ -4343,8 +4366,19 @@ func TestDedupeVertexSpend(t *testing.T) {
 	newer.FetchedAt = old.FetchedAt.Add(time.Minute)
 	other := vertexHeaderFixture(3, 0)
 	other.Project = "other"
-	got := dedupeVertexSpend([]VertexSpend{old}, []RemoteResult{{Name: "a", VertexSpend: []VertexSpend{newer, other}}, {Name: "b"}})
+	got := dedupeVertexSpend([]VertexSpend{old}, []RemoteResult{{Name: "a", VertexSpend: []VertexSpend{newer, other}}, {Name: "b"}}, time.Now())
 	if len(got) != 2 || got[0].Project != "proj" || got[0].SpentUSD != 2 || got[1].Project != "other" {
 		t.Fatalf("dedupe = %+v", got)
+	}
+	// A remote's last-month row (its month has reset) drops, even if newer.
+	lastMonth := vertexHeaderFixture(9, 0)
+	lastMonth.Project = "gone"
+	lastMonth.ResetsAt = time.Now().Add(-time.Minute)
+	lastProj := newer
+	lastProj.ResetsAt = time.Now()
+	lastProj.FetchedAt = newer.FetchedAt.Add(time.Hour)
+	got = dedupeVertexSpend(nil, []RemoteResult{{Name: "a", VertexSpend: []VertexSpend{lastMonth, old, lastProj}}}, time.Now())
+	if len(got) != 1 || got[0].Project != "proj" || got[0].SpentUSD != 1 {
+		t.Fatalf("dedupe with last month's rows = %+v", got)
 	}
 }

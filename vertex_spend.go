@@ -63,10 +63,21 @@ const vertexRegionalPremium = 1.10
 // vertexSpendConfig is ~/.config/claude-sessions/vertex-spend.json. Missing
 // file = off; a bad file keeps the last good config.
 type vertexSpendConfig struct {
-	Enabled   bool                   `json:"enabled"`
-	Project   string                 `json:"project"`
-	BudgetUSD float64                `json:"budgetUSD"`
-	Prices    map[string]vertexPrice `json:"prices"`
+	Enabled   bool                           `json:"enabled"`
+	Project   string                         `json:"project"`
+	BudgetUSD float64                        `json:"budgetUSD"`
+	Prices    map[string]vertexPriceOverride `json:"prices"`
+}
+
+// vertexPriceOverride is one config `prices` entry: only the fields it sets
+// override the built-in price (vertexPrices). Unknown field names are a
+// parse error.
+type vertexPriceOverride struct {
+	Input        *float64 `json:"input"`
+	Output       *float64 `json:"output"`
+	CacheWrite   *float64 `json:"cacheWrite"`
+	CacheWrite1h *float64 `json:"cacheWrite1h"`
+	CacheRead    *float64 `json:"cacheRead"`
 }
 
 // parseVertexSpendConfig reads the config strictly, like
@@ -87,8 +98,10 @@ func parseVertexSpendConfig(data []byte, defaultProject string) (vertexSpendConf
 		return vertexSpendConfig{}, errors.New("budgetUSD must not be negative")
 	}
 	for model, p := range c.Prices {
-		if p.Input < 0 || p.Output < 0 || p.CacheWrite < 0 || p.CacheWrite1h < 0 || p.CacheRead < 0 {
-			return vertexSpendConfig{}, fmt.Errorf("prices for %q must not be negative", model)
+		for _, f := range []*float64{p.Input, p.Output, p.CacheWrite, p.CacheWrite1h, p.CacheRead} {
+			if f != nil && *f < 0 {
+				return vertexSpendConfig{}, fmt.Errorf("prices for %q must not be negative", model)
+			}
 		}
 	}
 	c.Project = strings.TrimSpace(c.Project)
@@ -123,15 +136,27 @@ func vertexDefaultProject() string {
 }
 
 // vertexPrices is the built-in table with the config's entries laid over
-// it, one whole model id at a time (a config entry replaces the built-in
-// one; fields it leaves out are $0).
+// it field by field: a field an entry sets wins, a field it leaves out keeps
+// the built-in price ($0 for a model the built-in table lacks: the user's
+// own table).
 func vertexPrices(c vertexSpendConfig) map[string]vertexPrice {
 	out := make(map[string]vertexPrice, len(vertexDefaultPrices)+len(c.Prices))
 	for k, v := range vertexDefaultPrices {
 		out[k] = v
 	}
-	for k, v := range c.Prices {
-		out[k] = v
+	set := func(dst *float64, src *float64) {
+		if src != nil {
+			*dst = *src
+		}
+	}
+	for k, o := range c.Prices {
+		p := out[k]
+		set(&p.Input, o.Input)
+		set(&p.Output, o.Output)
+		set(&p.CacheWrite, o.CacheWrite)
+		set(&p.CacheWrite1h, o.CacheWrite1h)
+		set(&p.CacheRead, o.CacheRead)
+		out[k] = p
 	}
 	return out
 }
@@ -269,10 +294,26 @@ func vertexColor(pct float64) string {
 	return ""
 }
 
+// vertexSpendStaleAfter is the age past which a row reads as stale even
+// when its Stale flag is false: the cache file of a server that stopped
+// polling must not pass as live.
+const vertexSpendStaleAfter = 3 * vertexSpendInterval
+
+// vertexSpendStale reports whether a row's numbers are not live: carried
+// after a failed fetch, or fetched more than vertexSpendStaleAfter ago. A
+// row with no numbers yet is never stale (it shows its Reason instead).
+func vertexSpendStale(v VertexSpend, now time.Time) bool {
+	if !vertexHasNumbers(v) {
+		return false
+	}
+	return v.Stale || now.Sub(v.FetchedAt) > vertexSpendStaleAfter
+}
+
 // vertexHeaderText is the TUI header's text for one row, after its "vx"
 // label: "$412/$1,000 41%" (the percent coloured), "$412" without a budget,
-// "?" with no numbers; a dim "stale" follows carried numbers.
-func vertexHeaderText(v VertexSpend) string {
+// "?" with no numbers; an amber "+unpriced" follows when some model or token
+// type had no price, then a dim "stale" when vertexSpendStale.
+func vertexHeaderText(v VertexSpend, now time.Time) string {
 	if !vertexHasNumbers(v) {
 		return "?"
 	}
@@ -280,7 +321,10 @@ func vertexHeaderText(v VertexSpend) string {
 	if v.BudgetUSD > 0 {
 		text += "/$" + moneyGrouped(v.BudgetUSD*100, 2) + " " + colorize(vertexColor(v.Pct), fmt.Sprintf("%.0f%%", v.Pct))
 	}
-	if v.Stale {
+	if len(v.Unpriced) > 0 {
+		text += " " + colorize(vertexColor(80), "+unpriced")
+	}
+	if vertexSpendStale(v, now) {
 		text += " " + dim(usageStaleText)
 	}
 	return text
@@ -289,11 +333,15 @@ func vertexHeaderText(v VertexSpend) string {
 // dedupeVertexSpend is the header's Vertex rows: this host's first, then
 // each remote's in config order, one per project (Monitoring counts tokens
 // per project, so two hosts on one project report the same spend); the
-// newest reading of a project wins, in its first slot.
-func dedupeVertexSpend(local []VertexSpend, remotes []RemoteResult) []VertexSpend {
+// newest reading of a project wins, in its first slot. A row whose month
+// has reset (ResetsAt not after now: a remote's last-month row) drops.
+func dedupeVertexSpend(local []VertexSpend, remotes []RemoteResult, now time.Time) []VertexSpend {
 	var out []VertexSpend
 	at := map[string]int{}
 	add := func(v VertexSpend) {
+		if !v.ResetsAt.After(now) {
+			return
+		}
 		if i, ok := at[v.Project]; ok {
 			if v.FetchedAt.After(out[i].FetchedAt) {
 				out[i] = v
@@ -320,7 +368,7 @@ func dedupeVertexSpend(local []VertexSpend, remotes []RemoteResult) []VertexSpen
 // vertexHeaderText. They take no part in the
 // other lines' fit search, so they never cost a Claude line room; a line that
 // does not fit whole in cols is dropped instead.
-func writeVertexHeaderLines(w io.Writer, rows []VertexSpend, labelW, cols int) {
+func writeVertexHeaderLines(w io.Writer, rows []VertexSpend, labelW, cols int, now time.Time) {
 	labels := make([]string, len(rows))
 	for i, v := range rows {
 		labels[i] = "vx"
@@ -337,7 +385,7 @@ func writeVertexHeaderLines(w io.Writer, rows []VertexSpend, labelW, cols int) {
 		if pad < 0 {
 			pad = 0
 		}
-		line := usageLinePrefix(label+strings.Repeat(" ", pad)) + vertexHeaderText(v)
+		line := usageLinePrefix(label+strings.Repeat(" ", pad)) + vertexHeaderText(v, now)
 		if cols > 0 && visualLen(line) > cols {
 			continue
 		}

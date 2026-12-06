@@ -61,7 +61,7 @@ func TestVertexSpendUSDUnpricedUnique(t *testing.T) {
 }
 
 func TestVertexPricesConfigOverride(t *testing.T) {
-	c, err := parseVertexSpendConfig([]byte(`{"enabled":true,"prices":{"claude-opus-5-5":{"input":3,"output":20,"cacheWrite":5,"cacheWrite1h":8,"cacheRead":0.2},"claude-new-9":{"input":1}}}`), "p")
+	c, err := parseVertexSpendConfig([]byte(`{"enabled":true,"prices":{"claude-opus-5-5":{"input":3},"claude-new-9":{"input":1}}}`), "p")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestVertexBillingMonth(t *testing.T) {
 
 func TestParseVertexSpendConfig(t *testing.T) {
 	c, err := parseVertexSpendConfig([]byte(`{"enabled":true,"budgetUSD":1000,"prices":{"claude-opus-5-5":{"input":3}}}`), "proj")
-	if err != nil || !c.Enabled || c.Project != "proj" || c.BudgetUSD != 1000 || c.Prices["claude-opus-5-5"].Input != 3 {
+	if err != nil || !c.Enabled || c.Project != "proj" || c.BudgetUSD != 1000 || c.Prices["claude-opus-5-5"].Input == nil || *c.Prices["claude-opus-5-5"].Input != 3 {
 		t.Fatalf("%+v %v", c, err)
 	}
 	if _, err := parseVertexSpendConfig([]byte(`{"budgetUSD":-1}`), ""); err == nil {
@@ -111,6 +111,9 @@ func TestParseVertexSpendConfig(t *testing.T) {
 	}
 	if _, err := parseVertexSpendConfig([]byte(`{"prices":{"claude-x":{"input":-1}}}`), ""); err == nil {
 		t.Fatal("negative price accepted")
+	}
+	if _, err := parseVertexSpendConfig([]byte(`{"prices":{"claude-x":{"inptu":1}}}`), ""); err == nil {
+		t.Fatal("unknown price field accepted")
 	}
 }
 
@@ -135,5 +138,44 @@ func TestVertexDefaultProject(t *testing.T) {
 	}
 	if got := vertexDefaultProject(); got != "" {
 		t.Fatalf("torn settings: %q", got)
+	}
+}
+
+// A config entry overrides only the fields it sets; the rest keep the
+// built-in price, or $0 for a model the built-in table lacks.
+func TestVertexPricesFieldOverlay(t *testing.T) {
+	c, err := parseVertexSpendConfig([]byte(`{"prices":{"claude-opus-5-5":{"input":3},"claude-new-9":{"output":7}}}`), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prices := vertexPrices(c)
+	if got, want := prices["claude-opus-5-5"], (vertexPrice{3, 20, 5, 8, 0.20}); got != want {
+		t.Fatalf("opus = %+v, want %+v", got, want)
+	}
+	if got, want := prices["claude-new-9"], (vertexPrice{Output: 7}); got != want {
+		t.Fatalf("new model = %+v, want %+v", got, want)
+	}
+	// An explicit 0 is a set field, not an omitted one.
+	c, _ = parseVertexSpendConfig([]byte(`{"prices":{"claude-opus-5-5":{"output":0}}}`), "p")
+	if got := vertexPrices(c)["claude-opus-5-5"]; got.Output != 0 || got.Input != 4 {
+		t.Fatalf("explicit zero = %+v", got)
+	}
+}
+
+func TestVertexSpendStale(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	v := VertexSpend{Project: "p", FetchedAt: now.Add(-29 * time.Minute)}
+	if vertexSpendStale(v, now) {
+		t.Fatal("29 min old reads stale")
+	}
+	v.FetchedAt = now.Add(-31 * time.Minute)
+	if !vertexSpendStale(v, now) {
+		t.Fatal("31 min old reads live")
+	}
+	if !vertexSpendStale(VertexSpend{FetchedAt: now, Stale: true}, now) {
+		t.Fatal("Stale flag ignored")
+	}
+	if vertexSpendStale(VertexSpend{Reason: "no token", Stale: true}, now) {
+		t.Fatal("a row with no numbers reads stale")
 	}
 }

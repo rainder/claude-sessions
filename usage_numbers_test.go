@@ -875,6 +875,17 @@ func TestRenderUsageNumbersVertex(t *testing.T) {
 		t.Errorf("stale row = %q", got)
 	}
 
+	// A cached row 31 min old reads stale with no Stale flag; 29 min does not.
+	aged := base
+	aged.FetchedAt = now.Add(-31 * time.Minute)
+	if got := row(aged); !strings.HasSuffix(got, "31m ago yes") {
+		t.Errorf("31 min old row = %q", got)
+	}
+	aged.FetchedAt = now.Add(-29 * time.Minute)
+	if got := row(aged); !strings.HasSuffix(got, "29m ago no") {
+		t.Errorf("29 min old row = %q", got)
+	}
+
 	unpriced := base
 	unpriced.Unpriced = []string{"claude-new-9"}
 	if got := row(unpriced); !strings.Contains(got, "$412.30 / $1,000.00 est +unpriced "+resets) {

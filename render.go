@@ -1175,7 +1175,7 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 	}
 
 	if len(entries) == 0 {
-		writeVertexHeaderLines(w, vertex, 0, cols)
+		writeVertexHeaderLines(w, vertex, 0, cols, now)
 		return
 	}
 
@@ -1342,7 +1342,7 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 		}
 	}
 	// Vertex spend lines last, outside the fit search (writeVertexHeaderLines).
-	writeVertexHeaderLines(w, vertex, labelW, cols)
+	writeVertexHeaderLines(w, vertex, labelW, cols, now)
 }
 
 // usageLabelMin is the shortest a header label is cut to before the label
@@ -2258,7 +2258,7 @@ func BuildTableFrame(viewMode string, local LocalHost, remotes []RemoteResult, s
 	if localUsage != nil {
 		localVertex = localUsage.Vertex
 	}
-	vertex := dedupeVertexSpend(localVertex, remotes)
+	vertex := dedupeVertexSpend(localVertex, remotes, time.Now())
 	w := &frameWriter{}
 	var overflowing bool
 	switch viewMode {

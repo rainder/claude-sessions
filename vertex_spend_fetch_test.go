@@ -342,3 +342,82 @@ func TestVertexSpendHubBadConfigKeepsLastGood(t *testing.T) {
 		t.Fatalf("snapshot = %+v", snap)
 	}
 }
+
+// In a Pacific month's first minute the pass does not fetch (Monitoring's
+// 60 s minimum window would reach into last month): it publishes $0 for the
+// new month, with no Reason.
+func TestVertexSpendHubFirstMinuteOfMonth(t *testing.T) {
+	pt, _ := time.LoadLocation("America/Los_Angeles")
+	now := time.Date(2026, 12, 1, 0, 0, 30, 0, pt)
+	r := newVertexRig(t, `{"enabled":true,"project":"p","budgetUSD":100}`, now)
+	stubVertex(t, func(context.Context) (string, error) {
+		t.Fatal("token asked in the first minute")
+		return "", nil
+	}, func(context.Context, string, string) (int, []byte, error) {
+		t.Fatal("fetched in the first minute")
+		return 0, nil, nil
+	})
+	r.hub.pass(context.Background())
+	snap := r.hub.snapshot()
+	start, reset := vertexBillingMonth(now)
+	if len(snap) != 1 || snap[0].SpentUSD != 0 || snap[0].Reason != "" || snap[0].Stale || snap[0].Pct != 0 ||
+		!snap[0].MonthStart.Equal(start) || !snap[0].ResetsAt.Equal(reset) || !snap[0].FetchedAt.Equal(now) {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	// A minute in, the normal fetch runs.
+	r.now = now.Add(time.Minute)
+	stubVertex(t, okToken, opusMillionInput)
+	r.hub.pass(context.Background())
+	if snap := r.hub.snapshot(); len(snap) != 1 || math.Abs(snap[0].SpentUSD-4) > 1e-9 {
+		t.Fatalf("second pass = %+v", snap)
+	}
+}
+
+// A config that cannot be stat'ed (not "missing") keeps the current config:
+// the row is not switched off and the cache file is not deleted.
+func TestVertexSpendHubConfigStatErrorKeepsConfig(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	r := newVertexRig(t, "", vertexDec5)
+	cfgDir := filepath.Join(r.dir, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(cfgDir, "vertex-spend.json")
+	if err := os.WriteFile(cfg, []byte(`{"enabled":true,"project":"p"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.hub = newVertexSpendHub(cfg, r.cache, func() time.Time { return r.now })
+	stubVertex(t, okToken, opusMillionInput)
+	r.hub.pass(context.Background())
+	if snap := r.hub.snapshot(); len(snap) != 1 {
+		t.Fatalf("first pass = %+v", snap)
+	}
+	if err := os.Chmod(cfgDir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o755) })
+	if _, err := os.Stat(cfg); err == nil || os.IsNotExist(err) {
+		t.Skipf("stat through a 000 directory gave %v", err)
+	}
+	r.now = vertexDec5.Add(10 * time.Minute)
+	r.hub.pass(context.Background())
+	snap := r.hub.snapshot()
+	if len(snap) != 1 || snap[0].Project != "p" || !snap[0].FetchedAt.Equal(r.now) {
+		t.Fatalf("pass with an unreadable config = %+v", snap)
+	}
+	if c := loadVertexSpendCache(r.cache, r.now); len(c) != 1 {
+		t.Fatalf("cache after an unreadable config = %+v", c)
+	}
+
+	// A hub that never read a good config touches nothing either.
+	h2 := newVertexSpendHub(cfg, r.cache, func() time.Time { return r.now })
+	h2.pass(context.Background())
+	if h2.snapshot() != nil {
+		t.Fatalf("fresh hub snapshot = %+v", h2.snapshot())
+	}
+	if c := loadVertexSpendCache(r.cache, r.now); len(c) != 1 {
+		t.Fatalf("fresh hub deleted the cache: %+v", c)
+	}
+}

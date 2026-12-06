@@ -274,6 +274,7 @@ type vertexSpendHub struct {
 	cfg        vertexSpendConfig
 	cfgSeen    bool
 	cfgMissing bool
+	cfgStatErr bool // the last stat failed other than not-exist (logged once)
 	cfgMod     time.Time
 	cfgSize    int64
 	last       *VertexSpend // last good numbers (FetchedAt set)
@@ -329,28 +330,37 @@ func (h *vertexSpendHub) set(rows []VertexSpend) {
 // reloadConfigLocked re-reads the config on an (mtime, size) change, like
 // the auto-switch loop: missing = off, a bad file is logged once per change
 // and the last good config stays. An empty project takes settings.json's.
-func (h *vertexSpendHub) reloadConfigLocked() vertexSpendConfig {
+//
+// known is false when the file could not be stat'ed for a reason other than
+// not existing (a permission or I/O error): the current config stays, and
+// the caller must not read that as "off".
+func (h *vertexSpendHub) reloadConfigLocked() (cfg vertexSpendConfig, known bool) {
 	st, err := os.Stat(h.configPath)
-	if h.configPath == "" || err != nil {
-		if h.configPath != "" && !os.IsNotExist(err) && !h.cfgMissing {
-			fmt.Fprintf(os.Stderr, "vertex spend: cannot read %s; off\n", h.configPath)
+	if h.configPath != "" && err != nil && !os.IsNotExist(err) {
+		if !h.cfgStatErr {
+			fmt.Fprintf(os.Stderr, "vertex spend: cannot stat %s; keeping the current config\n", h.configPath)
 		}
+		h.cfgStatErr = true
+		return h.cfg, false
+	}
+	h.cfgStatErr = false
+	if h.configPath == "" || err != nil {
 		h.cfg, h.cfgSeen, h.cfgMissing = vertexSpendConfig{}, true, true
-		return h.cfg
+		return h.cfg, true
 	}
 	if h.cfgSeen && !h.cfgMissing && st.ModTime().Equal(h.cfgMod) && st.Size() == h.cfgSize {
-		return h.cfg
+		return h.cfg, true
 	}
 	h.cfgSeen, h.cfgMissing, h.cfgMod, h.cfgSize = true, false, st.ModTime(), st.Size()
 	data, err := os.ReadFile(h.configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vertex spend: cannot read %s; keeping the last good config\n", h.configPath)
-		return h.cfg
+		return h.cfg, true
 	}
 	c, err := parseVertexSpendConfig(data, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vertex spend: %s: %v; keeping the last good config\n", h.configPath, err)
-		return h.cfg
+		return h.cfg, true
 	}
 	if c.Project == "" {
 		c.Project = vertexDefaultProject()
@@ -359,7 +369,7 @@ func (h *vertexSpendHub) reloadConfigLocked() vertexSpendConfig {
 		fmt.Fprintf(os.Stderr, "vertex spend: %s: no project (and no ANTHROPIC_VERTEX_PROJECT_ID in settings.json); off\n", h.configPath)
 	}
 	h.cfg = c
-	return h.cfg
+	return h.cfg, true
 }
 
 // pass is one poll: reload the config; off (or no project) = no row, no
@@ -370,8 +380,11 @@ func (h *vertexSpendHub) reloadConfigLocked() vertexSpendConfig {
 func (h *vertexSpendHub) pass(ctx context.Context) {
 	h.passMu.Lock()
 	defer h.passMu.Unlock()
-	cfg := h.reloadConfigLocked()
+	cfg, known := h.reloadConfigLocked()
 	if !cfg.Enabled || cfg.Project == "" {
+		if !known {
+			return // unreadable config and none enabled yet: touch nothing
+		}
 		if h.cachePath != "" {
 			_ = os.Remove(h.cachePath) // ?cached=1 must not show a row that is off
 		}
@@ -392,7 +405,14 @@ func (h *vertexSpendHub) pass(ctx context.Context) {
 	}
 
 	var row VertexSpend
-	rows, err := fetchVertexTokens(ctx, cfg.Project, start, now)
+	var rows []vertexTokenRow
+	var err error
+	// Monitoring needs a window of at least 60 s. In a month's first minute,
+	// widening the window would count last month's tokens: nothing is spent
+	// yet, so this pass publishes $0 for the new month without a fetch.
+	if now.Sub(start) >= time.Minute {
+		rows, err = fetchVertexTokens(ctx, cfg.Project, start, now)
+	}
 	if err == nil {
 		usd, unpriced := vertexSpendUSD(rows, vertexPrices(cfg))
 		row = VertexSpend{Project: cfg.Project, SpentUSD: usd, MonthStart: start, ResetsAt: reset,
