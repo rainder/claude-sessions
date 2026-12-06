@@ -4256,107 +4256,114 @@ func vertexHeaderFixture(spent, budget float64) VertexSpend {
 		MonthStart: start, ResetsAt: reset, FetchedAt: time.Now().Add(-time.Minute)}
 }
 
-func TestVertexHeaderText(t *testing.T) {
+func vertexHeader(vertex []VertexSpend, accounts []accountUsageLine, cols int) string {
+	var b strings.Builder
+	writeUsageHeader(&b, accounts, nil, nil, vertex, cols)
+	return b.String()
+}
+
+// With a budget the vertex row is a "mo" bar like every other line, coloured
+// by the shared thresholds; without one it is text; with no numbers, "?".
+func TestWriteUsageHeaderVertexBar(t *testing.T) {
 	cases := []struct {
-		name string
-		v    VertexSpend
-		want string
+		name  string
+		v     VertexSpend
+		want  string // ANSI stripped
+		color string // the bar's SGR code, "" for none
 	}{
-		{"budget", vertexHeaderFixture(412.3, 1000), "$412/$1,000 " + colorize("", "41%")},
-		{"amber", vertexHeaderFixture(850, 1000), "$850/$1,000 " + colorize("33", "85%")},
-		{"over budget", vertexHeaderFixture(1000, 1000), "$1,000/$1,000 " + colorize("1;31", "100%")},
-		{"no budget", vertexHeaderFixture(412.3, 0), "$412"},
-		{"no numbers", VertexSpend{Project: "proj", Reason: "unauthorized", BudgetUSD: 1000}, "?"},
+		{"5%", vertexHeaderFixture(250, 5000), "vx mo █░░░░░░░░░   5% $250/$5,000", ""},
+		{"85%", vertexHeaderFixture(4250, 5000), "vx mo █████████░  85% $4,250/$5,000", "33"},
+		{"100%", vertexHeaderFixture(5000, 5000), "vx mo ██████████ 100% $5,000/$5,000", "1;31"},
 	}
 	for _, c := range cases {
-		if got := vertexHeaderText(c.v, time.Now()); got != c.want {
+		raw := strings.TrimRight(vertexHeader([]VertexSpend{c.v}, nil, 0), "\n")
+		if got := stripANSI(raw); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+		if c.color != "" && !strings.Contains(raw, "\033["+c.color+"m█") {
+			t.Errorf("%s: bar not coloured %s: %q", c.name, c.color, raw)
+		}
+		if c.color == "" && strings.Contains(raw, "\033[33m") {
+			t.Errorf("%s: bar coloured: %q", c.name, raw)
+		}
 	}
-	stale := vertexHeaderFixture(412.3, 1000)
+	if got := vertexHeader([]VertexSpend{vertexHeaderFixture(253.4, 0)}, nil, 0); got != dim("vx")+" $253\n" {
+		t.Errorf("no budget: %q", got)
+	}
+	if got := vertexHeader([]VertexSpend{{Project: "p", Reason: "unauthorized", BudgetUSD: 5000}}, nil, 0); got != dim("vx")+" "+dim("?")+"\n" {
+		t.Errorf("no numbers: %q", got)
+	}
+
+	stale := vertexHeaderFixture(250, 5000)
 	stale.Stale, stale.Reason = true, "no token"
-	if got := stripANSI(vertexHeaderText(stale, time.Now())); got != "$412/$1,000 41% stale" {
+	if got := stripANSI(vertexHeader([]VertexSpend{stale}, nil, 0)); got != "vx mo █░░░░░░░░░   5% $250/$5,000 stale\n" {
 		t.Errorf("stale: %q", got)
 	}
-	// Old numbers read stale with no Stale flag (a server that stopped
-	// polling); a row with no numbers never does.
-	old := vertexHeaderFixture(412.3, 1000)
-	if got := stripANSI(vertexHeaderText(old, old.FetchedAt.Add(31*time.Minute))); got != "$412/$1,000 41% stale" {
-		t.Errorf("31 min old: %q", got)
+	// Old numbers read stale with no Stale flag; 29 min do not.
+	old := vertexHeaderFixture(250, 5000)
+	if text, _ := vertexHeaderMarks(old, old.FetchedAt.Add(31*time.Minute)); stripANSI(text) != " stale" {
+		t.Errorf("31 min old marks = %q", text)
 	}
-	if got := stripANSI(vertexHeaderText(old, old.FetchedAt.Add(29*time.Minute))); got != "$412/$1,000 41%" {
-		t.Errorf("29 min old: %q", got)
+	if text, n := vertexHeaderMarks(old, old.FetchedAt.Add(29*time.Minute)); text != "" || n != 0 {
+		t.Errorf("29 min old marks = %q %d", text, n)
 	}
-	if got := vertexHeaderText(VertexSpend{Project: "p", Reason: "no token"}, time.Now().Add(time.Hour)); got != "?" {
-		t.Errorf("no numbers, later: %q", got)
-	}
-	// Unpriced tokens: an amber +unpriced, with or without a budget.
+
 	unpriced := vertexHeaderFixture(0, 5000)
 	unpriced.Unpriced = []string{"claude-new-9"}
-	if got := vertexHeaderText(unpriced, time.Now()); got != "$0/$5,000 "+colorize("", "0%")+" "+colorize("33", "+unpriced") {
+	raw := vertexHeader([]VertexSpend{unpriced}, nil, 0)
+	if got := stripANSI(raw); got != "vx mo ░░░░░░░░░░   0% $0/$5,000 +unpriced\n" {
 		t.Errorf("unpriced: %q", got)
 	}
-	unpriced.BudgetUSD, unpriced.Pct, unpriced.SpentUSD = 0, 0, 12
-	unpriced.Stale = true
-	if got := stripANSI(vertexHeaderText(unpriced, time.Now())); got != "$12 +unpriced stale" {
+	if !strings.Contains(raw, colorize("33", "+unpriced")) {
+		t.Errorf("unpriced not amber: %q", raw)
+	}
+	unpriced.BudgetUSD, unpriced.Pct, unpriced.SpentUSD, unpriced.Stale = 0, 0, 12, true
+	if got := stripANSI(vertexHeader([]VertexSpend{unpriced}, nil, 0)); got != "vx $12 +unpriced stale\n" {
 		t.Errorf("unpriced no budget stale: %q", got)
 	}
 }
 
-func TestWriteUsageHeaderVertex(t *testing.T) {
-	v := vertexHeaderFixture(412.3, 1000)
-	// Alone: one line, exactly the copy.
-	var b strings.Builder
-	writeUsageHeader(&b, nil, nil, nil, []VertexSpend{v}, 80)
-	if got := stripANSI(strings.TrimRight(b.String(), "\n")); got != "vx $412/$1,000 41%" {
-		t.Fatalf("sole vertex line = %q", got)
-	}
-
-	// With a Claude line: the vx line comes last, its text in the bars' column.
+// Beside other lines the vertex line is the last block, its bar in the same
+// column as theirs; several projects each carry their project.
+func TestWriteUsageHeaderVertexLayout(t *testing.T) {
 	info := &UsageInfo{FiveHour: &usageBucket{Pct: 41}, SevenDay: usageBucket{Pct: 13}}
-	accounts := []accountUsageLine{
-		{label: "avisoma", email: "andy@avisoma.com", info: info},
-		{label: "trecs", email: "andy@trecs.aero", info: info},
-	}
-	b.Reset()
-	writeUsageHeader(&b, accounts, nil, nil, []VertexSpend{v}, 100)
-	lines := strings.Split(stripANSI(strings.TrimRight(b.String(), "\n")), "\n")
-	if len(lines) != 3 || lines[2] != "vx      $412/$1,000 41%" {
+	accounts := []accountUsageLine{{label: "andy", email: "andy@example.com", info: info, mine: true}}
+	lines := strings.Split(stripANSI(strings.TrimRight(vertexHeader([]VertexSpend{vertexHeaderFixture(250, 5000)}, accounts, 0), "\n")), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "claude wk ") || !strings.HasPrefix(lines[1], "vx     mo ") {
 		t.Fatalf("lines = %q", lines)
 	}
-	// Two projects: each line names its project.
-	v2 := v
+	v2 := vertexHeaderFixture(4250, 5000)
 	v2.Project = "other"
-	b.Reset()
-	writeUsageHeader(&b, nil, nil, nil, []VertexSpend{v, v2}, 0)
-	if got := stripANSI(b.String()); got != "vx proj  $412/$1,000 41%\nvx other $412/$1,000 41%\n" {
-		t.Fatalf("two projects = %q", got)
+	got := stripANSI(vertexHeader([]VertexSpend{vertexHeaderFixture(250, 5000), v2}, nil, 0))
+	want := "vx proj  mo █░░░░░░░░░   5% $250/$5,000\nvx other mo █████████░  85% $4,250/$5,000\n"
+	if got != want {
+		t.Fatalf("two projects = %q, want %q", got, want)
 	}
 }
 
-// The vx line never costs a Claude line room: at a width where it cannot
-// fit whole it drops, while the Claude line keeps drawing (shrunk or clipped).
+// When no layout fits, the vertex lines drop before the Claude line loses
+// anything: the result is the Claude line alone.
 func TestWriteUsageHeaderNarrowDropsVertexFirst(t *testing.T) {
 	info := &UsageInfo{FiveHour: &usageBucket{Pct: 41}, SevenDay: usageBucket{Pct: 13}}
 	accounts := []accountUsageLine{{label: "andy", email: "andy@example.com", info: info, mine: true}}
-	var wide, narrow, base strings.Builder
-	writeUsageHeader(&wide, accounts, nil, nil, []VertexSpend{vertexHeaderFixture(412.3, 1000)}, 80)
-	if !strings.Contains(stripANSI(wide.String()), "vx $412/$1,000 41%") {
-		t.Fatalf("wide = %q", stripANSI(wide.String()))
+	vx := []VertexSpend{vertexHeaderFixture(250, 5000)}
+	if got := stripANSI(vertexHeader(vx, accounts, 80)); !strings.Contains(got, "vx     mo ") {
+		t.Fatalf("wide = %q", got)
 	}
-	writeUsageHeader(&narrow, accounts, nil, nil, []VertexSpend{vertexHeaderFixture(412.3, 1000)}, 16)
-	writeUsageHeader(&base, accounts, nil, nil, nil, 16)
-	if narrow.String() != base.String() {
-		t.Fatalf("narrow with vertex = %q, want the Claude line alone %q", narrow.String(), base.String())
-	}
-	// The Claude line itself is unchanged by a vx line at any width.
-	for _, cols := range []int{0, 40, 80} {
-		var with, without strings.Builder
-		writeUsageHeader(&with, accounts, nil, nil, []VertexSpend{vertexHeaderFixture(412.3, 1000)}, cols)
-		writeUsageHeader(&without, accounts, nil, nil, nil, cols)
-		if !strings.HasPrefix(with.String(), without.String()) {
-			t.Errorf("cols=%d: Claude line changed: %q vs %q", cols, with.String(), without.String())
+	for _, cols := range []int{16, 24} {
+		if got, base := vertexHeader(vx, accounts, cols), vertexHeader(nil, accounts, cols); got != base {
+			t.Errorf("cols=%d: with vertex %q, want the Claude line alone %q", cols, got, base)
 		}
+	}
+	// A sole vertex line that cannot fit drops too.
+	if got := vertexHeader(vx, nil, 10); got != "" {
+		t.Errorf("sole vertex at 10 cols = %q", got)
+	}
+	// A plain (no budget) vertex line drops with the rest.
+	plain := []VertexSpend{vertexHeaderFixture(253, 0), vertexHeaderFixture(250, 5000)}
+	plain[1].Project = "other"
+	if got, base := vertexHeader(plain, accounts, 16), vertexHeader(nil, accounts, 16); got != base {
+		t.Errorf("plain line kept at 16 cols: %q", got)
 	}
 }
 

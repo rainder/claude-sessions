@@ -1073,9 +1073,11 @@ func usageLineStale(a accountUsageLine, now time.Time) bool {
 // label pads to nothing and stays byte-identical to the pre-Codex bare layout.
 // Empty (no usage for any provider) writes nothing.
 //
-// Vertex spend rows (vertex) draw last, one "vx" line per project, outside
-// the fit search: they never cost another line room and drop when they do
-// not fit whole (writeVertexHeaderLines).
+// Vertex spend (vertex) is the last block, one line per project: "vx" alone,
+// "vx <project>" when several show. With a budget it is a "mo" bar like any
+// other line; without one, plain text ("$253"); with no numbers, a "?"
+// placeholder. When no layout fits, the vertex lines drop first and the fit
+// search runs again, so they never cost a Claude line its room.
 func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []codexAccountLine, grokAccounts []grokAccountLine, vertex []VertexSpend, cols int) {
 	type entry struct {
 		label string
@@ -1097,12 +1099,23 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 		// instead of suffix when the fit search needs the room.
 		short  string
 		shortW int
+		// plain is a segment-less line's undimmed text (a Vertex row with no
+		// budget: "$253"); it aligns and sizes like a placeholder, and its
+		// suffix rides along.
+		plain string
+		// vertex marks a Vertex spend line: the fit search drops these first.
+		vertex bool
 	}
+	// dropVertex is set when no layout fits with the vertex lines: the lines
+	// are built again without them (labels too: a sole Claude line goes bare
+	// again), so they never cost a Claude line anything.
+	dropVertex := false
+build:
 	var entries []entry
 	// now is captured once so every stale line in this render agrees on its
 	// age relative to a single instant, rather than drifting line to line.
 	now := time.Now()
-	otherPresent := len(codexAccounts) > 0 || len(grokAccounts) > 0
+	otherPresent := len(codexAccounts) > 0 || len(grokAccounts) > 0 || (len(vertex) > 0 && !dropVertex)
 
 	addClaude := func(label string, a accountUsageLine) {
 		if a.placeholder != "" {
@@ -1174,8 +1187,31 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 		}
 	}
 
+	// Vertex block (last).
+	for _, v := range vertex {
+		if dropVertex {
+			break
+		}
+		label := "vx"
+		if len(vertex) > 1 {
+			label += " " + strings.ReplaceAll(fleetDisplayText(v.Project), "\n", " ")
+		}
+		e := entry{label: label, vertex: true}
+		if text, n := vertexHeaderMarks(v, now); n > 0 {
+			e.suffix, e.suffixW, e.short, e.shortW = text, n, text, n
+		}
+		switch {
+		case !vertexHasNumbers(v):
+			e.placeholder, e.suffix, e.short = "?", "", ""
+		case v.BudgetUSD <= 0:
+			e.plain = "$" + moneyGrouped(v.SpentUSD*100, 2)
+		default:
+			e.segs = vertexSegs(v)
+		}
+		entries = append(entries, e)
+	}
+
 	if len(entries) == 0 {
-		writeVertexHeaderLines(w, vertex, 0, cols, now)
 		return
 	}
 
@@ -1204,7 +1240,10 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 		for col := 0; col < maxSegs; col++ {
 			tw := 0
 			for _, e := range entries {
-				if col < len(e.segs) {
+				// A vertex line's one segment is its last (never padded), and
+				// its long "$253/$5,000" trailer must not widen the other
+				// lines' columns.
+				if col < len(e.segs) && !e.vertex {
 					if n := len(e.segs[col].trailer); n > tw {
 						tw = n
 					}
@@ -1286,6 +1325,12 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 				}
 			}
 		}
+		if cut < 0 && len(vertex) > 0 && !dropVertex {
+			// Nothing fits: the vertex lines go before any other line loses
+			// its labels.
+			dropVertex = true
+			goto build
+		}
 		switch {
 		case cut >= 0 && cut < labelW:
 			labelW = 0
@@ -1331,6 +1376,10 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 			renderUsagePlaceholder(w, padded[i], e.placeholder)
 			continue
 		}
+		if e.plain != "" {
+			fmt.Fprintln(w, usageLinePrefix(padded[i])+e.plain+e.suffix)
+			continue
+		}
 		// The suffix rides along only when there is a line to hang it off; a
 		// segment-less entry can never emit a bare marker.
 		suffix := e.suffix
@@ -1341,8 +1390,6 @@ func writeUsageHeader(w io.Writer, accounts []accountUsageLine, codexAccounts []
 			fmt.Fprintln(w, line+suffix)
 		}
 	}
-	// Vertex spend lines last, outside the fit search (writeVertexHeaderLines).
-	writeVertexHeaderLines(w, vertex, labelW, cols, now)
 }
 
 // usageLabelMin is the shortest a header label is cut to before the label

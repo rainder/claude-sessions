@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata" // America/Los_Angeles on hosts without a zoneinfo database
-	"unicode/utf8"
 )
 
 // Vertex Claude spend: month-to-date Claude cost on a Vertex AI project,
@@ -282,18 +280,6 @@ func vertexUSD(v float64) string {
 // a Reason (no good fetch this billing month) has none.
 func vertexHasNumbers(v VertexSpend) bool { return !v.FetchedAt.IsZero() }
 
-// vertexColor is the SGR code for a budget percent: amber from 80%, red from
-// 100% (over budget).
-func vertexColor(pct float64) string {
-	switch {
-	case pct >= 100:
-		return "1;31"
-	case pct >= 80:
-		return "33"
-	}
-	return ""
-}
-
 // vertexSpendStaleAfter is the age past which a row reads as stale even
 // when its Stale flag is false: the cache file of a server that stopped
 // polling must not pass as live.
@@ -309,25 +295,31 @@ func vertexSpendStale(v VertexSpend, now time.Time) bool {
 	return v.Stale || now.Sub(v.FetchedAt) > vertexSpendStaleAfter
 }
 
-// vertexHeaderText is the TUI header's text for one row, after its "vx"
-// label: "$412/$1,000 41%" (the percent coloured), "$412" without a budget,
-// "?" with no numbers; an amber "+unpriced" follows when some model or token
-// type had no price, then a dim "stale" when vertexSpendStale.
-func vertexHeaderText(v VertexSpend, now time.Time) string {
-	if !vertexHasNumbers(v) {
-		return "?"
-	}
-	text := "$" + moneyGrouped(v.SpentUSD*100, 2)
-	if v.BudgetUSD > 0 {
-		text += "/$" + moneyGrouped(v.BudgetUSD*100, 2) + " " + colorize(vertexColor(v.Pct), fmt.Sprintf("%.0f%%", v.Pct))
-	}
+// vertexSegs is the header bar of a row with a budget: one "mo" segment
+// filled to Pct, trailer "$253/$5,000" (whole dollars), coloured like every
+// other bar (usageColor).
+func vertexSegs(v VertexSpend) []usageSeg {
+	return []usageSeg{{
+		label:   "mo",
+		trailer: "$" + moneyGrouped(v.SpentUSD*100, 2) + "/$" + moneyGrouped(v.BudgetUSD*100, 2),
+		pct:     v.Pct,
+	}}
+}
+
+// vertexHeaderMarks is the marker a vertex header line hangs off its end,
+// and its display width: an amber "+unpriced" when some model or token type
+// had no price, then a dim "stale" when vertexSpendStale. "" and 0 for none.
+func vertexHeaderMarks(v VertexSpend, now time.Time) (string, int) {
+	text, n := "", 0
 	if len(v.Unpriced) > 0 {
-		text += " " + colorize(vertexColor(80), "+unpriced")
+		text += " " + colorize("33", "+unpriced")
+		n += 1 + len("+unpriced")
 	}
 	if vertexSpendStale(v, now) {
 		text += " " + dim(usageStaleText)
+		n += 1 + len(usageStaleText)
 	}
-	return text
+	return text, n
 }
 
 // dedupeVertexSpend is the header's Vertex rows: this host's first, then
@@ -360,37 +352,6 @@ func dedupeVertexSpend(local []VertexSpend, remotes []RemoteResult, now time.Tim
 		}
 	}
 	return out
-}
-
-// writeVertexHeaderLines draws the header's vx lines after every other
-// usage line: the label ("vx", or "vx <project>" when several projects
-// show) padded to labelW (or to the widest vx label, when wider), then
-// vertexHeaderText. They take no part in the
-// other lines' fit search, so they never cost a Claude line room; a line that
-// does not fit whole in cols is dropped instead.
-func writeVertexHeaderLines(w io.Writer, rows []VertexSpend, labelW, cols int, now time.Time) {
-	labels := make([]string, len(rows))
-	for i, v := range rows {
-		labels[i] = "vx"
-		if len(rows) > 1 {
-			labels[i] += " " + strings.ReplaceAll(fleetDisplayText(v.Project), "\n", " ")
-		}
-		if n := utf8.RuneCountInString(labels[i]); n > labelW {
-			labelW = n
-		}
-	}
-	for i, v := range rows {
-		label := labels[i]
-		pad := labelW - utf8.RuneCountInString(label)
-		if pad < 0 {
-			pad = 0
-		}
-		line := usageLinePrefix(label+strings.Repeat(" ", pad)) + vertexHeaderText(v, now)
-		if cols > 0 && visualLen(line) > cols {
-			continue
-		}
-		fmt.Fprintln(w, line)
-	}
 }
 
 // vertexTableCells is `claude-sessions usage`'s row for one Vertex project:
