@@ -1,0 +1,241 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	_ "time/tzdata" // America/Los_Angeles on hosts without a zoneinfo database
+)
+
+// Vertex Claude spend: month-to-date Claude cost on a Vertex AI project,
+// estimated from Cloud Monitoring's token counts × list price, against an
+// optional monthly budget. An estimate (no discounts, no taxes) until a
+// billing export replaces it. Claude only: Gemini and other Vertex spend are
+// not counted. An unknown model or token type is never priced at $0: its
+// tokens are listed in Unpriced and its $ is not guessed.
+//
+// Spec: docs/superpowers/specs/2026-12-06-vertex-spend-design.md.
+
+// vertexPrice is one model's list price, USD per 1M tokens.
+type vertexPrice struct {
+	Input        float64 `json:"input"`
+	Output       float64 `json:"output"`
+	CacheWrite   float64 `json:"cacheWrite"`
+	CacheWrite1h float64 `json:"cacheWrite1h"`
+	CacheRead    float64 `json:"cacheRead"`
+}
+
+// vertexDefaultPrices is Anthropic's list price (platform.claude.com
+// pricing, 2026-12-06): Google's page could not be read by machine. Haiku
+// 5.5's >100K-prompt tier cannot be told apart in the metric, so its lower
+// rate is used. Config `prices` corrects any drift, per model id.
+var vertexDefaultPrices = map[string]vertexPrice{
+	"claude-haiku-4-5":  {1, 5, 1.25, 2, 0.10},
+	"claude-haiku-5-5":  {0.10, 0.50, 0.125, 0.20, 0.01},
+	"claude-sonnet-4-5": {3, 15, 3.75, 6, 0.30},
+	"claude-sonnet-4-6": {3, 15, 3.75, 6, 0.30},
+	"claude-sonnet-5":   {2, 10, 2.50, 4, 0.20},
+	"claude-sonnet-5-5": {2, 10, 2.50, 4, 0.10},
+	"claude-opus-4-5":   {5, 25, 6.25, 10, 0.50},
+	"claude-opus-4-6":   {5, 25, 6.25, 10, 0.50},
+	"claude-opus-4-7":   {5, 25, 6.25, 10, 0.50},
+	"claude-opus-4-8":   {5, 25, 6.25, 10, 0.50},
+	"claude-opus-5":     {5, 25, 6.25, 10, 0.50},
+	"claude-opus-5-5":   {4, 20, 5, 8, 0.20},
+	"claude-fable-5":    {10, 50, 12.50, 20, 1},
+	"claude-fable-5-1":  {10, 50, 12.50, 20, 0.25},
+	"claude-fable-5-2":  {8, 40, 10, 16, 0.20},
+}
+
+// vertexRegionalPremium applies to every location but `global`: Anthropic's
+// documented regional/multi-region premium for 4.5+ models on Vertex.
+const vertexRegionalPremium = 1.10
+
+// vertexSpendConfig is ~/.config/claude-sessions/vertex-spend.json. Missing
+// file = off; a bad file keeps the last good config.
+type vertexSpendConfig struct {
+	Enabled   bool                   `json:"enabled"`
+	Project   string                 `json:"project"`
+	BudgetUSD float64                `json:"budgetUSD"`
+	Prices    map[string]vertexPrice `json:"prices"`
+}
+
+// parseVertexSpendConfig reads the config strictly, like
+// parseAutoSwitchConfig: an unknown key, trailing data or a negative amount
+// is an error, and the caller keeps the last good config. An empty project
+// takes defaultProject (settings.json's ANTHROPIC_VERTEX_PROJECT_ID).
+func parseVertexSpendConfig(data []byte, defaultProject string) (vertexSpendConfig, error) {
+	var c vertexSpendConfig
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return vertexSpendConfig{}, fmt.Errorf("not valid JSON: %v", err)
+	}
+	if dec.More() {
+		return vertexSpendConfig{}, errors.New("trailing data after the JSON object")
+	}
+	if c.BudgetUSD < 0 {
+		return vertexSpendConfig{}, errors.New("budgetUSD must not be negative")
+	}
+	for model, p := range c.Prices {
+		if p.Input < 0 || p.Output < 0 || p.CacheWrite < 0 || p.CacheWrite1h < 0 || p.CacheRead < 0 {
+			return vertexSpendConfig{}, fmt.Errorf("prices for %q must not be negative", model)
+		}
+	}
+	c.Project = strings.TrimSpace(c.Project)
+	if c.Project == "" {
+		c.Project = defaultProject
+	}
+	return c, nil
+}
+
+// vertexDefaultProject is ANTHROPIC_VERTEX_PROJECT_ID from the env block of
+// ~/.claude/settings.json, "" on any failure.
+func vertexDefaultProject() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var st struct {
+		Env map[string]json.RawMessage `json:"env"`
+	}
+	if json.Unmarshal(data, &st) != nil {
+		return ""
+	}
+	var v string
+	if json.Unmarshal(st.Env["ANTHROPIC_VERTEX_PROJECT_ID"], &v) != nil {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+// vertexPrices is the built-in table with the config's entries laid over
+// it, one whole model id at a time (a config entry replaces the built-in
+// one; fields it leaves out are $0).
+func vertexPrices(c vertexSpendConfig) map[string]vertexPrice {
+	out := make(map[string]vertexPrice, len(vertexDefaultPrices)+len(c.Prices))
+	for k, v := range vertexDefaultPrices {
+		out[k] = v
+	}
+	for k, v := range c.Prices {
+		out[k] = v
+	}
+	return out
+}
+
+// vertexTokenRow is one Monitoring series summed over the billing month.
+type vertexTokenRow struct {
+	Model, Type, Location string
+	Tokens                int64
+}
+
+// vertexPacific is Google's billing zone. time/tzdata is embedded, so the
+// load cannot fail on a host without a zoneinfo database; the fixed offset
+// is a last resort only.
+var vertexPacific = func() *time.Location {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		return time.FixedZone("PST", -8*3600)
+	}
+	return loc
+}()
+
+// vertexBillingMonth is the calendar month in America/Los_Angeles holding
+// now (Google bills in Pacific time): its start and the next month's start.
+func vertexBillingMonth(now time.Time) (start, reset time.Time) {
+	p := now.In(vertexPacific)
+	start = time.Date(p.Year(), p.Month(), 1, 0, 0, 0, 0, vertexPacific)
+	reset = start.AddDate(0, 1, 0)
+	return start, reset
+}
+
+// vertexPriceFor is the per-1M price of one token type, false when the type
+// is unknown.
+func vertexPriceFor(p vertexPrice, typ string) (float64, bool) {
+	switch typ {
+	case "input":
+		return p.Input, true
+	case "output":
+		return p.Output, true
+	case "cache_write_input":
+		return p.CacheWrite, true
+	case "cache_write_1h_input":
+		return p.CacheWrite1h, true
+	case "cache_read_input":
+		return p.CacheRead, true
+	}
+	return 0, false
+}
+
+// vertexSpendUSD prices the rows: Σ tokens × price[model][type] / 1e6, × 1.10
+// off `global`. Only `claude-` models count (count-tokens and Gemini drop);
+// an `@date` suffix prices as the bare id. An unknown model ("model") or
+// token type ("model/type") is listed in unpriced, sorted and unique, and
+// adds nothing to usd.
+func vertexSpendUSD(rows []vertexTokenRow, prices map[string]vertexPrice) (usd float64, unpriced []string) {
+	seen := map[string]bool{}
+	for _, r := range rows {
+		model := r.Model
+		if i := strings.IndexByte(model, '@'); i >= 0 {
+			model = model[:i]
+		}
+		if !strings.HasPrefix(model, "claude-") {
+			continue
+		}
+		p, ok := prices[model]
+		if !ok {
+			seen[model] = true
+			continue
+		}
+		per, ok := vertexPriceFor(p, r.Type)
+		if !ok {
+			seen[model+"/"+r.Type] = true
+			continue
+		}
+		cost := float64(r.Tokens) * per / 1e6
+		if r.Location != "global" {
+			cost *= vertexRegionalPremium
+		}
+		usd += cost
+	}
+	for k := range seen {
+		unpriced = append(unpriced, k)
+	}
+	sort.Strings(unpriced)
+	return usd, unpriced
+}
+
+// VertexSpend is one project's month-to-date Claude spend, as served in
+// /usage and /usage/numbers. With Reason set and no prior numbers of this
+// billing month, SpentUSD is 0 and FetchedAt is zero: no $ is known.
+type VertexSpend struct {
+	Project    string    `json:"project"`
+	SpentUSD   float64   `json:"spentUSD"`
+	BudgetUSD  float64   `json:"budgetUSD,omitempty"`
+	Pct        float64   `json:"pct,omitempty"`
+	MonthStart time.Time `json:"monthStart"`
+	ResetsAt   time.Time `json:"resetsAt"`
+	FetchedAt  time.Time `json:"fetchedAt"`
+	Stale      bool      `json:"stale"`
+	Reason     string    `json:"reason,omitempty"`
+	Unpriced   []string  `json:"unpriced,omitempty"`
+}
+
+// vertexPct is spent as a percent of the budget, 0 without a budget.
+func vertexPct(spent, budget float64) float64 {
+	if budget <= 0 || math.IsNaN(spent) {
+		return 0
+	}
+	return spent / budget * 100
+}
