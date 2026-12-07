@@ -372,6 +372,7 @@ type fleetSayRequest struct {
 	CardHash   string `json:"cardHash,omitempty"`
 	OptionKey  string `json:"optionKey,omitempty"`
 	Correction bool   `json:"correction,omitempty"`
+	Other      bool   `json:"other,omitempty"`
 }
 
 type fleetSayOutcome struct {

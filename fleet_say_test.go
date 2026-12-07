@@ -843,6 +843,9 @@ func TestFleetSayBodyFieldsNeedCardID(t *testing.T) {
 		`{"text":"a","cardHash":"h"}`,
 		`{"text":"a","correction":false}`,
 		`{"text":"a","cardId":"","optionKey":"y"}`,
+		`{"text":"a","other":true}`,
+		`{"text":"a","cardId":"dr-1","other":true,"optionKey":"yes"}`,
+		`{"text":"a","cardId":"dr-1","other":true,"correction":true}`,
 	} {
 		if code, _ := rig.post(t, b, nil); code != http.StatusBadRequest {
 			t.Errorf("%s: %d, want 400", b, code)
@@ -887,6 +890,36 @@ func TestFleetSayRecordsSentAndRefusesSecond(t *testing.T) {
 	}
 	if a := rigAnswered(t, rig)["dr-1"]; len(a.Attempts) != 2 || len(rig.typed) != 2 {
 		t.Fatalf("answered = %+v typed %q", a, rig.typed)
+	}
+}
+
+// An Other answer records as the card's answer, labelled Other with a
+// comment, and is not refused after an earlier answer (as a correction).
+func TestFleetSayOtherRecordsAnswer(t *testing.T) {
+	rig := newSayRig(t, []Session{fleetRow()})
+	sayCards(t, rig, dr1Card)
+	hash := rigHash(t, rig, "dr-1")
+	other := sayBody(t, map[string]any{"text": "Andy decides on dr-1: wait for QA", "cardId": "dr-1", "cardHash": hash, "other": true})
+	if _, res := rig.post(t, other, nil); !res.OK {
+		t.Fatalf("other: %+v", res)
+	}
+	a := rigAnswered(t, rig)["dr-1"]
+	want := fleetAttempt{Label: fleetOtherLabel, Comment: true, Status: fleetAttemptSent, At: rig.now.Format(time.RFC3339)}
+	if a.CardHash != hash || len(a.Attempts) != 1 || a.Attempts[0] != want {
+		t.Fatalf("answered = %+v", a)
+	}
+	rig.now = rig.now.Add(11 * time.Second)
+	again := sayBody(t, map[string]any{"text": "Andy decides on dr-1: actually ship", "cardId": "dr-1", "cardHash": hash, "other": true})
+	if _, res := rig.post(t, again, nil); !res.OK {
+		t.Fatalf("second other: %+v", res)
+	}
+	if a := rigAnswered(t, rig)["dr-1"]; len(a.Attempts) != 2 || len(rig.typed) != 2 {
+		t.Fatalf("answered = %+v typed %q", a, rig.typed)
+	}
+	rig.now = rig.now.Add(11 * time.Second)
+	stale := sayBody(t, map[string]any{"text": "Andy decides on dr-1: x", "cardId": "dr-1", "cardHash": "old", "other": true})
+	if _, res := rig.post(t, stale, nil); res.Code != "card_changed" {
+		t.Fatalf("stale hash: %+v", res)
 	}
 }
 

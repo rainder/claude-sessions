@@ -740,14 +740,21 @@ func TestFleetViewOtherSubmit(t *testing.T) {
 	if cmd := st.handleKey(KeyEnter, false, now.Add(fleetArmDelay)); cmd != fleetCmdSend {
 		t.Fatalf("armed Enter: cmd = %v", cmd)
 	}
-	// No card id, hash or option key: the server takes it as a plain line,
-	// as the page's Other sends it.
-	want := fleetSayRequest{Source: "http://h", Text: "Andy decides on a: merge later"}
+	// The card id and hash, no option key: the server records it as the
+	// card's Other answer, so the card moves to SENT.
+	want := fleetSayRequest{Source: "http://h", Text: "Andy decides on a: merge later", CardID: "a", CardHash: "h-a", Other: true}
 	if st.send == nil || *st.send != want {
 		t.Fatalf("send = %+v, want %+v", st.send, want)
 	}
 	if st.panel != nil || !st.sending || st.toast != "sending…" {
 		t.Fatalf("panel = %v sending = %v toast = %q", st.panel, st.sending, st.toast)
+	}
+	// Sent, the card locks as an option pick's does until the state shows
+	// it in SENT, and the selection moves on.
+	st.send = nil
+	st.applySend(fleetSendResult{CardID: "a", Out: fleetSayOutcome{Status: 200, Result: fleetSayResult{OK: true}}}, now)
+	if st.toast != "sent: Other" || st.justSent != "a" || st.nextAfter != "a" {
+		t.Fatalf("toast = %q justSent = %q nextAfter = %q", st.toast, st.justSent, st.nextAfter)
 	}
 }
 

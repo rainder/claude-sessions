@@ -224,7 +224,7 @@ func TestClarifyDraftToOther(t *testing.T) {
 	}
 	// Enter sends it through the Other path.
 	if cmd := st.handleKey(KeyEnter, false, now.Add(time.Second)); cmd != fleetCmdSend ||
-		st.send.Text != "Andy decides on c1: Pick B, only scans é" || st.send.CardID != "" {
+		st.send.Text != "Andy decides on c1: Pick B, only scans é" || st.send.CardID != "c1" || !st.send.Other {
 		t.Errorf("send = %v %+v", cmd, st.send)
 	}
 

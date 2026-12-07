@@ -120,11 +120,17 @@ func sameOrigin(r *http.Request) bool {
 	return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
 }
 
-// fleetSayBody is a /fleet/say request. OptionKey, CardHash and Correction
-// mean something only for a card, so any of them without CardID is a 400.
+// fleetOtherLabel is the recorded label of an Other answer.
+const fleetOtherLabel = "Other"
+
+// fleetSayBody is a /fleet/say request. OptionKey, CardHash, Correction and
+// Other mean something only for a card, so any of them without CardID is a
+// 400. Other is Andy's own answer to the card (the TUI's o key): no option,
+// recorded as "Other", and never refused as a second answer, as before it
+// was recorded. With OptionKey or Correction it is a 400.
 type fleetSayBody struct {
 	Text, CardID, OptionKey, CardHash string
-	Correction                        bool
+	Correction, Other                 bool
 }
 
 // decodeFleetSayBody reads one strict JSON object. The error text is the 400
@@ -139,6 +145,7 @@ func decodeFleetSayBody(w http.ResponseWriter, r *http.Request) (fleetSayBody, e
 		OptionKey  *string `json:"optionKey"`
 		CardHash   *string `json:"cardHash"`
 		Correction *bool   `json:"correction"`
+		Other      *bool   `json:"other"`
 	}
 	if err := dec.Decode(&body); err != nil || body == nil {
 		return fleetSayBody{}, errors.New("bad json")
@@ -150,7 +157,7 @@ func decodeFleetSayBody(w http.ResponseWriter, r *http.Request) (fleetSayBody, e
 	if body.CardID != nil {
 		out.CardID = *body.CardID
 	}
-	if body.OptionKey != nil || body.CardHash != nil || body.Correction != nil {
+	if body.OptionKey != nil || body.CardHash != nil || body.Correction != nil || body.Other != nil {
 		if out.CardID == "" {
 			return fleetSayBody{}, errors.New("bad request")
 		}
@@ -162,6 +169,12 @@ func decodeFleetSayBody(w http.ResponseWriter, r *http.Request) (fleetSayBody, e
 		}
 		if body.Correction != nil {
 			out.Correction = *body.Correction
+		}
+		if body.Other != nil {
+			out.Other = *body.Other
+		}
+		if out.Other && (out.OptionKey != "" || out.Correction) {
+			return fleetSayBody{}, errors.New("bad request")
 		}
 	}
 	return out, nil
@@ -828,7 +841,7 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prev, has := f.answered.get(cardID)
-		if fleetAnswerRefused(prev, has, card.Hash, body.Correction) {
+		if fleetAnswerRefused(prev, has, card.Hash, body.Correction || body.Other) {
 			refuse("already_answered", "Already answered.")
 			return
 		}
@@ -895,16 +908,19 @@ func (s *server) fleetSendTarget() (*Session, string, string) {
 
 // fleetRecordAnswer stores a card answer that was typed: sent when Enter was
 // pressed, unconfirmed when it was not. The label comes from the card, never
-// the client; an unknown key records an empty one. The text itself is never
-// stored, only whether a comment rode on the option's send text. cards nil
-// (a bad state.json) prunes nothing. Caller holds sayMu.
+// the client; an unknown key records an empty one, an Other answer
+// fleetOtherLabel with a comment. The text itself is never stored, only
+// whether a comment rode on the option's send text. cards nil (a bad
+// state.json) prunes nothing. Caller holds sayMu.
 func (s *server) fleetRecordAnswer(cardID string, card fleetDecisionCard, cards map[string]fleetDecisionCard,
 	body fleetSayBody, text string, sent bool) {
 	at := fleetAttempt{OptionKey: body.OptionKey, At: s.fleetNow().UTC().Format(time.RFC3339), Status: fleetAttemptUnconfirmed}
 	if sent {
 		at.Status = fleetAttemptSent
 	}
-	if label, send, ok := fleetOptionLabel(card.Card, body.OptionKey); ok {
+	if body.Other {
+		at.Label, at.Comment = fleetOtherLabel, true
+	} else if label, send, ok := fleetOptionLabel(card.Card, body.OptionKey); ok {
 		at.Label = label
 		clean, _, _ := fleetCleanSayText(send)
 		at.Comment = text != clean

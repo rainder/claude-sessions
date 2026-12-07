@@ -215,9 +215,9 @@ func fleetSendToast(o fleetSayOutcome) (msg string, kind fleetToastKind, refetch
 }
 
 // fleetSendJob re-reads the state, refuses locally when the card is gone or
-// changed, and only then posts the answer. A request with no card id is an
-// Other answer, a plain line as the page sends it: it has no card to check,
-// so it is posted at once. Runs off the UI goroutine.
+// changed, and only then posts the answer. A request with no card id is a
+// plain line: it has no card to check, so it is posted at once. Runs off the
+// UI goroutine.
 func fleetSendJob(c *fleetClient, req fleetSayRequest) fleetSendResult {
 	r := fleetSendResult{CardID: req.CardID}
 	if req.CardID == "" {
@@ -515,8 +515,8 @@ func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time)
 		} else if _, answered := v.Answered[id]; answered && !p.correction && !p.other {
 			// The panel opened on an unanswered card and an answer landed
 			// since: sending now would be a second answer. When that answer
-			// is our own, "another device" would be wrong. An Other answer is
-			// a plain line the card does not track, so it may follow one.
+			// is our own, "another device" would be wrong. An Other answer
+			// skips the server's second-answer guard, so it may follow one.
 			st.panel = nil
 			if id != ownSent && !st.batchSent[id] {
 				st.setToast(fleetToastAnswered, fleetToastErr, now)
@@ -893,8 +893,9 @@ func fleetOptionRequest(item fleetItem, opt int, hash, source, comment string, c
 // openOther opens the Other panel on the selected card: Andy's own answer,
 // for a card with options when none fits. Like the page's Other button it
 // stays on while the options are locked (answered, just sent, unclear): the
-// answer is a plain line the card does not track, so it is never a second
-// answer. The card hash only lets a poll close the panel when the card moves.
+// server records it as the card's newest answer without the second-answer
+// guard. The card hash lets a poll close the panel when the card moves, and
+// the send refuse a changed card.
 func (st *fleetViewState) openOther(now time.Time) fleetCmd {
 	return st.openOtherOn(st.selected(), now)
 }
@@ -930,10 +931,12 @@ func (st *fleetViewState) handleOtherKey(k string, inBatch bool, now time.Time) 
 		if now.Before(p.openedAt.Add(fleetArmDelay)) || strings.TrimSpace(p.comment) == "" {
 			return fleetCmdNone
 		}
-		// No card id: the server takes it as a plain line, so it neither
-		// records an answer nor locks the card (the page's Other does the same).
-		st.send = &fleetSayRequest{Source: p.source, Text: fleetOtherText(id, p.comment)}
-		st.sendLabel = ""
+		// The server records it as the card's answer (label Other), so the
+		// card moves to SENT like an option pick. other skips its
+		// already-answered guard: Other may follow an earlier answer.
+		st.send = &fleetSayRequest{Source: p.source, Text: fleetOtherText(id, p.comment),
+			CardID: id, CardHash: p.hash, Other: true}
+		st.sendLabel = fleetOtherLabel
 		st.panel = nil
 		st.sending = true
 		st.setToast("sending…", fleetToastInfo, now)
@@ -1163,8 +1166,8 @@ func (st *fleetViewState) applySend(r fleetSendResult, now time.Time) (refetch b
 	}
 	st.setToast(msg, kind, now)
 	if r.CardID == "" {
-		// An Other answer: no card records it, so nothing locks, moves on
-		// or unlocks, and an earlier card send's locks stay as they are.
+		// A plain line: no card records it, so nothing locks, moves on or
+		// unlocks, and an earlier card send's locks stay as they are.
 		return refetch
 	}
 	if r.Out.Unclear {
