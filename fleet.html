@@ -2528,8 +2528,9 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       box.append(btn);
     }
     // Other, last: Andy writes his own answer in the FLEET chat, prefixed
-    // with the card id. It goes as a plain chat line, so the card does not
-    // lock or track it, and it stays on while the options are locked.
+    // with the card id. sendChat sends that line as the card's Other answer
+    // (otherCard), so the card moves to Sent; it stays on while the options
+    // are locked, as the server takes it after an earlier answer.
     const other = el("button", "opt other-btn", el("span", "k", "…"),
       el("span", "ob", el("span", "ol", "Other"), el("span", "oline", "Write your own answer in the chat")));
     other.type = "button";
@@ -4087,6 +4088,25 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       card_gone: CARD_CHANGED,
       card_changed: CARD_CHANGED,
     });
+  // sayOther sends Andy's own answer to a card (the Other button's chat
+  // line): no option, recorded as "Other", so the card moves to Sent. The
+  // server never refuses it as a second answer.
+  const sayOther = (text, id, cardHash) =>
+    postSay("/fleet/say", {text, cardId: id, cardHash: cardHash, other: true}, {
+      busy: GROK_BUSY,
+      card_gone: CARD_CHANGED,
+      card_changed: CARD_CHANGED,
+    });
+  // otherCard is the open decision card a chat line answers, when the line
+  // starts with the Other button's prefix ("Andy decides on <id>: ", which
+  // Clarify's Use as answer writes too) and the card has options and a
+  // hash; else null, and the line goes as a plain chat message.
+  function otherCard(text) {
+    const m = /^Andy decides on (\S+): \S/.exec(text);
+    if (!m) return null;
+    const c = arr(state && state.cards).map(obj).find(c => c && str(c.id) === m[1] && isDecision(c));
+    return c && optionList(c).length && hashOf(c) ? c : null;
+  }
   // postSay is say for any send endpoint with the /fleet/say envelope.
   // codeText maps a refusal code to Andy's words before the server text.
   async function postSay(url, payload, codeText) {
@@ -4639,13 +4659,21 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       }
       btn.textContent = "Sending…";
     }
+    const done = () => { if (ta.value.trim() === typed) ta.value = ""; sayAtt.drop(imgs); grow(); };
+    const oc = otherCard(text);
+    if (oc) {
+      await sendOtherAnswer(oc, text, done);
+      chatBusy = false;
+      btn.textContent = "Send";
+      applyEnabled();
+      return;
+    }
     const m = {id: newLocalID(), text, sid: "", ts: 0, status: "sending", hidden: true, confirm: false, timer: 0, busy: false};
     const res = await sendAttempt(m);
     chatBusy = false;
     btn.textContent = "Send";
     // The bubble (held, unclear) carries the text with the paths, so the
     // pending images go with the typed words.
-    const done = () => { if (ta.value.trim() === typed) ta.value = ""; sayAtt.drop(imgs); grow(); };
     if (res.ok && res.held) {
       // The server has it: clear the input as for a sent message.
       done();
@@ -4667,6 +4695,40 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       toast(res.error, true);
     }
     applyEnabled();
+  }
+
+  // sendOtherAnswer sends a chat line as card c's Other answer and tracks it
+  // as the sheet tracks an option: sending, then sent (the card moves to
+  // Sent) or unconfirmed (back in Decide). A card answer is never held in
+  // the outbox, so a refusal keeps the draft in the input. done clears it.
+  async function sendOtherAnswer(c, text, done) {
+    const id = str(c.id);
+    const nextKey = nextOpenKey(id);
+    const p = {att: {key: "", label: "Other", lean: false, state: "sending", at: new Date().toISOString()},
+      inflight: true, settled: null};
+    pending.set(id, p);
+    correcting.delete(id);
+    guard(renderCards);
+    const res = await sayOther(text, id, hashOf(c));
+    p.inflight = false;
+    p.settled = stateReqs;
+    if (res.ok) {
+      p.att.state = "sent";
+      done();
+      toast(res.queued ? "Sent. FLEET is busy. It reads your answer next." : "Sent to FLEET.");
+      afterSend();
+    } else if (res.unclear || res.code === "not_submitted") {
+      p.att.state = "unconfirmed";
+      done();
+      toast(res.unclear ? "Delivery not confirmed. Check the chat before you send again." : res.error, true);
+      afterSend();
+    } else {
+      if (pending.get(id) === p) pending.delete(id);
+      toast(res.error, true);
+      if (res.code === "card_gone" || res.code === "card_changed") afterSend();
+    }
+    guard(renderCards);
+    if (res.ok) guard(() => scrollToCard(nextKey));
   }
 
   $("say").addEventListener("input", grow);

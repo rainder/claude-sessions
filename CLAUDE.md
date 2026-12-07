@@ -218,9 +218,11 @@ types into panes. Spec and plan: `docs/superpowers/`.
 - **Answer store** is server-side. Its guard runs in `fleetSay` under `sayMu`
   on a fresh state.json, right before typing. `cardHash` never includes
   `updatedAt` or `priority`. Lock order: `sayMu`, then the store's mutex.
-  The TUI's Other (`o`) is a card answer with `other: true` (no option key,
-  no correction): recorded as label `Other`, skips the second-answer guard,
-  and moves the card to SENT like an option pick.
+  Other (TUI `o`; on the page a chat line starting `Andy decides on <id>: `
+  for an open decision card with options, `otherCard`) is a card answer with
+  `other: true` (no option key, no correction): recorded as label `Other`,
+  skips the second-answer guard, never held in the outbox, and moves the
+  card to SENT like an option pick.
 - **Waiting line.** Optional card object `waiting`: `who` (required, ≤ 40
   runes), `since` (required, RFC 3339), `answeredAt`, `note` (≤ 120 runes).
   A bad `who`/`since` drops it; a bad `answeredAt`/`note` drops alone; text

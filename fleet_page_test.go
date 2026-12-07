@@ -71,6 +71,10 @@ func TestFleetPageIsSelfContainedAndSafe(t *testing.T) {
 		// chat.
 		`"opt other-btn"`, `"Other"`, `"Andy decides on "`, "function chatBtn(", `"btn chat-btn", "Chat"`,
 		"function cardSession(", "sessOf(c.tmux)", `"About card "`,
+		// That chat line goes as the card's Other answer (cardId, cardHash,
+		// other: true), tracked like an option pick, so the card moves to Sent.
+		"function otherCard(", "{text, cardId: id, cardHash: cardHash, other: true}", "sendOtherAnswer(oc, text, done)",
+		`label: "Other"`,
 		// Answers come from the server store (state.answered) and card
 		// identity from the server's hash (state.cardHashes). A send carries
 		// the option key and the correction flag; the old local store is
