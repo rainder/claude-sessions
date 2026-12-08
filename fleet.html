@@ -271,9 +271,10 @@ section { min-width: 0; }
 /* FLEET's recommended option gets a tag, not an outline: selection styling
    is kept for Andy's own choice (.chosen). */
 .opt .rec { align-self: flex-start; margin-bottom: 2px; padding: 1px 7px; border-radius: 99px; background: var(--accent-tint); color: var(--accent); font-size: 11px; font-weight: 650; letter-spacing: .01em; }
-/* Other: Andy's own answer, written in the chat. Last in the list. */
-.opt.other-btn { background: transparent; border-style: dashed; }
-.opt.other-btn .k { background: transparent; }
+/* Other: Andy's own answer, written in the chat. Last in the list.
+   Dismiss card looks the same: neither is one of FLEET's options. */
+.opt.other-btn, .opt.dismiss-btn { background: transparent; border-style: dashed; }
+.opt.other-btn .k, .opt.dismiss-btn .k { background: transparent; }
 .opt.chosen, .opt.chosen:disabled { border: 2px solid var(--accent); border-style: solid; background: var(--accent-tint); padding: 7px 11px; }
 .opt.chosen:disabled .k, .opt.chosen:disabled .ol { opacity: 1; }
 .opt.chosen .k { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
@@ -1075,7 +1076,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     <h2 id="sheet-title"></h2>
     <p class="sheet-card" id="sheet-card"></p>
     <div class="sheet-choice"><span class="sc-k" id="sheet-key"></span><span class="sc-label" id="sheet-label"></span><span class="sc-line" id="sheet-line"></span></div>
-    <label class="sheet-more-l" for="sheet-more">More details (optional)</label>
+    <label class="sheet-more-l" id="sheet-more-l" for="sheet-more">More details (optional)</label>
     <textarea class="sheet-more" id="sheet-more" rows="2" maxlength="2000" placeholder="Add a condition, a change or a reason. FLEET gets it with this option."></textarea>
     <p class="sheet-raw">FLEET gets: <span class="mono" id="sheet-text"></span></p>
     <p class="sheet-note" id="sheet-note" hidden>FLEET reads this as your explicit approval of a write.</p>
@@ -2539,6 +2540,17 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     box.append(other);
     const cl = clarifyBtn(c);
     if (cl) box.append(cl);
+    // Dismiss card: a fixed Other answer that tells FLEET to drop the card,
+    // after the confirm sheet. Only where otherCard would take the line.
+    if (id && opts.length && hashOf(c)) {
+      const dm = el("button", "opt dismiss-btn", el("span", "k", "×"),
+        el("span", "ob", el("span", "ol", "Dismiss card"), el("span", "oline", "FLEET drops it, no action")));
+      dm.type = "button";
+      dm.disabled = !canSend;
+      dm.setAttribute("aria-label", "Dismiss " + head.name + ": FLEET drops the card");
+      dm.addEventListener("click", () => openDismissSheet(c));
+      box.append(dm);
+    }
     body.append(box);
     // Without an id the page cannot tie an answer to the card, lock it or
     // track its delivery, so the options only show.
@@ -3522,7 +3534,12 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // SHEET_ARM_MS so one stray tap cannot send.
   const SHEET_ARM_MS = 400;
   // correction: fixed when the sheet opens (see openSheet).
-  const sheet = {card: null, opt: null, hash: "", correction: false, lean: false, text: "", explicit: false, busy: false, armed: false, armTimer: 0, armGen: 0};
+  // dismiss: the sheet confirms Dismiss card (opt null, text DISMISS_TEXT's
+  // Other line), not an option.
+  const sheet = {card: null, opt: null, hash: "", correction: false, lean: false, text: "", explicit: false, dismiss: false, busy: false, armed: false, armTimer: 0, armGen: 0};
+  // DISMISS_TEXT is fleetDismissCardText (fleet_say.go): the server records
+  // an Other answer of exactly these words as Dismissed.
+  const DISMISS_TEXT = "dismiss: drop this card, no action";
 
   const currentCard = id => arr(state && state.cards).map(obj).find(c => c && str(c.id) === id) || null;
 
@@ -3533,7 +3550,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // be tracked and never sends here.
   function sheetValid() {
     const c = sheet.card, o = sheet.opt;
-    if (!c || !o) return false;
+    if (!c || (!o && !sheet.dismiss)) return false;
     const id = str(c.id);
     if (!id) return false;
     const cur = currentCard(id);
@@ -3545,7 +3562,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // answer has landed since (another device, or the TUI). Sending now
   // would be a second answer.
   function sheetAnsweredElsewhere() {
-    return !!sheet.card && !sheet.correction && answerOf(str(sheet.card.id)) !== null;
+    // Dismiss is an Other answer, which the server takes after an earlier one.
+    return !sheet.dismiss && !!sheet.card && !sheet.correction && answerOf(str(sheet.card.id)) !== null;
   }
 
   function openSheet(c, o, lean, explicit) {
@@ -3559,7 +3577,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     // a correction and slip past the server's already_answered guard.
     const id = str(c.id);
     sheet.correction = correcting.has(id) || answerOf(id) !== null;
-    sheet.card = c; sheet.opt = o; sheet.hash = hashOf(c); sheet.lean = lean; sheet.explicit = explicit; sheet.busy = false; sheet.armed = false;
+    sheet.card = c; sheet.opt = o; sheet.hash = hashOf(c); sheet.lean = lean; sheet.explicit = explicit; sheet.dismiss = false; sheet.busy = false; sheet.armed = false;
     // The dialog gives focus back to its opener on close, unless a state
     // update replaced that button: then the key finds its successor.
     const op = document.activeElement, oh = op && op !== document.body ? op.closest("[data-fkey]") : null;
@@ -3567,6 +3585,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     sheet.base = lean ? base + " (lean)" : base;
     sheet.text = sheet.base;
     $("sheet-more").value = "";
+    $("sheet-more").hidden = false;
+    $("sheet-more-l").hidden = false;
     const label = optLabel(o);
     const d = $("sheet");
     d.classList.toggle("explicit", explicit);
@@ -3593,6 +3613,43 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     // held from the option tap must not land on that button, and Enter
     // must not confirm while the button is off.
     armSheet(explicit ? $("sheet-approve") : $("sheet-send"));
+    d.focus();
+  }
+
+  // openDismissSheet is openSheet for Dismiss card: no option and no
+  // details box; Send sends DISMISS_TEXT as the card's Other answer.
+  function openDismissSheet(c) {
+    const id = str(c.id), hash = hashOf(c);
+    if (!alive || expired || !id || !hash) return;
+    const head = cardHead(c);
+    sheet.card = c; sheet.opt = null; sheet.hash = hash; sheet.lean = false; sheet.explicit = false; sheet.dismiss = true;
+    sheet.correction = false; sheet.busy = false; sheet.armed = false;
+    const op = document.activeElement, oh = op && op !== document.body ? op.closest("[data-fkey]") : null;
+    sheet.openerKey = oh ? oh.dataset.fkey : ""; sheet.openerIdx = oh ? focusablesIn(oh).indexOf(op) : -1;
+    sheet.base = sheet.text = "Andy decides on " + id + ": " + DISMISS_TEXT;
+    $("sheet-more").value = "";
+    $("sheet-more").hidden = true;
+    $("sheet-more-l").hidden = true;
+    const d = $("sheet");
+    d.classList.remove("explicit");
+    $("sheet-kicker").textContent = "Dismiss";
+    $("sheet-title").textContent = "Dismiss this card?";
+    $("sheet-card").replaceChildren(linkText(document.createDocumentFragment(), head.ticket ? head.ticket + " · " + head.title : head.title));
+    $("sheet-key").textContent = "×";
+    $("sheet-key").hidden = false;
+    $("sheet-label").textContent = "Dismiss card";
+    $("sheet-line").textContent = "FLEET drops the card and takes no action.";
+    $("sheet-line").hidden = false;
+    $("sheet-text").textContent = sheet.text;
+    $("sheet-note").hidden = true;
+    $("sheet-approve").hidden = true;
+    $("sheet-send").hidden = false;
+    $("sheet-cancel").disabled = false;
+    $("sheet-approve").disabled = true;
+    $("sheet-send").disabled = true;
+    $("sheet-send").textContent = "Dismiss card";
+    if (typeof d.showModal === "function") d.showModal(); else d.setAttribute("open", "");
+    armSheet($("sheet-send"));
     d.focus();
   }
 
@@ -3663,6 +3720,13 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     if (!alive || expired) { closeSheet(); toast("FLEET is not running. You cannot send now.", true); return; }
     if (!sheetValid()) { closeSheet(); toast("The card changed. Check it again.", true); return; }
     if (sheetAnsweredElsewhere()) { closeSheet(); toast("Already answered on another device.", true); return; }
+    if (sheet.dismiss) {
+      // The Other path tracks it on the card: sending, then Sent.
+      const c = sheet.card, text = sheet.text;
+      closeSheet();
+      await sendOtherAnswer(c, text, () => {}, "Dismissed");
+      return;
+    }
     sheet.busy = true;
     for (const b of ["sheet-approve", "sheet-send", "sheet-cancel"]) $(b).disabled = true;
     btn.textContent = "Sending…";
@@ -4701,11 +4765,12 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // as the sheet tracks an option: sending, then sent (the card moves to
   // Sent) or unconfirmed (back in Decide). A card answer is never held in
   // the outbox, so a refusal keeps the draft in the input. done clears it.
-  async function sendOtherAnswer(c, text, done) {
+  async function sendOtherAnswer(c, text, done, label) {
     const id = str(c.id);
     const nextKey = nextOpenKey(id);
     const p = {att: {key: "", label: "Other", lean: false, state: "sending", at: new Date().toISOString()},
       inflight: true, settled: null};
+    if (label) p.att.label = label;
     pending.set(id, p);
     correcting.delete(id);
     guard(renderCards);

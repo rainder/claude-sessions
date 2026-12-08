@@ -223,6 +223,9 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `other: true` (no option key, no correction): recorded as label `Other`,
   skips the second-answer guard, never held in the outbox, and moves the
   card to SENT like an option pick.
+  Dismiss (TUI `X`, the page's Dismiss card button through the option
+  sheet) is an Other answer of exactly `fleetDismissCardText` (the page's
+  `DISMISS_TEXT`, test-pinned); the server records it as `Dismissed`.
 - **Waiting line.** Optional card object `waiting`: `who` (required, ≤ 40
   runes), `since` (required, RFC 3339), `answeredAt`, `note` (≤ 120 runes).
   A bad `who`/`since` drops it; a bad `answeredAt`/`note` drops alone; text
@@ -353,7 +356,7 @@ types into panes. Spec and plan: `docs/superpowers/`.
   marks the card told only once sent (no card id; id and tmux must pass
   `fleetSessionNameRe`; a refusal is a toast). `X` opens the Other panel
   with the fixed answer `fleetDismissCardText` (no box, same arming, not
-  in a paste): FLEET drops the card; the server records it as Other.
+  in a paste): FLEET drops the card; the server records it as Dismissed.
   `?` (list or ship screen)
   opens the key help (fleet_tui_help.go), which swallows every other key.
   The key help row offers `c`/`x` only through `canCorrect`/`canDismiss`,

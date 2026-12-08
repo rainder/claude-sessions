@@ -557,3 +557,11 @@ func TestFleetPageDeskTargets(t *testing.T) {
 		t.Error(f)
 	}
 }
+
+// The page's Dismiss card sends the words the server records as Dismissed.
+func TestFleetPageDismissTextMatchesServer(t *testing.T) {
+	want := `const DISMISS_TEXT = "` + fleetDismissCardText + `";`
+	if !strings.Contains(string(fleetPageHTML), want) {
+		t.Fatalf("fleet.html lacks %s", want)
+	}
+}

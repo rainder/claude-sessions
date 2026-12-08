@@ -123,6 +123,16 @@ func sameOrigin(r *http.Request) bool {
 // fleetOtherLabel is the recorded label of an Other answer.
 const fleetOtherLabel = "Other"
 
+// fleetDismissCardText is the answer of the TUI's X and the page's Dismiss
+// card button, sent as an Other answer: FLEET's skill reads it as Andy's
+// own answer ("Andy decides on <id>: ...") and drops the card. The page
+// sends the same words (fleet.html DISMISS_TEXT).
+const fleetDismissCardText = "dismiss: drop this card, no action"
+
+// fleetDismissedLabel is the recorded label of an Other answer whose text
+// is exactly the dismiss answer.
+const fleetDismissedLabel = "Dismissed"
+
 // fleetSayBody is a /fleet/say request. OptionKey, CardHash, Correction and
 // Other mean something only for a card, so any of them without CardID is a
 // 400. Other is Andy's own answer to the card (the TUI's o key): no option,
@@ -918,7 +928,9 @@ func (s *server) fleetRecordAnswer(cardID string, card fleetDecisionCard, cards 
 	if sent {
 		at.Status = fleetAttemptSent
 	}
-	if body.Other {
+	if body.Other && text == fleetOtherText(cardID, fleetDismissCardText) {
+		at.Label = fleetDismissedLabel
+	} else if body.Other {
 		at.Label, at.Comment = fleetOtherLabel, true
 	} else if label, send, ok := fleetOptionLabel(card.Card, body.OptionKey); ok {
 		at.Label = label

@@ -917,12 +917,8 @@ func (st *fleetViewState) openOtherOn(it *fleetItem, now time.Time) fleetCmd {
 	return fleetCmdRender
 }
 
-// fleetDismissCardText is the X panel's answer: FLEET's skill reads it as
-// Andy's own answer ("Andy decides on <id>: ...") and drops the card.
-const fleetDismissCardText = "dismiss: drop this card, no action"
-
 // fleetDismissCardLabel is the toast's label for an X answer ("sent:
-// dismissed"); the server records it as Other, like any Other answer.
+// dismissed").
 const fleetDismissCardLabel = "dismissed"
 
 // openDismissCard opens the X panel: the Other panel with the fixed answer

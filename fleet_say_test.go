@@ -923,6 +923,30 @@ func TestFleetSayOtherRecordsAnswer(t *testing.T) {
 	}
 }
 
+// The dismiss answer (TUI X, the page's Dismiss card) records as
+// Dismissed with no comment; any other Other text stays Other.
+func TestFleetSayDismissRecordsDismissed(t *testing.T) {
+	rig := newSayRig(t, []Session{fleetRow()})
+	sayCards(t, rig, dr1Card)
+	hash := rigHash(t, rig, "dr-1")
+	body := sayBody(t, map[string]any{"text": fleetOtherText("dr-1", fleetDismissCardText), "cardId": "dr-1", "cardHash": hash, "other": true})
+	if _, res := rig.post(t, body, nil); !res.OK {
+		t.Fatalf("dismiss: %+v", res)
+	}
+	want := fleetAttempt{Label: fleetDismissedLabel, Status: fleetAttemptSent, At: rig.now.Format(time.RFC3339)}
+	if a := rigAnswered(t, rig)["dr-1"]; len(a.Attempts) != 1 || a.Attempts[0] != want {
+		t.Fatalf("answered = %+v", a)
+	}
+	rig.now = rig.now.Add(11 * time.Second)
+	more := sayBody(t, map[string]any{"text": fleetOtherText("dr-1", fleetDismissCardText+" please"), "cardId": "dr-1", "cardHash": hash, "other": true})
+	if _, res := rig.post(t, more, nil); !res.OK {
+		t.Fatalf("other: %+v", res)
+	}
+	if a := rigAnswered(t, rig)["dr-1"]; len(a.Attempts) != 2 || a.Attempts[1].Label != fleetOtherLabel {
+		t.Fatalf("answered = %+v", a)
+	}
+}
+
 func TestFleetSayRecordsUnconfirmed(t *testing.T) {
 	rig := newSayRig(t, []Session{fleetRow()})
 	sayCards(t, rig, dr1Card)
