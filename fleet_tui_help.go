@@ -26,6 +26,7 @@ var fleetHelpText = []string{
 	"  o              Other: send your own answer",
 	"  c              correct an answered card (then a digit)",
 	"  x              dismiss an answer FLEET has not confirmed",
+	"  X              dismiss the card: FLEET drops it (a confirm panel opens)",
 	"  k              Clarify: ask a fork of FLEET about the card",
 	"  a              attach to the card's session",
 	"  i / →          chat with the card's session",

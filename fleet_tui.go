@@ -990,6 +990,9 @@ const (
 	// when c and x would act on the selected card (canCorrect, canDismiss).
 	fleetHelpCorrectHint = "c correct"
 	fleetHelpDismissHint = "x dismiss"
+	// fleetHelpDismissCardHint goes after those when X would open the
+	// dismiss panel on the selected card (canDismissCard).
+	fleetHelpDismissCardHint = "X dismiss card"
 	// fleetHelpSentHint goes before "? keys" while the SENT section can show
 	// or hide its earlier cards (sentToggleable).
 	fleetHelpSentHint = "s earlier"
@@ -1395,6 +1398,9 @@ func fleetBottomRowFit(st *fleetViewState, now time.Time, cols int) string {
 	if st.canDismiss() {
 		answer += fleetHelpDismissHint + " · "
 	}
+	if st.canDismissCard() {
+		answer += fleetHelpDismissCardHint + " · "
+	}
 	if answer != "" {
 		row = strings.Replace(row, " · t raw text · ", " · t raw text · "+answer, 1)
 	}
@@ -1411,7 +1417,7 @@ func fleetBottomRowFit(st *fleetViewState, now time.Time, cols int) string {
 // "? keys" never: it is the way to every key that went.
 var (
 	fleetHelpDropOrder = []string{"PgUp/PgDn scroll", "↑↓ card", "t raw text", "Esc back", "o other", "1-9 pick option"}
-	fleetHelpDropLater = []string{fleetHelpSentHint, fleetHelpChatHint, fleetHelpBatchHint}
+	fleetHelpDropLater = []string{fleetHelpSentHint, fleetHelpChatHint, fleetHelpBatchHint, fleetHelpDismissCardHint}
 )
 
 // fleetHelpKeysHint is the key help's last part, kept while anything else
@@ -1759,11 +1765,17 @@ func fleetPanelLines(st *fleetViewState, cols, bodyRows int, now time.Time) []st
 	// sends nothing while empty.
 	var what, effectLine, sendText string
 	commentLabel, keysTail := "Comment: ", " · Esc cancel · comment is optional"
-	if p.other {
+	switch {
+	case p.dismiss:
+		title = "Dismiss this card?"
+		what = "dismiss · FLEET drops the card, no action"
+		sendText = fleetOtherText(c.ID, p.comment)
+		keysTail = " · Esc cancel"
+	case p.other:
 		what = "Other · your own answer"
 		sendText = fleetOtherText(c.ID, p.comment)
 		commentLabel, keysTail = "Answer: ", " · Esc cancel"
-	} else {
+	default:
 		opt := c.Options[p.opt]
 		what = fmt.Sprintf("%d %s · %s", p.opt+1, opt.Key, opt.Label)
 		effectLine = opt.Line
@@ -1791,12 +1803,20 @@ func fleetPanelLines(st *fleetViewState, cols, bodyRows int, now time.Time) []st
 		comment = "…" + string(r[len(r)-room+1:])
 	}
 	keys := "Enter send"
+	if p.dismiss {
+		keys = "Enter dismiss"
+	}
 	if arm := p.openedAt.Add(fleetArmDelay); now.Before(arm) {
 		tenths := math.Ceil(float64(arm.Sub(now)) / float64(100*time.Millisecond))
 		keys += fmt.Sprintf(" (ready in %.1f s)", tenths/10)
 	}
 	keys += keysTail
 	tail := []string{"", commentLabel + comment + "▌", "", dim(keys)}
+	if p.dismiss {
+		// No box: the answer is fixed and shows in the preview. A blank line
+		// keeps the panel's height, which the short-screen fit counts on.
+		tail[1] = ""
+	}
 
 	if bodyRows < 0 {
 		return append(append(head, preview...), tail...)

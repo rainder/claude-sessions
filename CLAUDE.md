@@ -351,7 +351,10 @@ types into panes. Spec and plan: `docs/superpowers/`.
   once per card id per run, after Andy's send (the server's 200ms say gap
   is shared, and a no-card line that hits it is held, never refused), and
   marks the card told only once sent (no card id; id and tmux must pass
-  `fleetSessionNameRe`; a refusal is a toast). `?` (list or ship screen)
+  `fleetSessionNameRe`; a refusal is a toast). `X` opens the Other panel
+  with the fixed answer `fleetDismissCardText` (no box, same arming, not
+  in a paste): FLEET drops the card; the server records it as Other.
+  `?` (list or ship screen)
   opens the key help (fleet_tui_help.go), which swallows every other key.
   The key help row offers `c`/`x` only through `canCorrect`/`canDismiss`,
   the keys' own checks, and `fleetFitHelp` drops its generic parts first.

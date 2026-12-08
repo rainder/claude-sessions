@@ -24,7 +24,7 @@ func TestFleetHelpRowCorrectDismiss(t *testing.T) {
 	v.Answered["a"] = fleetAnswerWith(fleetAttemptSent)
 	sent := fleetTestState(v, now)
 	sent.listMode = true // the SENT list, opened from the ship screen
-	if r := row(sent); !strings.Contains(r, "t raw text · c correct · PgUp") || strings.Contains(r, fleetHelpDismissHint) {
+	if r := row(sent); !strings.Contains(r, "t raw text · c correct · X dismiss card · PgUp") || strings.Contains(r, fleetHelpDismissHint) {
 		t.Fatalf("confirmed answer: %q", r)
 	}
 	if !sent.canCorrect() || sent.canDismiss() {

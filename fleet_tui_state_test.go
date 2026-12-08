@@ -1200,3 +1200,65 @@ func TestFleetViewLeanPickDrawDelay(t *testing.T) {
 		})
 	}
 }
+
+func TestFleetViewDismissCard(t *testing.T) {
+	now := time.Unix(1000, 0)
+	st := fleetTestState(fleetTestView(fleetTestCard("a", "needs-you"), fleetTestCard("b", "needs-you")), now)
+	if !st.canDismissCard() {
+		t.Fatal("canDismissCard false on an open card with options")
+	}
+	if cmd := st.handleKey("X", true, now); cmd != fleetCmdNone || st.panel != nil {
+		t.Fatalf("X in a paste: cmd = %v panel = %v", cmd, st.panel)
+	}
+	if cmd := st.handleKey("X", false, now); cmd != fleetCmdRender || st.panel == nil || !st.panel.dismiss || !st.panel.other {
+		t.Fatalf("X: cmd = %v panel = %+v", cmd, st.panel)
+	}
+	st.panel.source = "http://h"
+	// The answer is fixed: typing, backspace and a pasted Enter change nothing.
+	fleetTypeKeys(st, "q1x", now)
+	st.handleKey("\x7f", false, now)
+	st.handleKey(KeyEnter, true, now.Add(time.Second))
+	if st.panel == nil || st.panel.comment != fleetDismissCardText || st.send != nil {
+		t.Fatalf("after keys: panel = %+v send = %v", st.panel, st.send)
+	}
+	if cmd := st.handleKey(KeyEnter, false, now.Add(fleetArmDelay-time.Millisecond)); cmd != fleetCmdNone || st.send != nil {
+		t.Fatalf("early Enter: cmd = %v send = %v", cmd, st.send)
+	}
+	if cmd := st.handleKey(KeyEnter, false, now.Add(fleetArmDelay)); cmd != fleetCmdSend {
+		t.Fatalf("armed Enter: cmd = %v", cmd)
+	}
+	want := fleetSayRequest{Source: "http://h", Text: "Andy decides on a: " + fleetDismissCardText, CardID: "a", CardHash: "h-a", Other: true}
+	if st.send == nil || *st.send != want {
+		t.Fatalf("send = %+v, want %+v", st.send, want)
+	}
+	st.send = nil
+	st.applySend(fleetSendResult{CardID: "a", Out: fleetSayOutcome{Status: 200, Result: fleetSayResult{OK: true}}}, now)
+	if st.toast != "sent: dismissed" || st.justSent != "a" {
+		t.Fatalf("toast = %q justSent = %q", st.toast, st.justSent)
+	}
+}
+
+func TestFleetViewDismissCardCancelAndRefusals(t *testing.T) {
+	now := time.Unix(1000, 0)
+	st := fleetTestState(fleetTestView(fleetTestCard("a", "needs-you")), now)
+	st.handleKey("X", false, now)
+	if cmd := st.handleKey(KeyEsc, false, now); cmd != fleetCmdRender || st.panel != nil {
+		t.Fatalf("Esc: cmd = %v panel = %v", cmd, st.panel)
+	}
+	// o after a cancelled X opens an empty Other box, not the dismiss text.
+	st.handleKey("o", false, now)
+	if st.panel == nil || st.panel.dismiss || st.panel.comment != "" {
+		t.Fatalf("o after X: panel = %+v", st.panel)
+	}
+	st.panel = nil
+	st.sending = true
+	if st.handleKey("X", false, now); st.panel != nil || st.canDismissCard() {
+		t.Fatal("X must not open while a send runs")
+	}
+	c := fleetTestCard("a", "needs-you")
+	c.Options = nil
+	st = fleetTestState(fleetTestView(c), now)
+	if st.handleKey("X", false, now); st.panel != nil || st.canDismissCard() {
+		t.Fatal("X must not open on a card with no options")
+	}
+}

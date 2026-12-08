@@ -758,3 +758,29 @@ func TestFleetCollapsedRowShowsPriority(t *testing.T) {
 		t.Errorf("a sent row shows no priority: %q", row)
 	}
 }
+
+func TestRenderFleetViewDismissCard(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	st := fleetTestState(fleetTestView(fleetTestCard("a", "explicit-yes")), now)
+	if out := fleetRendered(st, 200, 30, now); !strings.Contains(out, "X dismiss card") {
+		t.Errorf("help row lacks X dismiss card:\n%s", out)
+	}
+	st.handleKey("X", false, now)
+	out := fleetRendered(st, 100, 30, now.Add(100*time.Millisecond))
+	for _, want := range []string{
+		"Dismiss this card?", "dismiss · FLEET drops the card, no action", "FLEET receives:",
+		"Andy decides on a: " + fleetDismissCardText, "Enter dismiss (ready in 0.3 s) · Esc cancel",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("panel lacks %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"Approve this write?", "Send this to FLEET?", "Answer:", "Comment:"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("panel shows %q:\n%s", bad, out)
+		}
+	}
+	if out := fleetRendered(st, 100, 8, now.Add(time.Second)); !strings.Contains(out, "Enter dismiss") {
+		t.Errorf("short screen lost the key line:\n%s", out)
+	}
+}

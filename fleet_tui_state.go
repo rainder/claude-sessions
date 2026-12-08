@@ -81,6 +81,7 @@ type fleetPanel struct {
 	item       fleetItem
 	opt        int
 	other      bool   // the Other answer: comment is the whole answer and opt means nothing
+	dismiss    bool   // X: an Other answer fixed to fleetDismissCardText; the box takes no keys
 	hash       string // cardHashes value when the panel opened
 	source     string // the opening state's Source: the send is pinned to it
 	comment    string
@@ -690,6 +691,8 @@ func (st *fleetViewState) handleKey(k string, inBatch bool, now time.Time) fleet
 		return fleetCmdDismiss
 	case "o":
 		return st.openOther(now)
+	case "X":
+		return st.openDismissCard(inBatch, now)
 	case "k":
 		return st.openClarify(now)
 	case "f":
@@ -914,6 +917,38 @@ func (st *fleetViewState) openOtherOn(it *fleetItem, now time.Time) fleetCmd {
 	return fleetCmdRender
 }
 
+// fleetDismissCardText is the X panel's answer: FLEET's skill reads it as
+// Andy's own answer ("Andy decides on <id>: ...") and drops the card.
+const fleetDismissCardText = "dismiss: drop this card, no action"
+
+// fleetDismissCardLabel is the toast's label for an X answer ("sent:
+// dismissed"); the server records it as Other, like any Other answer.
+const fleetDismissCardLabel = "dismissed"
+
+// openDismissCard opens the X panel: the Other panel with the fixed answer
+// fleetDismissCardText, so it goes through the Other send path and the
+// card moves to SENT until FLEET drops it. A paste holding an X opens
+// nothing. canDismissCard is the same check, for the key help.
+func (st *fleetViewState) openDismissCard(inBatch bool, now time.Time) fleetCmd {
+	if inBatch {
+		return fleetCmdNone
+	}
+	cmd := st.openOtherOn(st.selected(), now)
+	if st.panel == nil {
+		return cmd
+	}
+	st.panel.dismiss, st.panel.comment = true, fleetDismissCardText
+	return fleetCmdRender
+}
+
+// canDismissCard reports whether X would open the dismiss panel on the
+// selected card (openOtherOn's checks).
+func (st *fleetViewState) canDismissCard() bool {
+	it := st.selected()
+	return it != nil && len(it.Card.Options) > 0 && it.Card.ID != "" && st.view.Fleet.Alive &&
+		!st.sending && st.view.CardHashes[it.Card.ID] != ""
+}
+
 // handleOtherKey is handlePanelKey for the Other panel. A pasted newline
 // becomes a space; Enter on an empty answer does nothing.
 func (st *fleetViewState) handleOtherKey(k string, inBatch bool, now time.Time) fleetCmd {
@@ -924,6 +959,9 @@ func (st *fleetViewState) handleOtherKey(k string, inBatch bool, now time.Time) 
 		st.panel = nil
 		return fleetCmdRender
 	case KeyEnter:
+		if inBatch && p.dismiss {
+			return fleetCmdNone
+		}
 		if inBatch {
 			p.comment, _ = fleetEditOther(p.comment, " ", id)
 			return fleetCmdRender
@@ -937,10 +975,16 @@ func (st *fleetViewState) handleOtherKey(k string, inBatch bool, now time.Time) 
 		st.send = &fleetSayRequest{Source: p.source, Text: fleetOtherText(id, p.comment),
 			CardID: id, CardHash: p.hash, Other: true}
 		st.sendLabel = fleetOtherLabel
+		if p.dismiss {
+			st.sendLabel = fleetDismissCardLabel
+		}
 		st.panel = nil
 		st.sending = true
 		st.setToast("sending…", fleetToastInfo, now)
 		return fleetCmdSend
+	}
+	if p.dismiss {
+		return fleetCmdNone // the answer is fixed
 	}
 	var edit bool
 	p.comment, edit = fleetEditOther(p.comment, k, id)
