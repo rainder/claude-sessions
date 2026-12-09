@@ -94,6 +94,21 @@ rows. Actions route on `s.Host != ""` to `remote_actions.go`.
 - A killed selection lands on its neighbor: `validateTargetSel` takes the
   previous and current target lists. Only `refresh()` passes the real
   previous list; view-filter call sites pass `nil` on purpose.
+- A remote attach reconnects (attach_reconnect.go, every
+  `runSSHWithPasteRelay` caller): only on ssh's exit 255, and on the first
+  attempt only after it ran `reconnectMinConnected` (15s, which must exceed
+  `sshConnectTimeout` 10s: a dead host exits 255 at the timeout). ssh also
+  exits 255 when the remote command dies by a signal (`detach-client -P`, a
+  killed client): that reattaches too, q cancels. Backoff 1, 2, 4, 8, then
+  15s forever, reset by an attempt that stayed up; Enter retries now, q /
+  Esc / Ctrl-C go back to the list. An attempt catches SIGINT with
+  `signal.Notify` (never `Ignore`: the child would inherit it).
+- `attach: mosh` in servers.yaml attaches over mosh when mosh is installed
+  locally, else ssh (attach_transport.go). `remoteAttachCommand` is the one
+  builder for both attach paths; both pass `tmuxExactTarget`. The mosh
+  target is raw (mosh quotes the words after `--`), the ssh one
+  `shellQuote`d. A mosh that fails within `reconnectMinConnected`, not by a
+  signal, falls back to ssh once; no reconnect loop around mosh.
 
 ### Grok sessions (grok.go)
 

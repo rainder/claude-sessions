@@ -226,6 +226,9 @@ servers:
     port: 8765
     token: <copy from server>
     ssh_user: pi
+    attach: mosh                # optional: attach over mosh when it is installed
+                                # locally (default ssh); a mosh that fails within
+                                # 15s falls back to ssh
   - name: legacy
     host: 100.64.0.3
     port: 8765

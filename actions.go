@@ -79,13 +79,18 @@ type actCtx struct {
 // runInteractive hands the terminal to prog with the pollers suspended,
 // resuming them (with an immediate refetch) when the program exits.
 func (c *actCtx) runInteractive(prog string, args ...string) error {
+	return c.runInteractiveBanner("", prog, args...)
+}
+
+// runInteractiveBanner is runInteractive with runInteractiveBanner's line.
+func (c *actCtx) runInteractiveBanner(banner, prog string, args ...string) error {
 	if c.pause != nil {
 		c.pause()
 	}
 	if c.resume != nil {
 		defer c.resume()
 	}
-	return runInteractive(c.fd, c.oldState, prog, args...)
+	return runInteractiveBanner(c.fd, c.oldState, banner, prog, args...)
 }
 
 // enterRaw returns to the main raw-mode TUI and re-enables mouse reporting

@@ -17,6 +17,7 @@ import (
 //	    ssh_host: ...    (optional, defaults to host)
 //	    ssh_user: ...    (optional)
 //	    enable: false    (optional; default true — false hides the entry)
+//	    attach: mosh     (optional; ssh by default and for any other value)
 //
 // No nested structures, no flow style, no multiline scalars, no anchors.
 // PyYAML this isn't — but it's enough for the config format we ship.
@@ -30,6 +31,7 @@ type ServerConfig struct {
 	SSHHost string // optional, defaults to Host
 	SSHUser string // optional, defaults to ssh's own default (usually $USER)
 	Enable  bool   // optional, defaults to true; false drops the entry from LoadServerConfigs
+	Attach  string // optional: attachMosh, or "" for ssh (the default and any other value)
 }
 
 // EffectiveSSHTarget returns "user@host" if SSHUser is set, else just "host".
@@ -225,6 +227,11 @@ func setField(s *ServerConfig, key, val string) {
 		s.SSHHost = val
 	case "ssh_user":
 		s.SSHUser = val
+	case "attach":
+		s.Attach = ""
+		if strings.EqualFold(val, attachMosh) {
+			s.Attach = attachMosh
+		}
 	case "enable":
 		switch strings.ToLower(val) {
 		case "false", "no", "off", "0":

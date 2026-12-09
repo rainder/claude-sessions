@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,26 +38,75 @@ var sshMuxFlags = []string{
 	"-o", "ServerAliveCountMax=3",
 }
 
-// runRemoteAttach runs the interactive `ssh -t <target> tmux attach -t <tname>`,
-// relaying local-clipboard image pastes to srv for the lifetime of the attach.
-// The relay goroutine (pasteRelayLoop) never reads stdin or writes the terminal
-// — those belong to ssh — and is cancelled and joined the moment the attach
-// returns.
+// runRemoteAttach runs the interactive `ssh -t <target> tmux attach -t <tname>`
+// (or mosh, attach_transport.go), relaying local-clipboard image pastes to srv
+// for the lifetime of the attach. The relay goroutine (pasteRelayLoop) never
+// reads stdin or writes the terminal — those belong to ssh — and is cancelled
+// and joined the moment the attach returns.
 func runRemoteAttach(c *actCtx, srv ServerConfig, tname string) error {
-	return runSSHWithPasteRelay(c, srv, tname, sshInteractiveArgs(srv, "tmux", "attach", "-t", tname))
+	return runRemoteAttachTarget(c, srv, tname, tmuxExactTarget(tname))
 }
 
 // sshInteractiveArgs is ssh's argv (without "ssh") for running remote on srv
 // with a terminal. ssh joins remote with spaces and the remote login shell
 // parses the result, so every word must already be safe for that shell.
+// ConnectTimeout (sshConnectTimeout) bounds a reconnect attempt on a dead
+// network (attach_reconnect.go) instead of the kernel's TCP timeout.
 func sshInteractiveArgs(srv ServerConfig, remote ...string) []string {
-	args := append(append([]string{}, sshMuxFlags...), "-t", srv.EffectiveSSHTarget())
+	args := append(sshConnectFlags(), "-t", srv.EffectiveSSHTarget())
 	return append(args, remote...)
+}
+
+// sshConnectFlags are the options every interactive ssh (and mosh's ssh)
+// gets: the mux flags plus ConnectTimeout. A fresh slice each call.
+func sshConnectFlags() []string {
+	timeout := "ConnectTimeout=" + strconv.Itoa(int(sshConnectTimeout/time.Second))
+	return append(append([]string{}, sshMuxFlags...), "-o", timeout)
 }
 
 // runSSHWithPasteRelay runs the interactive `ssh args...` while relaying
 // image pastes for tmux session `session` on srv (see runRemoteAttach).
+// Every caller is a tmux attach, so a lost connection reconnects
+// (runAttachWithReconnect); the relay runs per attempt.
 func runSSHWithPasteRelay(c *actCtx, srv ServerConfig, session string, args []string) error {
+	host := reconnectHostLabel(srv)
+	return runAttachWithReconnect(attachReconnect{
+		run: func(retry bool) error {
+			banner := ""
+			if retry {
+				banner = reconnectingLine(host)
+			}
+			return runOnceWithPasteRelay(c, srv, session, banner, "ssh", args)
+		},
+		wait: func(attempt int, delay time.Duration) reconnectChoice {
+			return waitReconnectScreen(c, host, attempt, delay)
+		},
+		now: time.Now,
+	})
+}
+
+// runOnceWithPasteRelay is one interactive attach attempt (`prog args...`,
+// ssh or mosh; banner as runInteractiveBanner): the relay goroutine is
+// cancelled and joined as soon as it exits.
+//
+// The terminal is cooked with ISIG on while prog runs, so a Ctrl-C (say
+// while ssh connects) sends SIGINT to our process group too. It is caught
+// with signal.Notify for the attempt and dropped, so it ends only prog
+// (in the foreground group, it gets the signal itself). Never signal.Ignore:
+// an ignored signal stays ignored in the exec'd child.
+func runOnceWithPasteRelay(c *actCtx, srv ServerConfig, session, banner, prog string, args []string) error {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt)
+	defer func() {
+		signal.Stop(sigs)
+		for {
+			select {
+			case <-sigs:
+			default:
+				return
+			}
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -63,7 +114,7 @@ func runSSHWithPasteRelay(c *actCtx, srv ServerConfig, session string, args []st
 		defer wg.Done()
 		pasteRelayLoop(ctx, srv, session)
 	}()
-	err := c.runInteractive("ssh", args...)
+	err := c.runInteractiveBanner(banner, prog, args...)
 	cancel()
 	wg.Wait()
 	return err

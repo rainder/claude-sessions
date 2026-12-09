@@ -139,11 +139,12 @@ func fleetCardPickRefusal(p fleetCardPick, ticket string) string {
 
 // fleetAttachArgv is the command that attaches to tmux session name: on this
 // host (srv nil) `tmux attach`, or `tmux switch-client` from inside tmux; on
-// a remote host `ssh -t <target> tmux attach`, as runRemoteAttach does. A
-// name that fails fleetSessionNameRe is refused. ssh hands its remote words
-// to the remote login shell, and zsh reads a word that starts with "=" as a
-// command path (EQUALS), so the remote target is single-quoted; the regex
-// admits no quote, so the quotes cannot be closed early.
+// a remote host `ssh -t <target> tmux attach` (or mosh), built by
+// remoteAttachCommand as runRemoteAttach's is. A name that fails
+// fleetSessionNameRe is refused. ssh hands its remote words to the remote
+// login shell, and zsh reads a word that starts with "=" as a command path
+// (EQUALS), so the ssh target is single-quoted; the regex admits no quote,
+// so the quotes cannot be closed early. mosh quotes it itself.
 func fleetAttachArgv(srv *ServerConfig, name string, insideTmux bool) ([]string, error) {
 	// tmux reads "." in a target as window.pane; it never puts one in a
 	// session name, so a name holding one is refused, not split.
@@ -157,7 +158,8 @@ func fleetAttachArgv(srv *ServerConfig, name string, insideTmux bool) ([]string,
 		}
 		return []string{"tmux", "attach", "-t", target}, nil
 	}
-	return append([]string{"ssh"}, sshInteractiveArgs(*srv, "tmux", "attach", "-t", "'"+target+"'")...), nil
+	prog, args := remoteAttachCommand(*srv, target, attachUsesMosh(*srv))
+	return append([]string{prog}, args...), nil
 }
 
 // fleetAttachVia is the attach body, pinned like a send: it runs only on the
@@ -179,7 +181,8 @@ func fleetAttachVia(src *fleetLocal, run func(srv *ServerConfig, tmux string) er
 }
 
 // runFleetAttach hands the terminal to the attach command and returns when
-// Andy detaches. A remote attach relays image pastes like runRemoteAttach.
+// Andy detaches. A remote attach takes runRemoteAttach's path (transport,
+// reconnect, paste relay).
 func runFleetAttach(c *actCtx, srv *ServerConfig, name string) error {
 	inside, _ := isInsideTmux()
 	argv, err := fleetAttachArgv(srv, name, inside)
@@ -189,5 +192,5 @@ func runFleetAttach(c *actCtx, srv *ServerConfig, name string) error {
 	if srv == nil {
 		return c.runInteractive(argv[0], argv[1:]...)
 	}
-	return runSSHWithPasteRelay(c, *srv, name, argv[1:])
+	return runRemoteAttachTarget(c, *srv, name, tmuxExactTarget(name))
 }

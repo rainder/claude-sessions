@@ -98,12 +98,22 @@ func writeInteractiveHandoff(w io.Writer) {
 // runInteractive leaves the alt-screen + raw mode so the named program owns
 // the terminal (e.g. tmux attach, ssh -t), runs it, then re-enters our UI.
 func runInteractive(fd int, oldState *term.State, prog string, args ...string) error {
+	return runInteractiveBanner(fd, oldState, "", prog, args...)
+}
+
+// runInteractiveBanner is runInteractive that first prints banner (when not
+// empty) as one line on the cleared screen, so it stays visible until the
+// program paints (a reconnect's "connecting to …").
+func runInteractiveBanner(fd int, oldState *term.State, banner, prog string, args ...string) error {
 	// Disable mouse reporting, exit alt-screen, restore wrap, clear the
 	// revealed primary screen, show cursor, cooked mode. Mouse reporting must
 	// go first: the subprocess doesn't expect SGR mouse sequences on its
 	// stdin. Clearing the primary screen avoids flashing stale shell output
 	// before the subprocess paints.
 	writeInteractiveHandoff(os.Stdout)
+	if banner != "" {
+		_, _ = io.WriteString(os.Stdout, banner+"\r\n")
+	}
 	_ = term.Restore(fd, oldState)
 	cmd := exec.Command(prog, args...)
 	cmd.Stdin = os.Stdin

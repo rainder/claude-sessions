@@ -123,7 +123,9 @@ func TestFleetAttachTargetUsesRawFields(t *testing.T) {
 }
 
 func TestFleetAttachArgv(t *testing.T) {
+	stubMoshLookPath(t, true)
 	srv := &ServerConfig{Name: "ws", Host: "10.0.0.2", Port: 8765, SSHHost: "ws.example", SSHUser: "andy"}
+	moshSrv := &ServerConfig{Name: "ws", Host: "10.0.0.2", Port: 8765, SSHHost: "ws.example", SSHUser: "andy", Attach: attachMosh}
 	cases := []struct {
 		name   string
 		srv    *ServerConfig
@@ -135,9 +137,12 @@ func TestFleetAttachArgv(t *testing.T) {
 		{"local inside tmux", nil, "dr-1", true, []string{"tmux", "switch-client", "-t", "=dr-1"}},
 		{"local dash name", nil, "-foo", false, []string{"tmux", "attach", "-t", "=-foo"}},
 		{"remote", srv, "dr-1", false, append(append([]string{"ssh"}, sshMuxFlags...),
-			"-t", "andy@ws.example", "tmux", "attach", "-t", "'=dr-1'")},
+			"-o", "ConnectTimeout=10", "-t", "andy@ws.example", "tmux", "attach", "-t", "'=dr-1'")},
 		{"remote inside tmux still attaches over ssh", srv, "-foo", true, append(append([]string{"ssh"}, sshMuxFlags...),
-			"-t", "andy@ws.example", "tmux", "attach", "-t", "'=-foo'")},
+			"-o", "ConnectTimeout=10", "-t", "andy@ws.example", "tmux", "attach", "-t", "'=-foo'")},
+		// mosh shell-quotes the words after "--" itself: the target is raw.
+		{"remote over mosh", moshSrv, "dr-1", false, []string{"mosh", "--ssh=" + moshSSHCommand(),
+			"andy@ws.example", "--", "tmux", "attach", "-t", "=dr-1"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,7 +153,7 @@ func TestFleetAttachArgv(t *testing.T) {
 		})
 	}
 	for _, bad := range []string{"", "x;rm -rf ~", "a b", "a'b", "$(id)", "a:0.0", "=a", "a.b", strings.Repeat("a", 129)} {
-		for _, s := range []*ServerConfig{nil, srv} {
+		for _, s := range []*ServerConfig{nil, srv, moshSrv} {
 			if got, err := fleetAttachArgv(s, bad, false); err == nil || got != nil {
 				t.Fatalf("argv(%q, remote=%v) = %q, %v; want refused", bad, s != nil, got, err)
 			}
