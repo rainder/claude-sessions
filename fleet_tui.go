@@ -975,11 +975,21 @@ func runFleetView(src *fleetLocal, wakes []wakeFD, attach func(srv *ServerConfig
 			}
 			if cmd == fleetCmdTicket {
 				if it := l.st.selected(); it != nil {
-					if id := fleetCardTicketID(it.Card); id != "" {
-						showTicketDialog(id, fleetOneLine(fleetDisplayText(it.Card.Title)), wakes)
+					ids := fleetCardTicketIDs(it.Card)
+					title := fleetOneLine(fleetDisplayText(it.Card.Title))
+					id := ""
+					switch {
+					case len(ids) == 1:
+						id = ids[0]
+					case len(ids) > 1:
+						id = pickTicketDialog(ids, title, wakes) // "" = cancelled
+					}
+					if id != "" {
+						showTicketDialog(id, title, wakes)
 					}
 				}
-				// The box drew over the screen, as the raw view does.
+				// The picker and the box drew over the screen, as the raw
+				// view does.
 				screen.Invalidate()
 				break
 			}

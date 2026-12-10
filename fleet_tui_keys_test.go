@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -354,6 +356,14 @@ func TestFleetClarifyDraftPerCard(t *testing.T) {
 	}
 }
 
+// firstTicketID is the first id T would offer for c, "" when none.
+func firstTicketID(c fleetCardView) string {
+	if ids := fleetCardTicketIDs(c); len(ids) > 0 {
+		return ids[0]
+	}
+	return ""
+}
+
 // fleetTicketTestState is a FLEET view on one card whose raw ticket is raw.
 func fleetTicketTestState(raw string, now time.Time) *fleetViewState {
 	c := fleetTestCard("a", "needs-you")
@@ -372,7 +382,7 @@ func TestFleetTicketKeyOpens(t *testing.T) {
 	if st.toast != "" {
 		t.Fatalf("toast %q", st.toast)
 	}
-	if id := fleetCardTicketID(st.selected().Card); id != "FR-84" {
+	if id := firstTicketID(st.selected().Card); id != "FR-84" {
 		t.Fatalf("ticket id %q", id)
 	}
 }
@@ -393,7 +403,7 @@ func TestFleetTicketKeyRefusesBadTicket(t *testing.T) {
 		if st.toast != want {
 			t.Fatalf("T on %q toast %q, want %q", raw, st.toast, want)
 		}
-		if fleetCardTicketID(st.selected().Card) != "" {
+		if fleetCardTicketIDs(st.selected().Card) != nil {
 			t.Fatalf("%q passed the ticket check", raw)
 		}
 	}
@@ -459,7 +469,7 @@ func TestFleetTicketIDFromTitle(t *testing.T) {
 	} {
 		st := fleetTicketTestState("", now)
 		st.items[st.sel].Card.Title = title
-		got := fleetCardTicketID(st.selected().Card)
+		got := firstTicketID(st.selected().Card)
 		if got != want {
 			t.Fatalf("title %q: id %q, want %q", title, got, want)
 		}
@@ -479,12 +489,39 @@ func TestFleetTicketFieldBeatsTitle(t *testing.T) {
 	now := time.Unix(1000, 0)
 	st := fleetTicketTestState("FR-84", now)
 	st.items[st.sel].Card.Title = "DR-1: other"
-	if id := fleetCardTicketID(st.selected().Card); id != "FR-84" {
+	if id := firstTicketID(st.selected().Card); id != "FR-84" {
 		t.Fatalf("id %q", id)
 	}
 	st = fleetTicketTestState("-x", now)
 	st.items[st.sel].Card.Title = "DR-1: other"
-	if id := fleetCardTicketID(st.selected().Card); id != "" {
-		t.Fatalf("bad ticket fell back to %q", id)
+	if ids := fleetCardTicketIDs(st.selected().Card); ids != nil {
+		t.Fatalf("bad ticket fell back to %q", ids)
+	}
+}
+
+// T offers every id the card names: the ticket field, then the title, then
+// the summary, each once in first-seen order, at most 9.
+func TestFleetCardTicketIDs(t *testing.T) {
+	var many []string
+	for i := 1; i <= 12; i++ {
+		many = append(many, fmt.Sprintf("DR-%d", i))
+	}
+	for _, tc := range []struct {
+		name, raw, title, summary string
+		want                      []string
+	}{
+		{"title with two", "", "DR-9378: Rinoj answered FR-161", "", []string{"DR-9378", "FR-161"}},
+		{"title then summary, deduped", "", "DR-9090: x", "see FR-126 and DR-9090, DR-5764", []string{"DR-9090", "FR-126", "DR-5764"}},
+		{"field first", "FR-84", "DR-1: x", "", []string{"FR-84", "DR-1"}},
+		{"bad field never falls back", "-x", "DR-1", "DR-2", nil},
+		{"capped at nine", "", strings.Join(many, " "), "", many[:9]},
+		{"none", "", "TF #1355: run the plan proof", "aero-doc-flow PR #5588", nil},
+	} {
+		c := fleetTestCard("a", "needs-you")
+		c.rawTicket, c.Title, c.Summary = tc.raw, tc.title, tc.summary
+		got := fleetCardTicketIDs(c)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: ids %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

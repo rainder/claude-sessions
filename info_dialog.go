@@ -72,17 +72,7 @@ func infoDialogSectionLines(title string, sec *asyncSection, width int) []string
 // preview.go single-block renderer (previewBlock/renderConfirmOverlay)
 // isn't built for multiple independently word-wrapped sections.
 func renderInfoDialog(header []string, ticketSec, convoSec *asyncSection, cols, rows int) string {
-	innerWidth := infoDialogInnerWidth
-	if cols > 0 {
-		max := cols - 4
-		if max < 1 {
-			max = 1
-		}
-		if innerWidth > max {
-			innerWidth = max
-		}
-	}
-
+	innerWidth := infoDialogWidth(cols)
 	divider := strings.Repeat(confirmBoxH, innerWidth)
 	var body []string
 	body = append(body, header...)
@@ -94,7 +84,29 @@ func renderInfoDialog(header []string, ticketSec, convoSec *asyncSection, cols, 
 		body = append(body, divider)
 		body = append(body, infoDialogSectionLines("conversation", convoSec, innerWidth)...)
 	}
+	return infoDialogBox(body, innerWidth, cols, rows)
+}
 
+// infoDialogWidth is the info box's inner width on a cols-wide terminal:
+// infoDialogInnerWidth, clamped down on a narrow one (cols <= 0 = unknown).
+func infoDialogWidth(cols int) int {
+	innerWidth := infoDialogInnerWidth
+	if cols > 0 {
+		max := cols - 4
+		if max < 1 {
+			max = 1
+		}
+		if innerWidth > max {
+			innerWidth = max
+		}
+	}
+	return innerWidth
+}
+
+// infoDialogBox borders body innerWidth wide and centers it in a cols x rows
+// terminal; a body taller than the terminal is cut with a trailing "…" row.
+// Size unknown (<= 0) = the bare box, unpositioned.
+func infoDialogBox(body []string, innerWidth, cols, rows int) string {
 	if rows > 0 {
 		capacity := rows - infoDialogChrome
 		if capacity < 1 {
@@ -218,6 +230,87 @@ func runInfoDialog(header []string, ticketSec, convoSec *asyncSection, wakes []w
 		for _, key := range keys {
 			if resumePromptsClose(key) {
 				return
+			}
+		}
+	}
+}
+
+// renderTicketPicker draws the box T opens when a FLEET card names several
+// tickets: a header, the card title (sanitized by the caller; omitted when
+// empty), a divider, one numbered row per id with ▸ on the cursor row (cur),
+// and a dim key hint. Same box as renderInfoDialog.
+func renderTicketPicker(ids []string, title string, cur, cols, rows int) string {
+	innerWidth := infoDialogWidth(cols)
+	body := []string{bold("Which ticket?")}
+	if title != "" {
+		body = append(body, title)
+	}
+	body = append(body, strings.Repeat(confirmBoxH, innerWidth))
+	for i, id := range ids {
+		mark := "  "
+		if i == cur {
+			mark = "▸ "
+		}
+		body = append(body, fmt.Sprintf("%s%d  %s", mark, i+1, id))
+	}
+	body = append(body, dim(fmt.Sprintf("1–%d pick · ↑↓ Enter · Esc cancel", len(ids))))
+	return infoDialogBox(body, innerWidth, cols, rows)
+}
+
+// ticketPickerKey is one key in the ticket picker of n ids with the cursor
+// at cur. A digit 1..n picks that row; Up/k and Down/j move the cursor,
+// clamped; Enter picks the cursor row; Esc, q, Q, Ctrl-C and Left cancel
+// (picked -1). done reports the picker closes; any other key changes nothing.
+func ticketPickerKey(key string, cur, n int) (newCur int, picked int, done bool) {
+	switch key {
+	case KeyUp, "k":
+		if cur > 0 {
+			cur--
+		}
+		return cur, -1, false
+	case KeyDown, "j":
+		if cur < n-1 {
+			cur++
+		}
+		return cur, -1, false
+	case KeyEnter, "\r", "\n":
+		return cur, cur, true
+	case KeyEsc, "q", "Q", "\x03", KeyLeft:
+		return cur, -1, true
+	}
+	if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+		if i := int(key[0] - '1'); i < n {
+			return cur, i, true
+		}
+	}
+	return cur, -1, false
+}
+
+// pickTicketDialog asks which of ids T opens and returns it, "" when Andy
+// cancels. The caller checks ids (fleetCardTicketIDs) and sanitizes title.
+// Same modal loop as runInfoDialog.
+func pickTicketDialog(ids []string, title string, wakes []wakeFD) string {
+	renderer := newScreenRenderer(os.Stdout)
+	decoder := newInputDecoder()
+	fd := int(os.Stdin.Fd())
+
+	cur := 0
+	for {
+		cols, rows, err := term.GetSize(fd)
+		if err != nil {
+			cols, rows = 0, 0
+		}
+		_ = renderer.Draw(renderTicketPicker(ids, title, cur, cols, rows), cols, rows)
+		keys, _ := readModalEvents(decoder, wakes)
+		for _, key := range keys {
+			var picked int
+			var done bool
+			cur, picked, done = ticketPickerKey(key, cur, len(ids))
+			if done {
+				if picked < 0 {
+					return ""
+				}
+				return ids[picked]
 			}
 		}
 	}

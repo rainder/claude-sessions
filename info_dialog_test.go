@@ -202,3 +202,73 @@ func TestRenderInfoDialogTicketOnly(t *testing.T) {
 		t.Fatalf("want 1 divider, got %d:\n%s", got, out)
 	}
 }
+
+func TestTicketPickerKey(t *testing.T) {
+	type step struct {
+		key           string
+		cur, n        int
+		newCur, picks int
+		done          bool
+	}
+	for _, s := range []step{
+		{"1", 2, 3, 2, 0, true},
+		{"3", 0, 3, 0, 2, true},
+		{"4", 0, 3, 0, -1, false}, // past n: nothing
+		{"0", 1, 3, 1, -1, false},
+		{"9", 0, 9, 0, 8, true},
+		{"j", 0, 3, 1, -1, false},
+		{KeyDown, 1, 3, 2, -1, false},
+		{KeyDown, 2, 3, 2, -1, false}, // clamped, no wrap
+		{"k", 2, 3, 1, -1, false},
+		{KeyUp, 0, 3, 0, -1, false},
+		{KeyEnter, 1, 3, 1, 1, true},
+		{"\r", 2, 3, 2, 2, true},
+		{"\n", 0, 3, 0, 0, true},
+		{KeyEsc, 1, 3, 1, -1, true},
+		{"q", 1, 3, 1, -1, true},
+		{"Q", 1, 3, 1, -1, true},
+		{"\x03", 1, 3, 1, -1, true},
+		{KeyLeft, 1, 3, 1, -1, true},
+		{"x", 1, 3, 1, -1, false},
+		{"T", 1, 3, 1, -1, false},
+	} {
+		cur, picked, done := ticketPickerKey(s.key, s.cur, s.n)
+		if cur != s.newCur || picked != s.picks || done != s.done {
+			t.Errorf("key %q at %d of %d = (%d, %d, %v), want (%d, %d, %v)",
+				s.key, s.cur, s.n, cur, picked, done, s.newCur, s.picks, s.done)
+		}
+	}
+}
+
+func TestRenderTicketPicker(t *testing.T) {
+	ids := []string{"DR-9090", "FR-126", "DR-5764"}
+	out := renderTicketPicker(ids, "DR-9090: x", 0, 80, 24)
+	for _, want := range []string{"Which ticket?", "DR-9090: x", "▸ 1  DR-9090", "  2  FR-126", "  3  DR-5764", "1–3 pick · ↑↓ Enter · Esc cancel"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("cur 0 lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "▸ 2") {
+		t.Errorf("cursor on two rows:\n%s", out)
+	}
+	out = renderTicketPicker(ids, "", 1, 80, 24)
+	if !strings.Contains(out, "▸ 2  FR-126") || strings.Contains(out, "▸ 1") || !strings.Contains(out, "  1  DR-9090") {
+		t.Errorf("cur 1:\n%s", out)
+	}
+	if n := len(strings.Split(out, "\n")); n > 24 {
+		t.Errorf("%d lines on a 24-row terminal", n)
+	}
+	// A short terminal cuts the body, as renderInfoDialog does, and keeps
+	// both borders on screen.
+	for _, rows := range []int{8, 10, 12} {
+		out = renderTicketPicker(ids, "a title", 0, 80, rows)
+		lines := strings.Split(out, "\n")
+		if len(lines) > rows {
+			t.Errorf("rows %d: %d lines:\n%s", rows, len(lines), out)
+		}
+		last := strings.TrimLeft(lines[len(lines)-1], " ")
+		if !strings.HasPrefix(last, confirmBoxBL) {
+			t.Errorf("rows %d: bottom border missing:\n%s", rows, out)
+		}
+	}
+}

@@ -766,28 +766,46 @@ var fleetTicketIDRe = regexp.MustCompile(`^[A-Z][A-Z0-9]*-[0-9]{1,9}$`)
 // fleetTitleTicketRe finds a plain ticket id inside a card title.
 var fleetTitleTicketRe = regexp.MustCompile(`\b[A-Z][A-Z0-9]*-[0-9]{1,9}\b`)
 
-// fleetCardTicketID is the ticket T opens for c: its raw ticket when set (a
-// plain id, else ""), or with no ticket the first plain id in its title.
-// FLEET writes the id into the title ("DR-9090: ..."), seldom the field.
-func fleetCardTicketID(c fleetCardView) string {
-	if raw := strings.TrimSpace(c.rawTicket); raw != "" {
-		if fleetTicketIDRe.MatchString(raw) {
-			return raw
+// fleetTicketPickMax caps the ids T offers: digits 1-9 pick one.
+const fleetTicketPickMax = 9
+
+// fleetCardTicketIDs are the tickets T offers for c, each once in first-seen
+// order, at most fleetTicketPickMax: its raw ticket when set, then every plain
+// id in its title, then in its summary. FLEET writes ids into the title
+// ("DR-9090: ..."), seldom the field. A raw ticket that is not a plain id
+// gives nil: it never falls back to the text.
+func fleetCardTicketIDs(c fleetCardView) []string {
+	var ids []string
+	seen := map[string]bool{}
+	add := func(id string) {
+		if !seen[id] && len(ids) < fleetTicketPickMax {
+			seen[id] = true
+			ids = append(ids, id)
 		}
-		return ""
 	}
-	return fleetTitleTicketRe.FindString(c.Title)
+	if raw := strings.TrimSpace(c.rawTicket); raw != "" {
+		if !fleetTicketIDRe.MatchString(raw) {
+			return nil
+		}
+		add(raw)
+	}
+	for _, text := range []string{c.Title, c.Summary} {
+		for _, id := range fleetTitleTicketRe.FindAllString(text, -1) {
+			add(id)
+		}
+	}
+	return ids
 }
 
-// openTicket is T on the card list: the selected card's ticket summary box.
-// Not in a paste or on the ship screen (no card there). A card with no
+// openTicket is T on the card list: the selected card's ticket summary box,
+// after a picker when the card names several tickets. Not in a paste or on the ship screen (no card there). A card with no
 // ticket id toasts why.
 func (st *fleetViewState) openTicket(inBatch bool, now time.Time) fleetCmd {
 	it := st.selected()
 	if inBatch || st.shipOn() || it == nil {
 		return fleetCmdNone
 	}
-	if fleetCardTicketID(it.Card) == "" {
+	if len(fleetCardTicketIDs(it.Card)) == 0 {
 		msg := "no ticket on this card"
 		if strings.TrimSpace(it.Card.rawTicket) != "" {
 			msg = "ticket is not a plain id"
