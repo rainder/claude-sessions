@@ -376,3 +376,59 @@ func TestFleetClientBodyStripsEscapes(t *testing.T) {
 	assertNoEscapes(t, "say result error", o.Result.Error)
 	assertNoEscapes(t, "say result body", o.Body)
 }
+
+func TestFleetClientSayBatch(t *testing.T) {
+	reqs := []fleetSayRequest{
+		{Source: "x", Text: "one", CardID: "a", CardHash: "ha", OptionKey: "yes"},
+		{Text: "two", CardID: "b", CardHash: "hb", OptionKey: "no"},
+	}
+	cases := []struct {
+		name   string
+		status int
+		reply  string
+		check  func(*testing.T, fleetSayBatchOutcome)
+	}{
+		{"per answer", 200, `{"ok":true,"results":[{"ok":true},{"ok":false,"code":"card_changed"}]}`,
+			func(t *testing.T, o fleetSayBatchOutcome) {
+				if o.Unclear || !o.Result.OK || len(o.Results) != 2 || !o.Results[0].OK || o.Results[1].Code != "card_changed" {
+					t.Errorf("%+v", o)
+				}
+			}},
+		{"wrong count", 200, `{"ok":true,"results":[{"ok":true}]}`,
+			func(t *testing.T, o fleetSayBatchOutcome) {
+				if !o.Unclear || o.Results != nil {
+					t.Errorf("%+v", o)
+				}
+			}},
+		{"result without ok", 200, `{"ok":true,"results":[{"ok":true},{}]}`,
+			func(t *testing.T, o fleetSayBatchOutcome) {
+				if !o.Unclear || o.Results != nil {
+					t.Errorf("%+v", o)
+				}
+			}},
+		{"old server", 404, `404 page not found`,
+			func(t *testing.T, o fleetSayBatchOutcome) {
+				if o.Unclear || o.Status != 404 || o.Results != nil {
+					t.Errorf("%+v", o)
+				}
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/fleet/say/batch" || r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer tok" {
+					t.Errorf("bad request %s %s", r.Method, r.URL.Path)
+				}
+				body, _ := io.ReadAll(r.Body)
+				want := `{"answers":[{"text":"one","cardId":"a","cardHash":"ha","optionKey":"yes"},{"text":"two","cardId":"b","cardHash":"hb","optionKey":"no"}]}`
+				if string(body) != want {
+					t.Errorf("body %s", body)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			defer srv.Close()
+			tc.check(t, newFleetClient(srv.URL, "tok").SayBatch(reqs))
+		})
+	}
+}

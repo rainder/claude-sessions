@@ -210,8 +210,8 @@ type fleetLoop struct {
 	// (tellFleetChat), fire-and-forget: only a refusal shows, as a toast.
 	notices []*fleetJob[fleetSendResult]
 
-	// sleep waits between a batch's sends; nil is time.Sleep.
-	sleep func(time.Duration)
+	// sendBatch is the A job body (fleetBatchVia).
+	sendBatch func([]fleetBatchItem) fleetBatchResult
 }
 
 // startState starts one state fetch.
@@ -527,11 +527,12 @@ func (l *fleetLoop) run(cmd fleetCmd, now time.Time) (closeView bool) {
 			l.st.sending = false
 			return false
 		}
-		send, sleep := l.send, l.sleep
-		if sleep == nil {
-			sleep = time.Sleep
+		sendBatch := l.sendBatch
+		if sendBatch == nil {
+			l.st.sending = false
+			return false
 		}
-		l.batches = append(l.batches, startFleetJob(func() fleetBatchResult { return fleetBatchJob(items, send, sleep) }))
+		l.batches = append(l.batches, startFleetJob(func() fleetBatchResult { return sendBatch(items) }))
 	case fleetCmdDismiss:
 		id, source := l.st.dismissID, l.st.dismissSource
 		l.st.dismissID, l.st.dismissSource = "", ""
@@ -667,6 +668,25 @@ func fleetSendVia(src *fleetLocal) func(fleetSayRequest) fleetSendResult {
 			return fleetSendResult{CardID: req.CardID, Moved: true}
 		}
 		return fleetSendJob(c, req)
+	}
+}
+
+// fleetBatchVia is the A job body: get the chosen host's client, pinned to
+// the items' Source like a send, read the state once, then fleetBatchJob.
+func fleetBatchVia(src *fleetLocal) func([]fleetBatchItem) fleetBatchResult {
+	return func(items []fleetBatchItem) fleetBatchResult {
+		c, err := src.Client()
+		if err != nil {
+			return fleetBatchAll(items, fleetSendResult{CheckErr: err})
+		}
+		if len(items) > 0 && c.base != items[0].Req.Source {
+			return fleetBatchAll(items, fleetSendResult{Moved: true})
+		}
+		v, err := c.GetState()
+		if err != nil {
+			return fleetBatchAll(items, fleetSendResult{CheckErr: err})
+		}
+		return fleetBatchJob(items, v, c.SayBatch)
 	}
 }
 
@@ -907,6 +927,7 @@ func runFleetView(src *fleetLocal, wakes []wakeFD, attach func(srv *ServerConfig
 		st:         &fleetViewState{},
 		state:      src.State,
 		send:       fleetSendVia(src),
+		sendBatch:  fleetBatchVia(src),
 		dismiss:    fleetDismissVia(src),
 		clarify:    fleetClarifyVia(src),
 		chatGet:    fleetChatVia(src),
@@ -1677,7 +1698,7 @@ func fleetOptionLines(st *fleetViewState, it fleetItem, cols int) []string {
 		if code := st.view.Fleet.Code; code != "" {
 			note = "FLEET is not running (" + code + ") — answers are off"
 		}
-	case st.sentLocked(c.ID), c.ID == st.unclear, it.Answer != nil && st.unlocked != c.ID:
+	case st.sentLocked(c.ID), st.isUnclear(c.ID), it.Answer != nil && st.unlocked != c.ID:
 		locked = true
 	}
 	greyAll := note != "" || locked

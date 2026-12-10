@@ -347,11 +347,18 @@ types into panes. Spec and plan: `docs/superpowers/`.
   unseen card. `A` builds the set of cards `R` would answer (`leanBatch`),
   lists it with the skipped ones on a confirm panel (option panel's arming;
   Enter also waits until a frame drew the last card line, `seenAll`; a new
-  state that moves FLEET or any listed card closes it), and sends it in one
-  `fleetBatchJob` through the same send path, 300ms apart (`fleetBatchGap`,
-  above `fleetSayGap`); a host move, failed re-check, unclear result, 401
-  or a FLEET-wide refusal (`fleetBatchStopCodes`) stops it. Sent cards lock in `batchSent` as
-  `justSent` does. `f` (list or ship screen, no panel/batch/Clarify open)
+  state that moves FLEET or any listed card closes it), and sends it as ONE
+  message (`fleetBatchVia` → `fleetBatchJob`): one state re-read drops
+  stale or answered cards, then one `POST /fleet/say/batch` (strict body,
+  `{"answers":[{text,cardId,cardHash,optionKey}]}`, all four required, ≤50
+  (`leanBatch` skips the rest), no repeats) types the rest into FLEET one answer per line (grok: joined).
+  The server runs `/fleet/say`'s card guards per answer under `sayMu`
+  (a refused card is left out and reported alone, none left = `no_cards`),
+  checks the reserved tag and the length (`fleetSayBatchMaxLen`) on the
+  joined text as typed (a tag can split across two answers), gates on it, records each typed answer, and answers one
+  result per answer. A whole-call outcome (unclear, 401, 404 = server too
+  old) reaches every card. Sent cards lock in `batchSent` as `justSent`
+  does; unclear ones in `unclearBatch` until the next state. `f` (list or ship screen, no panel/batch/Clarify open)
   opens the chat with FLEET (fleet_tui_chat.go): `/fleet/chat` read in a
   `fleetJob` every 2s while open, pinned to `Source`; the composer is the
   shared `textEditor` (Enter sends, alt-Enter / `\`-Enter a new line, a

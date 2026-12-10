@@ -306,6 +306,7 @@ func registerFleetRoutes(mux *http.ServeMux, s *server) {
 	mux.HandleFunc("GET /fleet/log", s.fleetLog)     // Task 4
 	mux.HandleFunc("GET /fleet/chat", s.fleetChat)   // Task 5
 	mux.HandleFunc("POST /fleet/say", s.fleetSay)    // Task 6
+	mux.HandleFunc("POST /fleet/say/batch", s.fleetSayBatch)
 	mux.HandleFunc("POST /fleet/card/dismiss", s.fleetCardDismiss)
 	mux.HandleFunc("POST /fleet/start", s.fleetStart)
 	mux.HandleFunc("GET /fleet/session", s.fleetSessionGet)

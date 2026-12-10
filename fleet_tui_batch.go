@@ -3,19 +3,16 @@ package main
 import (
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"time"
 )
 
 // A on the Fleet view's card list: send FLEET's pick (the lean option R
 // sends) on every open card at once, after one confirm panel. The set is
-// what R would accept on each card; the job sends the cards one by one
-// through the same send path as R, spaced past the server's /fleet/say gap.
-
-// fleetBatchGap is the wait between two sends of one batch: the server's
-// /fleet/say refuses a send within fleetSayGap (200 ms) of the last one and
-// does not hold card answers for later, so it must stay above fleetSayGap.
-const fleetBatchGap = 300 * time.Millisecond
+// what R would accept on each card; the job types them into FLEET as one
+// message, one answer per line (POST /fleet/say/batch), so FLEET reads every
+// pick in a single turn.
 
 // fleetBatchItem is one card of the batch: the request R would make for it,
 // snapshotted when the panel opened, and the names the panel and the result
@@ -44,8 +41,7 @@ type fleetBatchPanel struct {
 }
 
 // fleetBatchResult is what the batch job hands back: the items it was given
-// and one result per item it tried, in order. A send that stops the batch
-// is the last result; the items after it were not tried.
+// and one result per item, in the same order.
 type fleetBatchResult struct {
 	Items   []fleetBatchItem
 	Results []fleetSendResult
@@ -90,7 +86,8 @@ func fleetLeanSkipReason(c fleetCardView) string {
 // leanBatch is what A would send: every open card in list order that R would
 // answer (unanswered, not locked, pickRefusal passes, a card hash, a lean that
 // resolves to one sendable option), each with R's request, and the open
-// unanswered cards whose lean does not resolve. Answered, locked and
+// unanswered cards whose lean does not resolve (and those past
+// fleetSayBatchMax, the server's cap). Answered, locked and
 // hash-less cards are left out of both.
 func (st *fleetViewState) leanBatch() (items []fleetBatchItem, skipped []fleetBatchSkip) {
 	if st.err != "" {
@@ -108,6 +105,10 @@ func (st *fleetViewState) leanBatch() (items []fleetBatchItem, skipped []fleetBa
 		opt, msg := fleetLeanRefusal(it.Card)
 		if msg != "" {
 			skipped = append(skipped, fleetBatchSkip{Name: name, Reason: fleetLeanSkipReason(it.Card)})
+			continue
+		}
+		if len(items) == fleetSayBatchMax {
+			skipped = append(skipped, fleetBatchSkip{Name: name, Reason: "over the batch limit — press A again after"})
 			continue
 		}
 		items = append(items, fleetBatchItem{
@@ -182,48 +183,53 @@ func (st *fleetViewState) handleBatchKey(k string, inBatch bool, now time.Time) 
 	return fleetCmdNone
 }
 
-// fleetBatchJob sends items in order through send (fleetSendVia: a state
-// re-read and the Stale check per card, pinned to the request's Source),
-// sleeping fleetBatchGap between two sends. It stops after a send that says
-// the rest would fail or must not go: FLEET moved, the card re-check failed,
-// the result is unknown, the token was rejected, the text was typed but not
-// submitted (FLEET's box now holds it), or the server refused for a reason
-// that is about FLEET, not the card (fleetBatchStopCodes). A card-level
-// refusal (card changed or gone, already answered, ...) is reported and the
-// rest continue.
-func fleetBatchJob(items []fleetBatchItem, send func(fleetSayRequest) fleetSendResult, sleep func(time.Duration)) fleetBatchResult {
-	out := fleetBatchResult{Items: items}
+// fleetBatchAll is a batch result that gives every item the same result r:
+// a failure before anything was sent (no client, host moved, no state).
+func fleetBatchAll(items []fleetBatchItem, r fleetSendResult) fleetBatchResult {
+	out := fleetBatchResult{Items: items, Results: make([]fleetSendResult, len(items))}
 	for i, it := range items {
-		if i > 0 {
-			sleep(fleetBatchGap)
-		}
-		r := send(it.Req)
-		out.Results = append(out.Results, r)
-		if fleetBatchStops(r) {
-			break
-		}
+		out.Results[i] = r
+		out.Results[i].CardID = it.Req.CardID
 	}
 	return out
 }
 
-func fleetBatchStops(r fleetSendResult) bool {
-	return r.Moved || r.CheckErr != nil || r.Out.Unclear || r.Out.Status == 401 ||
-		fleetBatchStopCodes[r.Out.Result.Code]
-}
-
-// fleetBatchStopCodes are the /fleet/say refusals that would refuse the next
-// card too: FLEET's pane, FLEET itself, or the send gate.
-var fleetBatchStopCodes = map[string]bool{
-	"not_submitted": true,
-	"dialog":        true,
-	"input_busy":    true,
-	"pane_mode":     true,
-	"no_pane":       true,
-	"busy":          true,
-	"send_failed":   true,
-	"not_live":      true,
-	"ambiguous":     true,
-	"rate_limited":  true,
+// fleetBatchJob checks every item against v, the state read right before
+// the send (fleetSendJob's checks: a gone or changed card is Stale, one
+// answered since is already_answered), and sends the rest in one sayBatch
+// call. Each sent item takes its own result from the answer; when the
+// answer has no per-item results (unclear, 401, 404, a 400) every sent item
+// takes the call's outcome.
+func fleetBatchJob(items []fleetBatchItem, v fleetStateView, sayBatch func([]fleetSayRequest) fleetSayBatchOutcome) fleetBatchResult {
+	out := fleetBatchResult{Items: items, Results: make([]fleetSendResult, len(items))}
+	var reqs []fleetSayRequest
+	var sent []int
+	for i, it := range items {
+		r := &out.Results[i]
+		r.CardID = it.Req.CardID
+		if !fleetCardStillAsked(v, it.Req.CardID, it.Req.CardHash) {
+			r.Stale = true
+			continue
+		}
+		if _, answered := v.Answered[it.Req.CardID]; answered {
+			r.Out = fleetSayOutcome{Status: http.StatusOK, Result: fleetSayResult{Code: "already_answered"}}
+			continue
+		}
+		reqs = append(reqs, it.Req)
+		sent = append(sent, i)
+	}
+	if len(reqs) == 0 {
+		return out
+	}
+	o := sayBatch(reqs)
+	for j, i := range sent {
+		r := &out.Results[i]
+		r.Out = o.fleetSayOutcome
+		if o.Results != nil {
+			r.Out.Result = o.Results[j]
+		}
+	}
+	return out
 }
 
 // fleetBatchReason is a failed batch send's reason in the result toast.
@@ -235,6 +241,8 @@ func fleetBatchReason(r fleetSendResult) string {
 		return "card changed"
 	case r.Moved:
 		return errFleetMoved.Error()
+	case r.Out.Status == http.StatusNotFound:
+		return "FLEET's server is too old for A — update it"
 	}
 	msg, _, _ := fleetSendToast(r.Out)
 	if msg == fleetToastChanged {
@@ -245,8 +253,8 @@ func fleetBatchReason(r fleetSendResult) string {
 
 // applyBatch takes a finished batch job: each answer that reached FLEET locks
 // its card as a single send's does, an unknown result locks its card as
-// unclear, and the toast says "sent N of M" with the first failure. It always
-// asks for a fresh state.
+// unclear until the next state, and the toast says "sent N of M" with the
+// first failure. It always asks for a fresh state.
 func (st *fleetViewState) applyBatch(r fleetBatchResult, now time.Time) (refetch bool) {
 	st.sending = false
 	selID, _ := st.selectedIdentity()
@@ -267,7 +275,10 @@ func (st *fleetViewState) applyBatch(r fleetBatchResult, now time.Time) (refetch
 			continue
 		}
 		if res.Out.Unclear {
-			st.unclear = id
+			if st.unclearBatch == nil {
+				st.unclearBatch = map[string]bool{}
+			}
+			st.unclearBatch[id] = true
 			continue
 		}
 		// The server records an OK and a not_submitted answer before it replies.
@@ -285,9 +296,6 @@ func (st *fleetViewState) applyBatch(r fleetBatchResult, now time.Time) (refetch
 	}
 	if failure != "" {
 		msg += " · " + failure
-	}
-	if left := len(r.Items) - len(r.Results); left > 0 {
-		msg += fmt.Sprintf(" · %d not tried", left)
 	}
 	st.setToast(msg, kind, now)
 	return true

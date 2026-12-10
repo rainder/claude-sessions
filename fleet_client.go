@@ -468,35 +468,87 @@ func (c *fleetClient) AccountEvent(req fleetAccountEventRequest) (string, error)
 	return fleetDisplayText(out.Event), nil
 }
 
+// fleetSayBatchOutcome is one POST /fleet/say/batch: the typing's outcome,
+// read as Say's is, and the per-answer results in request order. On a 2xx
+// whose results are not one per answer, Unclear is set and Results is nil.
+type fleetSayBatchOutcome struct {
+	fleetSayOutcome
+	Results []fleetSayResult
+}
+
+// SayBatch types reqs into FLEET as one message, one answer per line
+// (POST /fleet/say/batch). Each request must be a card option answer: no
+// correction, no Other. A 404 is a server too old for the route.
+func (c *fleetClient) SayBatch(reqs []fleetSayRequest) fleetSayBatchOutcome {
+	type answer struct {
+		Text      string `json:"text"`
+		CardID    string `json:"cardId"`
+		CardHash  string `json:"cardHash"`
+		OptionKey string `json:"optionKey"`
+	}
+	payload := struct {
+		Answers []answer `json:"answers"`
+	}{Answers: make([]answer, len(reqs))}
+	for i, r := range reqs {
+		payload.Answers[i] = answer{Text: r.Text, CardID: r.CardID, CardHash: r.CardHash, OptionKey: r.OptionKey}
+	}
+	o, data := c.postSayData("/fleet/say/batch", payload)
+	out := fleetSayBatchOutcome{fleetSayOutcome: o}
+	if o.Status/100 != 2 || o.Unclear {
+		return out
+	}
+	var body struct {
+		Results []json.RawMessage `json:"results"`
+	}
+	if json.Unmarshal(data, &body) != nil || len(body.Results) != len(reqs) {
+		out.Unclear = true
+		return out
+	}
+	out.Results = make([]fleetSayResult, len(reqs))
+	for i, raw := range body.Results {
+		if !fleetDecodeSayResult(raw, &out.Results[i]) {
+			out.Unclear, out.Results = true, nil
+			return out
+		}
+	}
+	return out
+}
+
 // postSay posts payload to a say endpoint.
 func (c *fleetClient) postSay(path string, payload any) fleetSayOutcome {
+	o, _ := c.postSayData(path, payload)
+	return o
+}
+
+// postSayData is postSay that also returns the body it read.
+func (c *fleetClient) postSayData(path string, payload any) (fleetSayOutcome, []byte) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fleetSayOutcome{Unclear: true}
+		return fleetSayOutcome{Unclear: true}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), fleetSayTimeout)
 	defer cancel()
 	hr, err := c.newRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
-		return fleetSayOutcome{Unclear: true}
+		return fleetSayOutcome{Unclear: true}, nil
 	}
 	resp, err := http.DefaultClient.Do(hr)
 	if err != nil {
-		return fleetSayOutcome{Unclear: true}
+		return fleetSayOutcome{Unclear: true}, nil
 	}
 	defer resp.Body.Close()
 	out := fleetSayOutcome{Status: resp.StatusCode}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, fleetSayBodyMax))
 	if err != nil {
 		out.Unclear = true
-		return out
+		return out, nil
 	}
 	out.Body = fleetBodyText(data)
 	ok := fleetDecodeSayResult(data, &out.Result)
 	if resp.StatusCode/100 == 2 && !ok {
 		out.Unclear = true
 	}
-	return out
+	return out, data
 }
 
 // fleetDecodeSayResult decodes a say answer and reports whether it was a JSON

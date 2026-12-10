@@ -422,11 +422,6 @@ func TestFleetBatchPanelLines(t *testing.T) {
 	})
 }
 
-// fleetFakeClock is a clock whose sleep only moves it.
-type fleetFakeClock struct{ t time.Time }
-
-func (c *fleetFakeClock) sleep(d time.Duration) { c.t = c.t.Add(d) }
-
 func fleetBatchItems(ids ...string) []fleetBatchItem {
 	var out []fleetBatchItem
 	for _, id := range ids {
@@ -440,126 +435,183 @@ func fleetOK(id string) fleetSendResult {
 	return fleetSendResult{CardID: id, Out: fleetSayOutcome{Status: 200, Result: fleetSayResult{OK: true}}}
 }
 
+func fleetBatchABC() fleetStateView {
+	return fleetTestView(fleetBatchCard("a", "needs-you", "yes"), fleetBatchCard("b", "needs-you", "yes"), fleetBatchCard("c", "needs-you", "yes"))
+}
+
+// fleetBatchServer answers a SayBatch with o, giving every request the same
+// per-answer result when per is set, and records each call.
+type fleetBatchServer struct {
+	calls [][]fleetSayRequest
+	o     fleetSayBatchOutcome
+	per   map[string]fleetSayResult // per card id; others OK
+}
+
+func (f *fleetBatchServer) say(reqs []fleetSayRequest) fleetSayBatchOutcome {
+	f.calls = append(f.calls, reqs)
+	o := f.o
+	if o.Status == 0 && !o.Unclear {
+		o = fleetSayBatchOutcome{fleetSayOutcome: fleetSayOutcome{Status: 200, Result: fleetSayResult{OK: true}}}
+		for _, r := range reqs {
+			res, ok := f.per[r.CardID]
+			if !ok {
+				res = fleetSayResult{OK: true}
+			}
+			o.Results = append(o.Results, res)
+		}
+	}
+	return o
+}
+
+func fleetReqIDs(reqs []fleetSayRequest) string {
+	var ids []string
+	for _, r := range reqs {
+		ids = append(ids, r.CardID)
+	}
+	return strings.Join(ids, ",")
+}
+
 func TestFleetBatchJob(t *testing.T) {
 	start := time.Unix(1000, 0)
-
-	t.Run("in order with gaps", func(t *testing.T) {
-		clock := &fleetFakeClock{t: start}
-		var ids []string
-		var at []time.Time
-		res := fleetBatchJob(fleetBatchItems("a", "b", "c"), func(r fleetSayRequest) fleetSendResult {
-			ids, at = append(ids, r.CardID), append(at, clock.t)
-			return fleetOK(r.CardID)
-		}, clock.sleep)
-		if strings.Join(ids, ",") != "a,b,c" || len(res.Results) != 3 {
-			t.Fatalf("sent %v, %d results", ids, len(res.Results))
-		}
-		if !at[0].Equal(start) {
-			t.Fatalf("first send waited %v", at[0].Sub(start))
-		}
-		// The server refuses a card answer inside fleetSayGap.
-		if fleetBatchGap <= fleetSayGap {
-			t.Fatalf("fleetBatchGap %v must exceed fleetSayGap %v", fleetBatchGap, fleetSayGap)
-		}
-		for i := 1; i < len(at); i++ {
-			if gap := at[i].Sub(at[i-1]); gap < fleetBatchGap {
-				t.Fatalf("gap %d = %v", i, gap)
-			}
-		}
-	})
-
-	t.Run("stale card is reported, the rest continue", func(t *testing.T) {
-		clock := &fleetFakeClock{t: start}
-		res := fleetBatchJob(fleetBatchItems("a", "b", "c"), func(r fleetSayRequest) fleetSendResult {
-			if r.CardID == "b" {
-				return fleetSendResult{CardID: "b", Stale: true}
-			}
-			return fleetOK(r.CardID)
-		}, clock.sleep)
-		if len(res.Results) != 3 {
-			t.Fatalf("%d results", len(res.Results))
-		}
-		st := fleetTestState(fleetTestView(fleetBatchCard("a", "needs-you", "yes"), fleetBatchCard("b", "needs-you", "yes"), fleetBatchCard("c", "needs-you", "yes")), start)
+	apply := func(res fleetBatchResult) *fleetViewState {
+		st := fleetTestState(fleetBatchABC(), start)
 		st.sending = true
 		if !st.applyBatch(res, start) {
 			t.Fatal("no refetch")
 		}
-		if st.sending || st.toast != "sent 2 of 3 · DR-b: card changed" || st.toastKind != fleetToastWarn {
-			t.Fatalf("sending = %v toast = %q kind = %v", st.sending, st.toast, st.toastKind)
+		if st.sending {
+			t.Fatal("still sending")
 		}
-		if !st.batchSent["a"] || st.batchSent["b"] || !st.batchSent["c"] {
+		return st
+	}
+
+	t.Run("one call carries every answer", func(t *testing.T) {
+		srv := &fleetBatchServer{}
+		res := fleetBatchJob(fleetBatchItems("a", "b", "c"), fleetBatchABC(), srv.say)
+		if len(srv.calls) != 1 || fleetReqIDs(srv.calls[0]) != "a,b,c" || len(res.Results) != 3 {
+			t.Fatalf("calls %+v, %d results", srv.calls, len(res.Results))
+		}
+		st := apply(res)
+		if st.toast != "sent 3 of 3" || st.toastKind != fleetToastInfo || len(st.batchSent) != 3 {
+			t.Fatalf("toast = %q batchSent = %v", st.toast, st.batchSent)
+		}
+	})
+
+	t.Run("changed and answered cards stay out of the message", func(t *testing.T) {
+		v := fleetBatchABC()
+		v.CardHashes["b"] = "moved"
+		v.Answered["c"] = fleetAnswerWith(fleetAttemptSent)
+		srv := &fleetBatchServer{}
+		res := fleetBatchJob(fleetBatchItems("a", "b", "c"), v, srv.say)
+		if len(srv.calls) != 1 || fleetReqIDs(srv.calls[0]) != "a" {
+			t.Fatalf("calls %+v", srv.calls)
+		}
+		if !res.Results[1].Stale || res.Results[2].Out.Result.Code != "already_answered" {
+			t.Fatalf("results %+v", res.Results)
+		}
+		st := apply(res)
+		if st.toast != "sent 1 of 3 · DR-b: card changed" || st.toastKind != fleetToastWarn {
+			t.Fatalf("toast = %q", st.toast)
+		}
+		if !st.batchSent["a"] || st.batchSent["b"] || st.batchSent["c"] {
 			t.Fatalf("batchSent = %v", st.batchSent)
 		}
 	})
 
-	stops := []struct {
+	t.Run("nothing left to send makes no call", func(t *testing.T) {
+		srv := &fleetBatchServer{}
+		res := fleetBatchJob(fleetBatchItems("a"), fleetTestView(), srv.say)
+		if len(srv.calls) != 0 || !res.Results[0].Stale {
+			t.Fatalf("calls %d results %+v", len(srv.calls), res.Results)
+		}
+	})
+
+	t.Run("a card refused by the server, the rest sent", func(t *testing.T) {
+		for _, code := range []string{"already_answered", "card_gone", "card_changed"} {
+			srv := &fleetBatchServer{per: map[string]fleetSayResult{"b": {Code: code}}}
+			st := apply(fleetBatchJob(fleetBatchItems("a", "b", "c"), fleetBatchABC(), srv.say))
+			if !strings.HasPrefix(st.toast, "sent 2 of 3 · DR-b: ") {
+				t.Fatalf("%s: toast = %q", code, st.toast)
+			}
+			if !st.batchSent["a"] || st.batchSent["b"] || !st.batchSent["c"] {
+				t.Fatalf("%s: batchSent = %v", code, st.batchSent)
+			}
+		}
+	})
+
+	t.Run("not submitted locks every typed card", func(t *testing.T) {
+		ns := fleetSayResult{Code: "not_submitted"}
+		srv := &fleetBatchServer{per: map[string]fleetSayResult{"a": ns, "b": ns, "c": ns}}
+		st := apply(fleetBatchJob(fleetBatchItems("a", "b", "c"), fleetBatchABC(), srv.say))
+		if st.toast != "sent 0 of 3 · DR-a: typed but not submitted — check FLEET's pane" || len(st.batchSent) != 3 {
+			t.Fatalf("toast = %q batchSent = %v", st.toast, st.batchSent)
+		}
+	})
+
+	t.Run("FLEET refusal locks nothing", func(t *testing.T) {
+		busy := fleetSayResult{Code: "busy", Error: "FLEET is busy."}
+		srv := &fleetBatchServer{per: map[string]fleetSayResult{"a": busy, "b": busy, "c": busy}}
+		st := apply(fleetBatchJob(fleetBatchItems("a", "b", "c"), fleetBatchABC(), srv.say))
+		if st.toast != "sent 0 of 3 · DR-a: FLEET is busy." || len(st.batchSent) != 0 || len(st.unclearBatch) != 0 {
+			t.Fatalf("toast = %q batchSent = %v", st.toast, st.batchSent)
+		}
+	})
+
+	whole := []struct {
 		name  string
-		res   fleetSendResult
+		o     fleetSayBatchOutcome
 		toast string
 	}{
-		{"host moved", fleetSendResult{CardID: "b", Moved: true}, "sent 1 of 3 · DR-b: " + errFleetMoved.Error() + " · 1 not tried"},
-		{"re-check failed", fleetSendResult{CardID: "b", CheckErr: errors.New("down")}, "sent 1 of 3 · DR-b: could not re-check the card" + " · 1 not tried"},
-		{"unclear", fleetSendResult{CardID: "b", Out: fleetSayOutcome{Unclear: true}}, "sent 1 of 3 · DR-b: " + fleetToastUnclear + " · 1 not tried"},
-		{"token rejected", fleetSendResult{CardID: "b", Out: fleetSayOutcome{Status: 401}}, "sent 1 of 3 · DR-b: " + fleetToastTokenBad + " · 1 not tried"},
-		{"not submitted", fleetSendResult{CardID: "b", Out: fleetSayOutcome{Status: 200, Result: fleetSayResult{Code: "not_submitted"}}},
-			"sent 1 of 3 · DR-b: typed but not submitted — check FLEET's pane · 1 not tried"},
+		{"unclear", fleetSayBatchOutcome{fleetSayOutcome: fleetSayOutcome{Unclear: true}}, "sent 0 of 3 · DR-a: " + fleetToastUnclear},
+		{"token rejected", fleetSayBatchOutcome{fleetSayOutcome: fleetSayOutcome{Status: 401}}, "sent 0 of 3 · DR-a: " + fleetToastTokenBad},
+		{"old server", fleetSayBatchOutcome{fleetSayOutcome: fleetSayOutcome{Status: 404, Body: "404 page not found"}}, "sent 0 of 3 · DR-a: FLEET's server is too old for A — update it"},
+		{"bad request", fleetSayBatchOutcome{fleetSayOutcome: fleetSayOutcome{Status: 400, Body: "bad answers"}}, "sent 0 of 3 · DR-a: bad answers"},
 	}
-	for _, code := range []string{"dialog", "input_busy", "pane_mode", "no_pane", "busy", "send_failed", "not_live", "ambiguous", "rate_limited"} {
-		stops = append(stops, struct {
-			name  string
-			res   fleetSendResult
-			toast string
-		}{"code " + code, fleetSendResult{CardID: "b", Out: fleetSayOutcome{Status: 200, Result: fleetSayResult{Code: code, Error: "refused"}}},
-			"sent 1 of 3 · DR-b: refused · 1 not tried"})
-	}
-	for _, tc := range stops {
-		t.Run(tc.name+" stops the batch", func(t *testing.T) {
-			clock := &fleetFakeClock{t: start}
-			var ids []string
-			res := fleetBatchJob(fleetBatchItems("a", "b", "c"), func(r fleetSayRequest) fleetSendResult {
-				ids = append(ids, r.CardID)
-				if r.CardID == "b" {
-					return tc.res
-				}
-				return fleetOK(r.CardID)
-			}, clock.sleep)
-			if strings.Join(ids, ",") != "a,b" || len(res.Results) != 2 {
-				t.Fatalf("sent %v", ids)
+	for _, tc := range whole {
+		t.Run(tc.name+" reaches every card", func(t *testing.T) {
+			srv := &fleetBatchServer{o: tc.o}
+			st := apply(fleetBatchJob(fleetBatchItems("a", "b", "c"), fleetBatchABC(), srv.say))
+			if st.toast != tc.toast || len(st.batchSent) != 0 {
+				t.Fatalf("toast = %q, want %q; batchSent = %v", st.toast, tc.toast, st.batchSent)
 			}
-			st := fleetTestState(fleetTestView(fleetBatchCard("a", "needs-you", "yes"), fleetBatchCard("b", "needs-you", "yes"), fleetBatchCard("c", "needs-you", "yes")), start)
-			st.sending = true
-			st.applyBatch(res, start)
-			if st.toast != tc.toast {
-				t.Fatalf("toast = %q, want %q", st.toast, tc.toast)
-			}
-			if !st.batchSent["a"] || st.batchSent["c"] {
-				t.Fatalf("batchSent = %v", st.batchSent)
-			}
-			// not_submitted was recorded by the server; unclear may have been.
-			switch tc.name {
-			case "not submitted":
-				if !st.batchSent["b"] {
-					t.Fatal("not_submitted card not locked")
-				}
-			case "unclear":
-				if st.unclear != "b" || st.batchSent["b"] {
-					t.Fatalf("unclear = %q batchSent = %v", st.unclear, st.batchSent)
-				}
-			default:
-				if st.batchSent["b"] || st.unclear != "" {
-					t.Fatalf("b locked: unclear = %q batchSent = %v", st.unclear, st.batchSent)
-				}
+			if want := tc.name == "unclear"; want != (len(st.unclearBatch) == 3) {
+				t.Fatalf("unclearBatch = %v", st.unclearBatch)
 			}
 		})
 	}
 
-	t.Run("all sent", func(t *testing.T) {
-		st := fleetTestState(fleetTestView(fleetBatchCard("a", "needs-you", "yes"), fleetBatchCard("b", "needs-you", "yes")), start)
-		st.applyBatch(fleetBatchResult{Items: fleetBatchItems("a", "b"), Results: []fleetSendResult{fleetOK("a"), fleetOK("b")}}, start)
-		if st.toast != "sent 2 of 2" || st.toastKind != fleetToastInfo {
-			t.Fatalf("toast = %q kind = %v", st.toast, st.toastKind)
+	t.Run("failure before the send", func(t *testing.T) {
+		for _, r := range []fleetSendResult{{Moved: true}, {CheckErr: errors.New("down")}} {
+			res := fleetBatchAll(fleetBatchItems("a", "b"), r)
+			if len(res.Results) != 2 || res.Results[1].CardID != "b" {
+				t.Fatalf("results %+v", res.Results)
+			}
+			st := apply(res)
+			if !strings.HasPrefix(st.toast, "sent 0 of 2 · DR-a: ") || len(st.batchSent) != 0 {
+				t.Fatalf("toast = %q", st.toast)
+			}
 		}
 	})
+}
+
+// An unclear batch locks each of its cards like an unclear single send,
+// until the next state decides.
+func TestFleetBatchUnclearLocksUntilState(t *testing.T) {
+	now := time.Unix(1000, 0)
+	v := fleetBatchABC()
+	st := fleetTestState(v, now)
+	srv := &fleetBatchServer{o: fleetSayBatchOutcome{fleetSayOutcome: fleetSayOutcome{Unclear: true}}}
+	st.applyBatch(fleetBatchJob(fleetBatchItems("a", "b"), v, srv.say), now)
+	for _, id := range []string{"a", "b"} {
+		it := &st.items[fleetItemIndex(st.items, id)]
+		if msg, _, blocked := st.pickRefusal(it); !blocked || !strings.HasPrefix(msg, "delivery not confirmed") {
+			t.Fatalf("%s: blocked = %v msg = %q", id, blocked, msg)
+		}
+	}
+	st.applyState(v, nil, now)
+	if len(st.unclearBatch) != 0 {
+		t.Fatalf("unclearBatch = %v after a state", st.unclearBatch)
+	}
 }
 
 func TestFleetBatchSentLocks(t *testing.T) {
@@ -659,17 +711,19 @@ func TestFleetLoopRunsBatch(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	v := fleetBatchView()
 	states := make(chan fleetStateView, 1)
-	var slept []time.Duration
-	var sent []fleetSayRequest
+	var calls [][]fleetBatchItem
 	l := &fleetLoop{
 		st:       fleetTestState(v, now),
 		interval: time.Hour,
 		state:    func() (fleetStateView, error) { return <-states, nil },
-		send: func(r fleetSayRequest) fleetSendResult {
-			sent = append(sent, r)
-			return fleetOK(r.CardID)
+		sendBatch: func(items []fleetBatchItem) fleetBatchResult {
+			calls = append(calls, items)
+			res := fleetBatchResult{Items: items}
+			for _, it := range items {
+				res.Results = append(res.Results, fleetOK(it.Req.CardID))
+			}
+			return res
 		},
-		sleep: func(d time.Duration) { slept = append(slept, d) },
 	}
 	defer l.closeAll()
 	l.st.handleKey("A", false, now)
@@ -685,8 +739,8 @@ func TestFleetLoopRunsBatch(t *testing.T) {
 	if l.st.sending || l.st.toast != "sent 2 of 2" {
 		t.Fatalf("sending = %v toast = %q", l.st.sending, l.st.toast)
 	}
-	if len(sent) != 2 || sent[0].CardID != "b" || sent[1].CardID != "a" || len(slept) != 1 || slept[0] != fleetBatchGap {
-		t.Fatalf("sent %+v slept %v", sent, slept)
+	if len(calls) != 1 || len(calls[0]) != 2 || calls[0][0].Req.CardID != "b" || calls[0][1].Req.CardID != "a" {
+		t.Fatalf("calls %+v", calls)
 	}
 	if len(l.batches) != 0 || len(l.states) != 1 {
 		t.Fatalf("batches = %d states = %d, want the job reaped and a refetch", len(l.batches), len(l.states))
@@ -698,28 +752,6 @@ func TestFleetLoopRunsBatch(t *testing.T) {
 	l.reap(now)
 	if len(l.st.batchSent) != 0 {
 		t.Fatalf("batchSent = %v after the refetch", l.st.batchSent)
-	}
-}
-
-func TestFleetBatchCardLevelRefusalsContinue(t *testing.T) {
-	clock := &fleetFakeClock{t: time.Unix(1000, 0)}
-	for _, code := range []string{"already_answered", "card_gone", "card_changed", "double_tap", "bad_text"} {
-		var ids []string
-		res := fleetBatchJob(fleetBatchItems("a", "b", "c"), func(r fleetSayRequest) fleetSendResult {
-			ids = append(ids, r.CardID)
-			if r.CardID == "b" {
-				return fleetSendResult{CardID: "b", Out: fleetSayOutcome{Status: 200, Result: fleetSayResult{Code: code}}}
-			}
-			return fleetOK(r.CardID)
-		}, clock.sleep)
-		if strings.Join(ids, ",") != "a,b,c" || len(res.Results) != 3 {
-			t.Fatalf("%s: sent %v", code, ids)
-		}
-		st := fleetTestState(fleetTestView(), clock.t)
-		st.applyBatch(res, clock.t)
-		if strings.Contains(st.toast, "not tried") || !strings.HasPrefix(st.toast, "sent 2 of 3 · DR-b: ") {
-			t.Fatalf("%s: toast = %q", code, st.toast)
-		}
 	}
 }
 
@@ -779,5 +811,20 @@ func TestFleetPickHintsNeedALiveLoadedFleet(t *testing.T) {
 		if st.leanPickable() || st.batchPickable() {
 			t.Errorf("%s: leanPickable = %v batchPickable = %v", name, st.leanPickable(), st.batchPickable())
 		}
+	}
+}
+
+// A batch holds at most fleetSayBatchMax cards; the rest are listed as
+// skipped, for the next A.
+func TestFleetLeanBatchCap(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var cards []fleetCardView
+	for i := 0; i < fleetSayBatchMax+2; i++ {
+		cards = append(cards, fleetBatchCard(fmt.Sprintf("c%02d", i), "needs-you", "yes"))
+	}
+	st := fleetTestState(fleetTestView(cards...), now)
+	items, skipped := st.leanBatch()
+	if len(items) != fleetSayBatchMax || len(skipped) != 2 || !strings.HasPrefix(skipped[0].Reason, "over the batch limit") {
+		t.Fatalf("%d items, skipped %+v", len(items), skipped)
 	}
 }

@@ -39,7 +39,7 @@ const (
 	fleetCmdRender             // redraw
 	fleetCmdClose              // back to the session list
 	fleetCmdSend               // start fleetSendJob with st.send
-	fleetCmdSendBatch          // start fleetBatchJob with st.batchSend
+	fleetCmdSendBatch          // start the A job (fleetBatchVia) with st.batchSend
 	fleetCmdDismiss            // dismiss st.dismissID
 	fleetCmdAttach             // attach to st.attach, then refetch
 	fleetCmdRawText            // show the selected card's raw text (fleetRawLines)
@@ -121,6 +121,7 @@ type fleetViewState struct {
 	justSent      string               // card id our own answer reached; locked until a state shows it answered or gone
 	batchSent     map[string]bool      // card ids an A batch's answers reached; each locked as justSent is
 	unclear       string               // card id whose send result is unknown; locked until the next applied state
+	unclearBatch  map[string]bool      // card ids of an A batch whose result is unknown; as unclear
 	drawn         fleetDrawnCard       // renderFleetView keeps it; R waits fleetLeanPickDelay on it
 	help          *fleetHelpMode       // the open key help (?, fleet_tui_help.go); nil when closed
 	clarifyDrafts map[string]string    // Clarify input kept by Esc, by card id; memory only
@@ -416,7 +417,7 @@ func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time)
 	st.hit = fleetHitMap{}
 	// A send whose result was unclear may or may not have reached FLEET:
 	// this state decides, whatever it shows.
-	st.unclear = ""
+	st.unclear, st.unclearBatch = "", nil
 	old := st.items
 	oldSel := st.sel
 	// The ship's body (no card, or only SENT ones and the list not opened),
@@ -529,6 +530,12 @@ func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time)
 			delete(st.batchSent, id)
 		}
 	}
+}
+
+// isUnclear reports whether our last send to card id (single or A batch)
+// has an unknown result that no state has decided yet.
+func (st *fleetViewState) isUnclear(id string) bool {
+	return id != "" && (id == st.unclear || st.unclearBatch[id])
 }
 
 // sentLocked reports whether our own answer to card id reached FLEET (a single
@@ -774,7 +781,7 @@ func (st *fleetViewState) pickRefusal(it *fleetItem) (msg string, kind fleetToas
 		// refetch lands; a panel now would be a second answer.
 		return "sent — waiting for FLEET", fleetToastInfo, true
 	}
-	if it.Card.ID == st.unclear {
+	if st.isUnclear(it.Card.ID) {
 		// The last send may have landed; the refetch it asked for decides.
 		return "delivery not confirmed — checking the card first", fleetToastWarn, true
 	}
