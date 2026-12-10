@@ -386,7 +386,7 @@ func TestFleetTicketKeyRefusesBadTicket(t *testing.T) {
 		if cmd := st.handleKey("T", false, now); cmd != fleetCmdNone {
 			t.Fatalf("T on %q = %v", raw, cmd)
 		}
-		want := "no ticket on this card"
+		want := "ticket is not a plain id"
 		if strings.TrimSpace(raw) == "" {
 			want = ""
 		}

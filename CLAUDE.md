@@ -382,6 +382,9 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `T` (list screen, not in a paste) opens the `i` info box with only the
   ticket section (`showTicketDialog`); the card's raw ticket must match
   `fleetTicketIDRe` before it reaches `cu` (empty = nothing, else a toast).
+  The box's summary runs in the info dialog's `asyncSection` goroutine on
+  the TUI's host (the one network call outside a `fleetJob`; FLEET's loop
+  is blocked while it is open).
   `?` (list or ship screen)
   opens the key help (fleet_tui_help.go), which swallows every other key.
   The key help row offers `c`/`x` only through `canCorrect`/`canDismiss`,

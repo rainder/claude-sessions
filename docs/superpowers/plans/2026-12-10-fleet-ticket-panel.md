@@ -19,7 +19,7 @@
 
 ## Review Focus
 
-- **Card ticket `-x` or with escapes**: no fetch, toast `no ticket on this card` — test `TestFleetTicketKeyRefusesBadTicket`.
+- **Card ticket `-x` or with escapes**: no fetch, toast `ticket is not a plain id` — test `TestFleetTicketKeyRefusesBadTicket`.
 - **Session list `i` unchanged** (conversation section still drawn) — existing `info_dialog_test.go` stays green.
 - **`T` while a panel/chat/Clarify/help is open**: routed to that view, no box — test `TestFleetTicketKeyUnderPanels`.
 
@@ -44,7 +44,7 @@
 ```go
 func TestRenderInfoDialogTicketOnly(t *testing.T)        // renderInfoDialog(hdr, ticketSec, nil, 80, 24) contains "ticket:" and not "conversation"
 func TestFleetTicketKeyOpens(t *testing.T)               // card rawTicket "FR-84": handleKey("T") == fleetCmdTicket
-func TestFleetTicketKeyRefusesBadTicket(t *testing.T)    // rawTicket "", "-x", "DR-\x1b[0m1", "dr-1": fleetCmdNone; non-empty ones set toast "no ticket on this card"
+func TestFleetTicketKeyRefusesBadTicket(t *testing.T)    // rawTicket "", "-x", "DR-\x1b[0m1", "dr-1": fleetCmdNone; non-empty ones set toast "ticket is not a plain id"
 func TestFleetTicketKeyUnderPanels(t *testing.T)         // help / clarify / chat open: "T" never returns fleetCmdTicket
 func TestFleetTicketKeyShipAndPaste(t *testing.T)        // ship screen or inBatch: fleetCmdNone
 func TestFleetLowercaseTStillRaw(t *testing.T)           // "t" == fleetCmdRawText

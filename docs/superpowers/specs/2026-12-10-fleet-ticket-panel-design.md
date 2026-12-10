@@ -33,7 +33,7 @@ without leaving FLEET.
 - `T` on the FLEET list screen (not the ship screen, not in a paste) with a
   selected card whose raw ticket passes `^[A-Z][A-Z0-9]*-[0-9]{1,9}$` opens
   the box; otherwise nothing (a card with a bad ticket toasts
-  `no ticket on this card`). Lowercase `t` stays the raw card text.
+  `ticket is not a plain id`). Lowercase `t` stays the raw card text.
 - The modal is the info dialog's own loop, refactored so the conversation
   section is optional: header lines (ticket id, card title through
   `fleetDisplayText`), one divider, the `ticket` section from

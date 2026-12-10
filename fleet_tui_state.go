@@ -781,7 +781,7 @@ func (st *fleetViewState) openTicket(inBatch bool, now time.Time) fleetCmd {
 	}
 	if fleetCardTicketID(it.Card) == "" {
 		if strings.TrimSpace(it.Card.rawTicket) != "" {
-			st.setToast("no ticket on this card", fleetToastWarn, now)
+			st.setToast("ticket is not a plain id", fleetToastWarn, now)
 		}
 		return fleetCmdNone
 	}
