@@ -798,8 +798,8 @@ func fleetCardTicketIDs(c fleetCardView) []string {
 }
 
 // openTicket is T on the card list: the selected card's ticket summary box,
-// after a picker when the card names several tickets. Not in a paste or on the ship screen (no card there). A card with no
-// ticket id toasts why.
+// after a picker when the card names several tickets. Not in a paste or on
+// the ship screen (no card there). A card with no ticket id toasts why.
 func (st *fleetViewState) openTicket(inBatch bool, now time.Time) fleetCmd {
 	it := st.selected()
 	if inBatch || st.shipOn() || it == nil {
