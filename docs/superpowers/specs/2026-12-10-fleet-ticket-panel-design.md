@@ -1,80 +1,44 @@
-# FLEET ticket panel (`T` on a card) — design
+# FLEET ticket box (`T` on a card) — design
 
-Approved by Andy, 2026-12-10.
+Approved by Andy, 2026-12-10. Revised the same day (Andy chose A): reuse the
+session list's `i` info dialog instead of a new server endpoint.
 
 ## Intent
 
 On a FLEET card in the TUI, one key shows what the card's ticket is about,
-without leaving FLEET: a short AI summary on top, the ticket text below.
+without leaving FLEET.
 
 ## Goals / non-goals
 
-- Goal: read a card's ticket in a few seconds, from the Mac or the workstation.
-- Non-goals: the web page, comments, changing a ticket, opening `cu`'s own
-  full-screen browser.
-- Anti-goal: a request that makes the server fetch or summarize an arbitrary
-  ticket id, or ticket text reaching logs.
+- Goal: `T` on a card opens the same ticket summary box the session list's
+  `i` shows, with only the ticket section.
+- Non-goals: the web page, a server endpoint, the full description under the
+  summary, changing a ticket, scrolling.
+- Anti-goal: a card's ticket string reaching `cu`'s argv unchecked (a value
+  starting with `-` would be read as a flag).
 
 ## Approaches considered
 
-- **A. Panel fed by `cu fetch`** — instant, plain text, no summary.
-- **B. A + summary** — Andy picked this, with the summary made by
-  claude-sessions itself, not by a `cu` change (`cu`'s summary is in-memory
-  in its browser only, and `cu fetch` has none).
-- **C. Hand the screen to `cu`'s browser** (suspend or tmux popup) — needs
-  a `cu` flag, `cu` + token where the TUI runs, tmux for a popup; leaves
-  FLEET's screen. Dropped.
+- **Server endpoint + new summary store** (first approved plan) — dropped:
+  it duplicated `fetchTicketSummaryCached` (info_ticket.go), which already
+  runs `cu fetch --with-comments` + the configured claude/codex summarizer,
+  caches for 1 h, and falls back to raw text when summarizing fails.
+- **Hand the screen to `cu`'s browser** — dropped earlier (needs a `cu` flag,
+  leaves FLEET).
+- **A. Reuse the info dialog (picked)** — one key, a ticket-only variant of
+  the existing modal; runs where the TUI runs, like `i` today.
 
 ## Design
 
-### Server: `GET /fleet/ticket?card=<cardId>`
-
-- FLEET auth (bearer or `cs_fleet` cookie), like the other `/fleet/*` reads.
-- Resolves the card from a fresh state.json; the ticket comes from the
-  card, never from the request. No card = 404 `no_card`; card without a
-  ticket = 404 `no_ticket`; ticket not matching the id pattern
-  (`^[A-Z][A-Z0-9]*-[0-9]{1,9}$` or a raw ClickUp id `^[a-z0-9]{6,16}$`) =
-  400 `bad_ticket`.
-- Runs `<cu> fetch <id>` (cu path from `clarifyCuPath`, so the workstation
-  goes through `cu-with-token`), exec'd without a shell, 20 s timeout,
-  output capped (e.g. 256 KiB). Failure = 200 envelope with a fixed
-  `fetchError` code (`timeout`, `not_found`, `failed`), never stderr text.
-- Response: `{ticket, text, fetchedAt, summary, summaryState}` where
-  `summaryState` is `pending`, `ready` or `failed` (+ fixed `summaryReason`).
-
-### Summary
-
-- Runs on the server with Clarify's runner pieces: `clarifyClaudeBin`,
-  `clarifyProviderEnv`, `--setting-sources ""`, no tools (`--tools ""`),
-  model `sonnet`, the fetched text on stdin, never resuming any session.
-- Prompt: 3–5 plain lines: what the ticket is about, what it asks for,
-  where it stands.
-- Cache keyed by (ticket id, the `Updated:` line of the fetched text):
-  memory plus a small file in the state dir (temp-then-rename), so a reopen
-  is instant and an edited ticket is summarized again. Single-flight per
-  key; a failure is not cached (the next open retries).
-- Started in the background on the first request; the request answers
-  `pending` at once.
-
-### TUI
-
-- `T` on a selected card (list screen, not in a paste, not the ship
-  screen, card has a ticket) opens the ticket panel. Lowercase `t` stays
-  raw card text.
-- Panel like the key help: header with ticket id, summary block (or
-  "summarizing…" / the failure reason), then the `cu fetch` text. Scrolls
-  with arrows, PgUp/PgDn, mouse wheel; Esc, `q` or `T` closes.
-- Network in `fleetJob`s only, pinned to the card's `Source`; re-asks
-  every 2 s while `pending`. Every drawn string goes through
-  `fleetDisplayText`.
-- Key help lists `T`.
-
-### Logs
-
-Counts and codes only (fetch ok/fail code, summary ok/fail code, cache
-hit) — never ticket ids' text, titles, descriptions or stderr.
-
-## Left to the builder
-
-File split, the exact panel layout, the cache file format, test rigs (stub
-the `cu` exec and the claude exec; never call real `cu`/`claude` in tests).
+- `T` on the FLEET list screen (not the ship screen, not in a paste) with a
+  selected card whose raw ticket passes `^[A-Z][A-Z0-9]*-[0-9]{1,9}$` opens
+  the box; otherwise nothing (a card with a bad ticket toasts
+  `no ticket on this card`). Lowercase `t` stays the raw card text.
+- The modal is the info dialog's own loop, refactored so the conversation
+  section is optional: header lines (ticket id, card title through
+  `fleetDisplayText`), one divider, the `ticket` section from
+  `fetchTicketSummaryCached`. Close keys are the info dialog's
+  (`resumePromptsClose`).
+- The FLEET loop runs it the way it runs the raw view (`fleetCmdRawText`):
+  synchronously, then `screen.Invalidate()` and drop the rest of the batch.
+- Key help lists `T`. CLAUDE.md FLEET section gets one line.
