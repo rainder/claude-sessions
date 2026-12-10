@@ -272,3 +272,23 @@ func TestRenderTicketPicker(t *testing.T) {
 		}
 	}
 }
+
+// The ticket box shows the id once: the title carries it when it starts
+// with it, else a bold id line sits above the title.
+func TestTicketDialogHeader(t *testing.T) {
+	for _, tc := range []struct {
+		id, title string
+		want      []string
+	}{
+		{"DR-9213", "DR-9213: re-read on dev", []string{"DR-9213: re-read on dev"}},
+		{"DR-9213", "DR-9213", []string{"DR-9213"}},
+		{"FR-156", "DR-9213: re-read on dev", []string{bold("FR-156"), "DR-9213: re-read on dev"}},
+		{"DR-92", "DR-9213: re-read", []string{bold("DR-92"), "DR-9213: re-read"}},
+		{"DR-1", "", []string{bold("DR-1")}},
+	} {
+		got := ticketDialogHeader(tc.id, tc.title)
+		if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+			t.Fatalf("%q %q: %q, want %q", tc.id, tc.title, got, tc.want)
+		}
+	}
+}

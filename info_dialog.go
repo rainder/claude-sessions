@@ -190,19 +190,30 @@ func showInfoDialog(s Session, wakes []wakeFD) {
 	runInfoDialog(header, ticketSec, convoSec, wakes)
 }
 
-// showTicketDialog opens the info modal with only a ticket section: header
-// ticketID and title (title omitted when empty), then the summary
-// fetchTicketSummaryCached gives for ticketID. FLEET's T opens it; the
-// caller checks ticketID and sanitizes title.
+// showTicketDialog opens the info modal with only a ticket section: the
+// header (ticketDialogHeader), then the summary fetchTicketSummaryCached
+// gives for ticketID. FLEET's T opens it; the caller checks ticketID and
+// sanitizes title.
 func showTicketDialog(ticketID, title string, wakes []wakeFD) {
-	header := []string{bold(ticketID)}
-	if title != "" {
-		header = append(header, title)
-	}
 	ticketSec := startAsyncSection("ticket", func(ctx context.Context) (PreviewResult, error) {
-		return fetchTicketSummaryCached(ctx, ticketID)
+		r, err := fetchTicketSummaryCached(ctx, ticketID)
+		r.Label = "" // the header already names the ticket
+		return r, err
 	})
-	runInfoDialog(header, ticketSec, nil, wakes)
+	runInfoDialog(ticketDialogHeader(ticketID, title), ticketSec, nil, wakes)
+}
+
+// ticketDialogHeader names the ticket once: the title alone when it starts
+// with ticketID ("DR-9213: ..."), else a bold id line above the title (a
+// picked ticket the title does not lead with). An empty title is left out.
+func ticketDialogHeader(ticketID, title string) []string {
+	if rest, ok := strings.CutPrefix(title, ticketID); ok && (rest == "" || rest[0] < '0' || rest[0] > '9') {
+		return []string{title}
+	}
+	if title == "" {
+		return []string{bold(ticketID)}
+	}
+	return []string{bold(ticketID), title}
 }
 
 // runInfoDialog draws the info modal until a close key, then closes both
