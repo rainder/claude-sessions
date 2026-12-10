@@ -726,6 +726,14 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
 .cl-foot { flex: none; margin: 0; font-size: 11.5px; color: var(--muted); text-align: center; }
 .opt.clarify-btn { background: transparent; border-style: dashed; }
 .opt.clarify-btn .k { background: transparent; border-color: var(--magenta); color: var(--magenta); }
+/* Ticket sheet: the server's summary of one of the card's tickets, plain
+   text; a chip per ticket when the card names several. */
+.opt.ticket-btn { background: transparent; border-style: dashed; }
+.opt.ticket-btn .k { background: transparent; border-color: var(--accent); color: var(--accent); }
+.tk-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.tk-chips[hidden] { display: none; }
+.tk-body { max-height: 50vh; overflow-y: auto; overscroll-behavior: contain; margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--surface2); font-size: 14.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tk-body.dim { color: var(--muted); }
 @media (max-width: 760px) {
   dialog.sheet { width: 100%; max-width: 100%; margin: auto 0 0; border-radius: 18px 18px 0 0; max-height: calc(100% - max(32px, env(safe-area-inset-top, 0px) + 12px)); }
   .sheet-in { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
@@ -1135,6 +1143,18 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     </div>
     <button class="btn" id="clarify-draft" type="button" hidden>Draft for FLEET</button>
     <p class="cl-foot">fork of FLEET · read-only · FLEET does not see this</p>
+  </div>
+</dialog>
+
+<dialog class="sheet ticket" id="ticket-sheet" aria-labelledby="ticket-title" tabindex="-1">
+  <div class="sheet-in">
+    <p class="kicker">Ticket</p>
+    <h2 id="ticket-title"></h2>
+    <div class="tk-chips" id="ticket-chips" role="group" aria-label="Tickets on this card" hidden></div>
+    <div class="tk-body" id="ticket-body" aria-live="polite"></div>
+    <div class="sheet-actions">
+      <button class="btn" id="ticket-close" type="button">Close</button>
+    </div>
   </div>
 </dialog>
 
@@ -2101,7 +2121,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // press the button that gets the focus in it. On the confirm sheet,
   // Enter and Space do nothing until the confirm button is armed, except
   // on Cancel and on a real link.
-  for (const id of ["sheet", "start-sheet", "acct-sheet", "clarify-sheet"]) $(id).addEventListener("keydown", e => {
+  for (const id of ["sheet", "start-sheet", "acct-sheet", "clarify-sheet", "ticket-sheet"]) $(id).addEventListener("keydown", e => {
     if (e.repeat) { e.preventDefault(); e.stopPropagation(); return; }
     if (id !== "sheet" || sheet.armed || (e.key !== "Enter" && e.key !== " ")) return;
     const t = e.target;
@@ -2540,6 +2560,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     box.append(other);
     const cl = clarifyBtn(c);
     if (cl) box.append(cl);
+    const tb = ticketBtn(c);
+    if (tb) box.append(tb);
     // Dismiss card: a fixed Other answer that tells FLEET to drop the card,
     // after the confirm sheet. Only where otherCard would take the line.
     if (id && opts.length && hashOf(c)) {
@@ -4123,6 +4145,190 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     clarify.openerKey = ""; clarify.openerIdx = -1;
   });
   $("clarify-sheet").addEventListener("click", e => { if (e.target === $("clarify-sheet")) closeClarify(); });
+
+  // ---- ticket ------------------------------------------------------------
+  // The Ticket button shows the server's summary of one of the card's
+  // tickets (fleet_ticket_page.go), the TUI's T. The server runs cu and the
+  // summarizer in the background: a read answers pending until the summary
+  // lands, so the open sheet reads again every TICKET_POLL ms; closing the
+  // sheet stops it, and the fetch goes on.
+  const TICKET_POLL = 2000;
+
+  // ticketIds mirrors fleetCardTicketIDs (fleet_tui_state.go), node-tested
+  // against it: the raw ticket when set (trimmed as Go's TrimSpace trims;
+  // one that is not a plain id gives none), then every plain id in the
+  // title, then in the summary; each once, at most 9. \b is ASCII in both.
+  const TICKET_ID_RE = /^[A-Z][A-Z0-9]*-[0-9]{1,9}$/;
+  const TICKET_TRIM_RE = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+  const TICKET_PICK_MAX = 9;
+  function ticketIds(c) {
+    const ids = [];
+    const add = id => { if (!ids.includes(id) && ids.length < TICKET_PICK_MAX) ids.push(id); };
+    const raw = str(c.ticket).replace(TICKET_TRIM_RE, "");
+    if (raw) {
+      if (!TICKET_ID_RE.test(raw)) return [];
+      add(raw);
+    }
+    for (const text of [str(c.title), str(c.summary)])
+      for (const m of text.matchAll(/\b[A-Z][A-Z0-9]*-[0-9]{1,9}\b/g)) add(m[0]);
+    return ids;
+  }
+
+  // ticketBtn: the Ticket button after Clarify, naming the first ticket.
+  function ticketBtn(c) {
+    const id = str(c.id), ids = ticketIds(c);
+    if (!id || !ids.length) return null;
+    const b = el("button", "opt ticket-btn", el("span", "k", "T"),
+      el("span", "ob", el("span", "ol", "Ticket"), el("span", "oline", ids[0] + (ids.length > 1 ? " +" + (ids.length - 1) : ""))));
+    b.type = "button";
+    b.disabled = expired;
+    b.setAttribute("aria-label", "Ticket: summary of " + ids[0] + " for " + cardHead(c).name);
+    b.addEventListener("click", () => openTicket(c));
+    return b;
+  }
+
+  // ticket: the sheet's card, its ids and the selected one; res the last
+  // read ({state, text, reason} or {error}), null while loading. gen moves
+  // on every open, chip switch and close, so an older answer is dropped;
+  // seq moves on every read.
+  const ticket = {card: null, id: "", ids: [], sel: "", res: null, armed: false, gen: 0, seq: 0,
+    poll: 0, armTimer: 0, openerKey: "", openerIdx: -1};
+  const ticketCodeText = {
+    card_gone: "Card is gone",
+    no_ticket: "No ticket on this card",
+    bad_ticket: "That ticket is not on this card",
+    bad_request: "Bad request",
+  };
+
+  function openTicket(c) {
+    const id = str(c.id), ids = ticketIds(c);
+    if (!id || !ids.length || expired) return;
+    ticketStop();
+    ticket.card = c; ticket.id = id; ticket.ids = ids; ticket.sel = ids[0];
+    const op = document.activeElement, oh = op && op !== document.body ? op.closest("[data-fkey]") : null;
+    ticket.openerKey = oh ? oh.dataset.fkey : ""; ticket.openerIdx = oh ? focusablesIn(oh).indexOf(op) : -1;
+    renderTicket();
+    const d = $("ticket-sheet");
+    if (typeof d.showModal === "function") d.showModal(); else d.setAttribute("open", "");
+    // The chips stay off for SHEET_ARM_MS, so the tap that opened the sheet
+    // cannot land on one of them.
+    const gen = ticket.gen;
+    ticket.armTimer = setTimeout(() => { if (gen === ticket.gen) { ticket.armed = true; renderTicket(); } }, SHEET_ARM_MS);
+    d.focus();
+    ticketLoad();
+  }
+
+  function closeTicket() {
+    const d = $("ticket-sheet");
+    if (d.open) { if (typeof d.close === "function") d.close(); else d.removeAttribute("open"); }
+    ticketStop();
+  }
+
+  // ticketStop forgets the open sheet: the timers stop and any answer still
+  // on its way is dropped (gen).
+  function ticketStop() {
+    ticket.gen++;
+    clearTimeout(ticket.poll); clearTimeout(ticket.armTimer);
+    ticket.poll = ticket.armTimer = 0;
+    ticket.card = null; ticket.id = ""; ticket.ids = []; ticket.sel = ""; ticket.res = null; ticket.armed = false;
+  }
+
+  function pickTicket(t) {
+    if (!ticket.armed || !ticket.id || t === ticket.sel) return;
+    ticket.gen++;
+    clearTimeout(ticket.poll);
+    ticket.poll = 0;
+    ticket.sel = t; ticket.res = null;
+    renderTicket();
+    ticketLoad();
+  }
+
+  // ticketRead: {status, code, body}; status 0 when no answer came back.
+  // A 401 throws AuthError, as getJSON does.
+  async function ticketRead(url) {
+    let r, body = null;
+    try {
+      r = await fetch(url, {credentials: "same-origin", cache: "no-store"});
+    } catch {
+      return {status: 0, code: "", body: null};
+    }
+    if (r.status === 401) { expire(); throw new AuthError("unauthorized"); }
+    try { body = obj(JSON.parse(await r.text())); } catch { body = null; }
+    return {status: r.status, code: body ? str(body.code) : "", body};
+  }
+
+  // ticketLoad reads the selected ticket's summary and, while it is
+  // pending, reads again in TICKET_POLL ms. A read that got no answer keeps
+  // polling too.
+  async function ticketLoad() {
+    if (!ticket.id || !ticket.sel) return;
+    clearTimeout(ticket.poll);
+    ticket.poll = 0;
+    const gen = ticket.gen, seq = ++ticket.seq;
+    let res;
+    try {
+      res = await ticketRead("/fleet/ticket?card=" + encodeURIComponent(ticket.id) + "&ticket=" + encodeURIComponent(ticket.sel));
+    } catch (e) {
+      if (gen === ticket.gen && e instanceof AuthError) closeTicket();
+      return;
+    }
+    if (gen !== ticket.gen || seq !== ticket.seq) return;
+    const b = res.body;
+    if (res.status === 200 && b) {
+      const st = str(b.state);
+      ticket.res = {state: st, text: str(b.text), reason: str(b.reason)};
+      if (st === "pending") ticket.poll = setTimeout(ticketLoad, TICKET_POLL);
+    } else if (res.status === 0 || res.status >= 500 || (res.status === 200 && !b)) {
+      if (!ticket.res) ticket.res = {state: "pending", text: "", reason: ""};
+      ticket.poll = setTimeout(ticketLoad, TICKET_POLL);
+    } else {
+      ticket.res = {error: res.code || "HTTP " + res.status};
+    }
+    renderTicket();
+  }
+
+  function renderTicket() {
+    const c = ticket.card;
+    if (!c) return;
+    $("ticket-title").textContent = cardHead(c).name;
+    const chips = $("ticket-chips");
+    if (ticket.ids.length > 1) {
+      chips.replaceChildren(...ticket.ids.map(t => {
+        const b = el("button", "fchip", t);
+        b.type = "button";
+        b.disabled = !ticket.armed;
+        b.setAttribute("aria-pressed", t === ticket.sel ? "true" : "false");
+        b.addEventListener("click", () => pickTicket(t));
+        return b;
+      }));
+      chips.hidden = false;
+    } else {
+      chips.replaceChildren();
+      chips.hidden = true;
+    }
+    const r = ticket.res, body = $("ticket-body");
+    let text, dim = true;
+    if (!r || r.state === "pending") text = "Summarizing… (about a minute)";
+    else if (r.error) text = (ticketCodeText[r.error] || "Ticket failed") + " (" + r.error + ")";
+    else if (r.state === "ready") { text = r.text; dim = false; }
+    else if (r.state === "failed") text = "Summary unavailable (" + (r.reason || "unknown") + ")";
+    else text = "Summary unavailable";
+    body.textContent = text;
+    body.classList.toggle("dim", dim);
+  }
+
+  $("ticket-close").addEventListener("click", closeTicket);
+  $("ticket-sheet").addEventListener("close", () => {
+    if ($("ticket-sheet").open) return;
+    if (ticket.id) ticketStop();
+    const ae = document.activeElement;
+    if ((!ae || ae === document.body || $("ticket-sheet").contains(ae)) && ticket.openerIdx >= 0) {
+      const h = fkeyHost(ticket.openerKey), f = h && focusablesIn(h)[ticket.openerIdx];
+      if (f) f.focus({preventScroll: true});
+    }
+    ticket.openerKey = ""; ticket.openerIdx = -1;
+  });
+  $("ticket-sheet").addEventListener("click", e => { if (e.target === $("ticket-sheet")) closeTicket(); });
 
   // ---- send --------------------------------------------------------------
   const friendly = {

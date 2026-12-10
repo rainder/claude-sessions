@@ -326,6 +326,14 @@ types into panes. Spec and plan: `docs/superpowers/`.
   Bedrock, `ANTHROPIC_*`), or a Vertex-billed host forks on the OAuth
   account. A fork that exits 1 with an `is_error` result is an answer
   (usage limit, rate limit), not a crash to retry.
+- **Ticket (page):** `GET /fleet/ticket?card=<id>&ticket=<id>` (clarify's
+  auth and refusals) summarizes one of the card's own tickets, any card
+  kind: `ticket` must be in `fleetCardTicketIDs` of the card as the TUI
+  decodes it (`bad_ticket` else; the page's `ticketIds` mirrors it,
+  node-tested). The server runs cu through `clarifyCuPath()`
+  (`cuFetchBinFunc`) in its own cache (`fleetTicketSummaries`, 120 s per
+  fetch), never waits: `pending` starts a background fetch and the sheet
+  polls every 2 s. `failed` carries a fixed reason, never error text.
 - **Untrusted text:** state.json is LLM text built from ticket titles that
   strangers control. The TUI runs `fleetDisplayText` on every drawn string;
   the page builds DOM with `createElement` only (`fleet_page_test.go`

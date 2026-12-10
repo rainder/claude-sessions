@@ -84,6 +84,7 @@ func TestMain(m *testing.M) {
 	// access token, which no fixture has unless it asks for one.
 	profileEmailFetch = func(string) (string, error) { panic("test reached the real profile endpoint") }
 	cuFetchFunc = func(context.Context, string) ([]byte, error) { panic("test reached the real cu CLI") }
+	cuFetchBinFunc = func(context.Context, string, string) ([]byte, error) { panic("test reached the real cu CLI") }
 	claudeSummarizeFunc = func(context.Context, string, []byte) ([]byte, error) { panic("test reached the real claude CLI") }
 	codexSummarizeFunc = func(context.Context, string, []byte) ([]byte, error) { panic("test reached the real codex CLI") }
 	// Hermetic default: without this, resolveSummarizeFunc would call the

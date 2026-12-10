@@ -145,6 +145,26 @@ func (c *summaryCache) fresh(key string) bool {
 	}
 }
 
+// peek returns key's completed, unexpired entry without starting or joining
+// a fetch; ok is false while it is in flight, expired or missing. The FLEET
+// ticket route (fleet_ticket_page.go) answers from it and never waits.
+func (c *summaryCache) peek(key string) (result PreviewResult, err error, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, found := c.entries[key]
+	if !found {
+		return PreviewResult{}, nil, false
+	}
+	select {
+	case <-e.done:
+		if time.Now().Before(e.expires) {
+			return e.result, e.err, true
+		}
+	default:
+	}
+	return PreviewResult{}, nil, false
+}
+
 // prune drops expired entries, then — if still over capacity — evicts
 // completed entries with the soonest expiry until back at c.max. An
 // in-flight entry (done not yet closed) is never evicted: its key is the

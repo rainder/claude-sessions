@@ -73,7 +73,12 @@ func truncRawBytes(s string, n int) string {
 //     blanks when only the LLM leg failed.
 //   - both succeed: returns the trimmed summary.
 func fetchTicketSummary(ctx context.Context, ticketID string) (PreviewResult, error) {
-	raw, err := cuFetchFunc(ctx, ticketID)
+	return fetchTicketSummaryWith(ctx, ticketID, cuFetchFunc)
+}
+
+// fetchTicketSummaryWith is fetchTicketSummary with the cu fetch passed in.
+func fetchTicketSummaryWith(ctx context.Context, ticketID string, cuFetch func(context.Context, string) ([]byte, error)) (PreviewResult, error) {
+	raw, err := cuFetch(ctx, ticketID)
 	if err != nil {
 		return PreviewResult{}, fmt.Errorf("cu fetch failed: %w", err)
 	}

@@ -26,7 +26,16 @@ const subprocessWaitDelay = 5 * time.Second
 var cuFetchFunc = runCuFetch
 
 func runCuFetch(ctx context.Context, ticketID string) ([]byte, error) {
-	out, err := cuFetchCmd(ctx, ticketID).Output()
+	return runCuFetchBin(ctx, "cu", ticketID)
+}
+
+// cuFetchBinFunc is cuFetchFunc with the cu binary named: the server's
+// FLEET ticket path (fleet_ticket_page.go) passes clarifyCuPath(), since a
+// bare cu has no token under the service. Same seam rule as cuFetchFunc.
+var cuFetchBinFunc = runCuFetchBin
+
+func runCuFetchBin(ctx context.Context, bin, ticketID string) ([]byte, error) {
+	out, err := cuFetchCmdBin(ctx, bin, ticketID).Output()
 	return out, wrapExecErr(out, err)
 }
 
@@ -71,7 +80,12 @@ func wrapExecErr(out []byte, err error) error {
 // runCuFetch so tests can assert on the constructed argv/WaitDelay without
 // ever shelling out to the real `cu` binary.
 func cuFetchCmd(ctx context.Context, ticketID string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "cu", "fetch", "--with-comments", ticketID)
+	return cuFetchCmdBin(ctx, "cu", ticketID)
+}
+
+// cuFetchCmdBin is cuFetchCmd with the cu binary named.
+func cuFetchCmdBin(ctx context.Context, bin, ticketID string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, "fetch", "--with-comments", ticketID)
 	cmd.WaitDelay = subprocessWaitDelay
 	return cmd
 }

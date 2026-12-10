@@ -142,6 +142,10 @@ type fleetDeps struct {
 	clarifyRetryDelay time.Duration                                                                  // 0 → 5 s
 	clarifyGo         func(func())                                                                   // nil → go f()
 	clarifyCuPath     func() string                                                                  // nil → clarifyCuPath()
+
+	// Ticket summaries for the page (fleet_ticket_page.go). Usable as the
+	// zero value.
+	ticketSum fleetTicketSummaries
 }
 
 func (s *server) fleetDir() string {
@@ -322,6 +326,7 @@ func registerFleetRoutes(mux *http.ServeMux, s *server) {
 	mux.HandleFunc("POST /fleet/push/subscribe", s.fleetPushSubscribe)
 	mux.HandleFunc("POST /fleet/push/unsubscribe", s.fleetPushUnsubscribe)
 	mux.HandleFunc("GET /fleet/clarify", s.fleetClarifyGet)
+	mux.HandleFunc("GET /fleet/ticket", s.fleetTicketGet)
 	mux.HandleFunc("POST /fleet/clarify/ask", s.fleetClarifyAsk)
 	mux.HandleFunc("POST /fleet/clarify/draft", s.fleetClarifyDraft)
 	registerFleetPWARoutes(mux)
