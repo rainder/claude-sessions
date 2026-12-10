@@ -86,9 +86,11 @@ func fetchTicketSummary(ctx context.Context, ticketID string) (PreviewResult, er
 }
 
 const (
-	ticketCacheTTL          = time.Hour // ticket text rarely changes turn to turn
-	ticketCacheFailTTL      = 15 * time.Second
-	ticketCacheFetchTimeout = 20 * time.Second
+	ticketCacheTTL     = time.Hour // ticket text rarely changes turn to turn
+	ticketCacheFailTTL = 15 * time.Second
+	// ticketCacheFetchTimeout bounds one whole fetch, cu and the summarizer
+	// together (summaryCache.getOrFetch); a live run took about 40 s.
+	ticketCacheFetchTimeout = 120 * time.Second
 	ticketCacheMax          = 64
 )
 

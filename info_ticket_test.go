@@ -329,3 +329,15 @@ func TestPrefetchTicketSummaryRespectsConcurrencyCap(t *testing.T) {
 		t.Errorf("peak concurrent prefetches = %d, want <= %d", peak, ticketPrefetchConcurrency)
 	}
 }
+
+// TestTicketTimeoutCoversPipeline: one ticket fetch runs cu and the
+// summarizer under ticketCacheFetchTimeout (a live run took about 40 s), and
+// the info dialog waits at least that long for it.
+func TestTicketTimeoutCoversPipeline(t *testing.T) {
+	if ticketCacheFetchTimeout < 120*time.Second {
+		t.Errorf("ticketCacheFetchTimeout %v < 120s", ticketCacheFetchTimeout)
+	}
+	if infoDialogTimeout < ticketCacheFetchTimeout || infoDialogTimeout < conversationCacheFetchTimeout {
+		t.Errorf("infoDialogTimeout %v is shorter than a fetch it waits on", infoDialogTimeout)
+	}
+}

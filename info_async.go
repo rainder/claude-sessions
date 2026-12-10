@@ -17,7 +17,7 @@ import (
 // caller-side timeout wired shorter than the thing it's waiting on, not a
 // safety bound. (See info_exec.go's subprocessWaitDelay doc comment for why
 // a subprocess close() alone isn't a hard guarantee of termination.)
-const infoDialogTimeout = 20 * time.Second
+const infoDialogTimeout = 120 * time.Second
 
 // asyncSection wraps previewPane (kill_preview.go) — reused for its
 // wake-pipe + snapshot mechanics, not its rendering (previewBlock/
