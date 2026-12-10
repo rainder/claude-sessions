@@ -329,8 +329,9 @@ types into panes. Spec and plan: `docs/superpowers/`.
 - **Ticket (page):** `GET /fleet/ticket?card=<id>&ticket=<id>` (clarify's
   auth and refusals) summarizes one of the card's own tickets, any card
   kind: `ticket` must be in `fleetCardTicketIDs` of the card as the TUI
-  decodes it (`bad_ticket` else; the page's `ticketIds` mirrors it,
-  node-tested). The server runs cu through `clarifyCuPath()`
+  decodes it (`bad_ticket` else); none means its first id. The page asks
+  without one and builds its chips from the answer's `tickets`; its
+  `ticketIds` (node-tested mirror) only gates and labels the button. The server runs cu through `clarifyCuPath()`
   (`cuFetchBinFunc`) in its own cache (`fleetTicketSummaries`, 120 s per
   fetch), never waits: `pending` starts a background fetch and the sheet
   polls every 2 s. `failed` carries a fixed reason, never error text.

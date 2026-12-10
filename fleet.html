@@ -4155,7 +4155,9 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   const TICKET_POLL = 2000;
 
   // ticketIds mirrors fleetCardTicketIDs (fleet_tui_state.go), node-tested
-  // against it: the raw ticket when set (trimmed as Go's TrimSpace trims;
+  // against it. It only decides whether the button shows and what it says:
+  // the sheet asks without a ticket and takes its chips from the server.
+  // The ids: the raw ticket when set (trimmed as Go's TrimSpace trims;
   // one that is not a plain id gives none), then every plain id in the
   // title, then in the summary; each once, at most 9. \b is ASCII in both.
   const TICKET_ID_RE = /^[A-Z][A-Z0-9]*-[0-9]{1,9}$/;
@@ -4187,7 +4189,9 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     return b;
   }
 
-  // ticket: the sheet's card, its ids and the selected one; res the last
+  // ticket: the sheet's card; ids and sel the server's tickets and the
+  // selected one (empty until the first answer: the first read names no
+  // ticket, and the server answers with the card's first); res the last
   // read ({state, text, reason} or {error}), null while loading. gen moves
   // on every open, chip switch and close, so an older answer is dropped;
   // seq moves on every read.
@@ -4201,10 +4205,10 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   };
 
   function openTicket(c) {
-    const id = str(c.id), ids = ticketIds(c);
-    if (!id || !ids.length || expired) return;
+    const id = str(c.id);
+    if (!id || !ticketIds(c).length || expired) return;
     ticketStop();
-    ticket.card = c; ticket.id = id; ticket.ids = ids; ticket.sel = ids[0];
+    ticket.card = c; ticket.id = id;
     const op = document.activeElement, oh = op && op !== document.body ? op.closest("[data-fkey]") : null;
     ticket.openerKey = oh ? oh.dataset.fkey : ""; ticket.openerIdx = oh ? focusablesIn(oh).indexOf(op) : -1;
     renderTicket();
@@ -4234,7 +4238,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   }
 
   function pickTicket(t) {
-    if (!ticket.armed || !ticket.id || t === ticket.sel) return;
+    if (!ticket.armed || !ticket.id || !t || t === ticket.sel) return;
     ticket.gen++;
     clearTimeout(ticket.poll);
     ticket.poll = 0;
@@ -4261,13 +4265,13 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // pending, reads again in TICKET_POLL ms. A read that got no answer keeps
   // polling too.
   async function ticketLoad() {
-    if (!ticket.id || !ticket.sel) return;
+    if (!ticket.id) return;
     clearTimeout(ticket.poll);
     ticket.poll = 0;
     const gen = ticket.gen, seq = ++ticket.seq;
     let res;
     try {
-      res = await ticketRead("/fleet/ticket?card=" + encodeURIComponent(ticket.id) + "&ticket=" + encodeURIComponent(ticket.sel));
+      res = await ticketRead("/fleet/ticket?card=" + encodeURIComponent(ticket.id) + (ticket.sel ? "&ticket=" + encodeURIComponent(ticket.sel) : ""));
     } catch (e) {
       if (gen === ticket.gen && e instanceof AuthError) closeTicket();
       return;
@@ -4275,7 +4279,9 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     if (gen !== ticket.gen || seq !== ticket.seq) return;
     const b = res.body;
     if (res.status === 200 && b) {
-      const st = str(b.state);
+      const st = str(b.state), ids = arr(b.tickets).map(str).filter(Boolean);
+      if (ids.length) ticket.ids = ids;
+      if (!ticket.sel) ticket.sel = str(b.ticket);
       ticket.res = {state: st, text: str(b.text), reason: str(b.reason)};
       if (st === "pending") ticket.poll = setTimeout(ticketLoad, TICKET_POLL);
     } else if (res.status === 0 || res.status >= 500 || (res.status === 200 && !b)) {

@@ -52,11 +52,11 @@ func (t *fleetTicketSummaries) init() {
 	})
 }
 
-// start fetches id in the background through bin, as prefetchTicketSummary
-// does for the TUI: nothing when a live entry covers it or a fetch for it is
+// start fetches id in the background through the cu that cuPath names
+// (read only when a fetch starts), as prefetchTicketSummary does for the TUI: nothing when a live entry covers it or a fetch for it is
 // queued or running, at most ticketPrefetchConcurrency at once. Each outcome
 // is one stderr line with no id and no text.
-func (t *fleetTicketSummaries) start(id, bin string) {
+func (t *fleetTicketSummaries) start(id string, cuPath func() string) {
 	t.init()
 	if t.cache.fresh(id) {
 		return
@@ -64,6 +64,7 @@ func (t *fleetTicketSummaries) start(id, bin string) {
 	if _, queued := t.inFlight.LoadOrStore(id, struct{}{}); queued {
 		return
 	}
+	bin := cuPath()
 	go func() {
 		defer t.inFlight.Delete(id)
 		t.sem <- struct{}{}
@@ -156,7 +157,10 @@ func fleetTicketText(s string) string {
 	}, fleetDisplayText(s))
 }
 
-// fleetTicketGet is GET /fleet/ticket?card=<id>&ticket=<id>.
+// fleetTicketGet is GET /fleet/ticket?card=<id>&ticket=<id>. No ticket means
+// the card's first id: the page asks that way first and builds its chips
+// from the answer's tickets, so a title the server reads differently from
+// the page's raw text (control bytes) still opens.
 func (s *server) fleetTicketGet(w http.ResponseWriter, r *http.Request) {
 	if !s.clarifyGuard(w, r) {
 		return
@@ -178,7 +182,9 @@ func (s *server) fleetTicketGet(w http.ResponseWriter, r *http.Request) {
 		clarifyRefuse(w, http.StatusNotFound, "no_ticket")
 		return
 	}
-	if !slices.Contains(ids, ticket) {
+	if ticket == "" {
+		ticket = ids[0]
+	} else if !slices.Contains(ids, ticket) {
 		clarifyRefuse(w, http.StatusBadRequest, "bad_ticket")
 		return
 	}
@@ -192,7 +198,7 @@ func (s *server) fleetTicketGet(w http.ResponseWriter, r *http.Request) {
 		if s.fleet.clarifyCuPath != nil {
 			cuPath = s.fleet.clarifyCuPath
 		}
-		t.start(ticket, cuPath())
+		t.start(ticket, cuPath)
 	case err == nil || errors.Is(err, errTicketSummaryDegraded):
 		out.State, out.Text = "ready", fleetTicketText(res.Content)
 	case errors.Is(err, errFleetTicketTimeout):

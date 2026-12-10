@@ -179,7 +179,7 @@ func TestFleetTicketMustBeOnCard(t *testing.T) {
 	rig := newClarifyRig(t)
 	rig.cards(t, ticketPageCards)
 	f := stubTicketPage(t)
-	for _, tk := range []string{"DR-999", "", "dr-10", "DR-10x"} {
+	for _, tk := range []string{"DR-999", "dr-10", "DR-10x"} {
 		code, b, raw := ticketGet(t, rig, "c1", tk)
 		if code != http.StatusBadRequest || b.Code != "bad_ticket" {
 			t.Fatalf("ticket %q: %d %s", tk, code, raw)
@@ -188,6 +188,62 @@ func TestFleetTicketMustBeOnCard(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if n := f.calls(); n != 0 {
 		t.Fatalf("cu ran %d times", n)
+	}
+}
+
+// TestFleetTicketDefaultsToFirst: no ticket means the card's first id.
+func TestFleetTicketDefaultsToFirst(t *testing.T) {
+	rig := newClarifyRig(t)
+	rig.cards(t, ticketPageCards)
+	f := stubTicketPage(t)
+	code, b, raw := ticketGet(t, rig, "c1", "")
+	if code != http.StatusOK || b.Ticket != "DR-10" || b.State != "pending" || !reflect.DeepEqual(b.Tickets, []string{"DR-10", "FR-20", "OPS-3"}) {
+		t.Fatalf("%d %s", code, raw)
+	}
+	if b := ticketWait(t, rig, "c1", ""); b.State != "ready" || b.Ticket != "DR-10" {
+		t.Fatalf("%+v", b)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !reflect.DeepEqual(f.ids, []string{"DR-10"}) {
+		t.Fatalf("cu ids %q", f.ids)
+	}
+}
+
+// TestFleetTicketControlBytesTitle: the server reads the title as the TUI
+// does (fleetDisplayText), so its ids can differ from the raw text's; a
+// request without a ticket still opens on the server's first id.
+func TestFleetTicketControlBytesTitle(t *testing.T) {
+	rig := newClarifyRig(t)
+	rig.cards(t, `[{"id":"c1","kind":"needs-you","title":"DR-1\u001b[0m2: odd"}]`)
+	stubTicketPage(t)
+	code, b, raw := ticketGet(t, rig, "c1", "")
+	if code != http.StatusOK || b.Ticket != "DR-12" || !reflect.DeepEqual(b.Tickets, []string{"DR-12"}) {
+		t.Fatalf("%d %s", code, raw)
+	}
+	ticketWait(t, rig, "c1", "")
+}
+
+// TestFleetTicketCuPathOnlyOnStart: the cu path is resolved only when a
+// fetch starts, never on a pending poll or a cached answer.
+func TestFleetTicketCuPathOnlyOnStart(t *testing.T) {
+	rig := newClarifyRig(t)
+	rig.cards(t, ticketPageCards)
+	f := stubTicketPage(t)
+	f.release = make(chan struct{})
+	var mu sync.Mutex
+	n := 0
+	rig.s.fleet.clarifyCuPath = func() string { mu.Lock(); n++; mu.Unlock(); return "/usr/bin/cu-test" }
+	for range 3 {
+		ticketGet(t, rig, "c1", "DR-10")
+	}
+	close(f.release)
+	ticketWait(t, rig, "c1", "DR-10")
+	ticketGet(t, rig, "c1", "DR-10")
+	mu.Lock()
+	defer mu.Unlock()
+	if n != 1 {
+		t.Fatalf("cu path resolved %d times, want 1", n)
 	}
 }
 
@@ -334,7 +390,10 @@ var fleetTicketIDsCases = []struct {
 
 // TestFleetPageTicketIds runs the page's ticketIds (fleet.html) under node
 // on fleetTicketIDsCases, so the page offers the ids fleetCardTicketIDs
-// does. Skipped where node is not installed.
+// does. Skipped where node is not installed. Requests no longer depend on
+// this parity: ticketIds only decides whether the button shows and its
+// label; the sheet asks without a ticket and builds its chips from the
+// server's answer (a title with control bytes can give the server other ids).
 func TestFleetPageTicketIds(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
