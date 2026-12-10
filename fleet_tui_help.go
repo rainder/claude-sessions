@@ -32,6 +32,7 @@ var fleetHelpText = []string{
 	"  i / →          chat with the card's session",
 	"  f              chat with FLEET",
 	"  t              the card's raw text (drag to select)",
+	"  T              the card's ticket summary",
 	"  s              show / hide the earlier SENT cards (the newest always shows)",
 	"  ?              this help",
 	"  Esc / q        back, or close the Fleet view",

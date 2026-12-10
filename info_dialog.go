@@ -65,8 +65,9 @@ func infoDialogSectionLines(title string, sec *asyncSection, width int) []string
 }
 
 // renderInfoDialog draws the bordered info box: header, then an optional
-// ticket section, then the conversation section, separated by a divider
-// line. Modeled on renderResumePromptsOverlay's geometry (box glyphs,
+// ticket section, then an optional conversation section, each after a
+// divider line; a nil section draws neither its divider nor its heading.
+// Modeled on renderResumePromptsOverlay's geometry (box glyphs,
 // clamp-to-terminal-width, trailing "…" on overflow) but built fresh — the
 // preview.go single-block renderer (previewBlock/renderConfirmOverlay)
 // isn't built for multiple independently word-wrapped sections.
@@ -89,8 +90,10 @@ func renderInfoDialog(header []string, ticketSec, convoSec *asyncSection, cols, 
 		body = append(body, divider)
 		body = append(body, infoDialogSectionLines("ticket", ticketSec, innerWidth)...)
 	}
-	body = append(body, divider)
-	body = append(body, infoDialogSectionLines("conversation", convoSec, innerWidth)...)
+	if convoSec != nil {
+		body = append(body, divider)
+		body = append(body, infoDialogSectionLines("conversation", convoSec, innerWidth)...)
+	}
 
 	if rows > 0 {
 		capacity := rows - infoDialogChrome
@@ -172,8 +175,29 @@ func showInfoDialog(s Session, wakes []wakeFD) {
 		return fetchConversationSummaryRemote(ctx, s.Host, s.SessionID)
 	})
 
+	runInfoDialog(header, ticketSec, convoSec, wakes)
+}
+
+// showTicketDialog opens the info modal with only a ticket section: header
+// ticketID and title (title omitted when empty), then the summary
+// fetchTicketSummaryCached gives for ticketID. FLEET's T opens it; the
+// caller checks ticketID and sanitizes title.
+func showTicketDialog(ticketID, title string, wakes []wakeFD) {
+	header := []string{bold(ticketID)}
+	if title != "" {
+		header = append(header, title)
+	}
+	ticketSec := startAsyncSection("ticket", func(ctx context.Context) (PreviewResult, error) {
+		return fetchTicketSummaryCached(ctx, ticketID)
+	})
+	runInfoDialog(header, ticketSec, nil, wakes)
+}
+
+// runInfoDialog draws the info modal until a close key, then closes both
+// sections. Either section may be nil.
+func runInfoDialog(header []string, ticketSec, convoSec *asyncSection, wakes []wakeFD) {
 	defer func() {
-		ticketSec.close() // nil-safe when no ticket id was detected
+		ticketSec.close() // nil-safe
 		convoSec.close()
 	}()
 

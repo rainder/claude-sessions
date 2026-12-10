@@ -379,6 +379,9 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `fleetSessionNameRe`; a refusal is a toast). `X` opens the Other panel
   with the fixed answer `fleetDismissCardText` (no box, same arming, not
   in a paste): FLEET drops the card; the server records it as Dismissed.
+  `T` (list screen, not in a paste) opens the `i` info box with only the
+  ticket section (`showTicketDialog`); the card's raw ticket must match
+  `fleetTicketIDRe` before it reaches `cu` (empty = nothing, else a toast).
   `?` (list or ship screen)
   opens the key help (fleet_tui_help.go), which swallows every other key.
   The key help row offers `c`/`x` only through `canCorrect`/`canDismiss`,

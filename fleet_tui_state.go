@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -43,6 +44,7 @@ const (
 	fleetCmdDismiss            // dismiss st.dismissID
 	fleetCmdAttach             // attach to st.attach, then refetch
 	fleetCmdRawText            // show the selected card's raw text (fleetRawLines)
+	fleetCmdTicket             // show the selected card's ticket summary (showTicketDialog)
 
 	// Clarify (fleet_tui_clarify.go). The loop starts a job for each; ask
 	// takes st.clarifyReq, the rest use st.clarify.
@@ -725,6 +727,8 @@ func (st *fleetViewState) handleKey(k string, inBatch bool, now time.Time) fleet
 			return fleetCmdNone
 		}
 		return fleetCmdRawText
+	case "T":
+		return st.openTicket(inBatch, now)
 	}
 	it := st.selected()
 	if it == nil {
@@ -753,6 +757,35 @@ func (st *fleetViewState) handleKey(k string, inBatch bool, now time.Time) fleet
 		correction: it.Answer != nil,
 	}
 	return fleetCmdRender
+}
+
+// fleetTicketIDRe is a ticket id T may pass to cu: a value starting with
+// "-" would be read as a flag.
+var fleetTicketIDRe = regexp.MustCompile(`^[A-Z][A-Z0-9]*-[0-9]{1,9}$`)
+
+// fleetCardTicketID is c's raw ticket when it is a plain ticket id, else "".
+func fleetCardTicketID(c fleetCardView) string {
+	if id := strings.TrimSpace(c.rawTicket); fleetTicketIDRe.MatchString(id) {
+		return id
+	}
+	return ""
+}
+
+// openTicket is T on the card list: the selected card's ticket summary box.
+// Not in a paste or on the ship screen (no card there). A card with no
+// ticket does nothing; one whose ticket is not a plain id toasts.
+func (st *fleetViewState) openTicket(inBatch bool, now time.Time) fleetCmd {
+	it := st.selected()
+	if inBatch || st.shipOn() || it == nil {
+		return fleetCmdNone
+	}
+	if fleetCardTicketID(it.Card) == "" {
+		if strings.TrimSpace(it.Card.rawTicket) != "" {
+			st.setToast("no ticket on this card", fleetToastWarn, now)
+		}
+		return fleetCmdNone
+	}
+	return fleetCmdTicket
 }
 
 // canCorrect reports whether c unlocks the selected card for a correction:

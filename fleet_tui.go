@@ -973,6 +973,16 @@ func runFleetView(src *fleetLocal, wakes []wakeFD, attach func(srv *ServerConfig
 				screen.Invalidate()
 				break
 			}
+			if cmd == fleetCmdTicket {
+				if it := l.st.selected(); it != nil {
+					if id := fleetCardTicketID(it.Card); id != "" {
+						showTicketDialog(id, fleetOneLine(fleetDisplayText(it.Card.Title)), wakes)
+					}
+				}
+				// The box drew over the screen, as the raw view does.
+				screen.Invalidate()
+				break
+			}
 			if l.run(cmd, now) {
 				return
 			}

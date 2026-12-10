@@ -155,7 +155,7 @@ func TestFleetHelpPanel(t *testing.T) {
 		t.Fatalf("? = %v", cmd)
 	}
 	// Every other key is swallowed: no panel, no send, no chat.
-	for _, k := range []string{"1", "R", "A", "a", "f", "i", KeyRight, "x", "c", "k", "o", "t", KeyEnter} {
+	for _, k := range []string{"1", "R", "A", "a", "f", "i", KeyRight, "x", "c", "k", "o", "t", "T", KeyEnter} {
 		if cmd := st.handleKey(k, false, now.Add(time.Hour)); cmd != fleetCmdNone {
 			t.Fatalf("%q in the help = %v", k, cmd)
 		}
@@ -351,5 +351,94 @@ func TestFleetClarifyDraftPerCard(t *testing.T) {
 	st.handleKey(KeyEsc, false, late)
 	if len(st.clarifyDrafts) != 0 {
 		t.Fatalf("asked question kept: %v", st.clarifyDrafts)
+	}
+}
+
+// fleetTicketTestState is a FLEET view on one card whose raw ticket is raw.
+func fleetTicketTestState(raw string, now time.Time) *fleetViewState {
+	c := fleetTestCard("a", "needs-you")
+	c.rawTicket = raw
+	v := fleetTestView(c)
+	v.Source = "http://src"
+	return fleetTestState(v, now)
+}
+
+func TestFleetTicketKeyOpens(t *testing.T) {
+	now := time.Unix(1000, 0)
+	st := fleetTicketTestState("FR-84", now)
+	if cmd := st.handleKey("T", false, now); cmd != fleetCmdTicket {
+		t.Fatalf("T = %v", cmd)
+	}
+	if st.toast != "" {
+		t.Fatalf("toast %q", st.toast)
+	}
+	if id := fleetCardTicketID(st.selected().Card); id != "FR-84" {
+		t.Fatalf("ticket id %q", id)
+	}
+}
+
+// A card's raw ticket reaches cu's argv only when it is a plain ticket id:
+// an empty one does nothing, any other one toasts.
+func TestFleetTicketKeyRefusesBadTicket(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, raw := range []string{"", "  ", "-x", "DR-\x1b[0m1", "dr-1", "DR-1 --help", "DR-1234567890", "DR-"} {
+		st := fleetTicketTestState(raw, now)
+		if cmd := st.handleKey("T", false, now); cmd != fleetCmdNone {
+			t.Fatalf("T on %q = %v", raw, cmd)
+		}
+		want := "no ticket on this card"
+		if strings.TrimSpace(raw) == "" {
+			want = ""
+		}
+		if st.toast != want {
+			t.Fatalf("T on %q toast %q, want %q", raw, st.toast, want)
+		}
+		if fleetCardTicketID(st.selected().Card) != "" {
+			t.Fatalf("%q passed the ticket check", raw)
+		}
+	}
+}
+
+// Help, Clarify, a chat and the Other panel own T: it never opens the box.
+func TestFleetTicketKeyUnderPanels(t *testing.T) {
+	now := time.Unix(1000, 0)
+	late := now.Add(time.Second)
+	for _, open := range []string{"?", "k", "f", "o"} {
+		st := fleetTicketTestState("FR-84", now)
+		st.handleKey(open, false, now)
+		if st.help == nil && st.clarify == nil && st.chat == nil && st.panel == nil {
+			t.Fatalf("test setup: %q opened nothing", open)
+		}
+		if cmd := st.handleKey("T", false, late); cmd == fleetCmdTicket {
+			t.Fatalf("T under %q opened the ticket box", open)
+		}
+	}
+}
+
+func TestFleetTicketKeyShipAndPaste(t *testing.T) {
+	now := time.Unix(1000, 0)
+	st := fleetTicketTestState("FR-84", now)
+	if cmd := st.handleKey("T", true, now); cmd != fleetCmdNone || st.toast != "" {
+		t.Fatalf("pasted T = %v toast %q", cmd, st.toast)
+	}
+	ship := fleetTestView()
+	ship.Source = "http://src"
+	st = fleetTestState(ship, now)
+	if !st.shipOn() {
+		t.Fatal("test setup: no ship screen")
+	}
+	if cmd := st.handleKey("T", false, now); cmd != fleetCmdNone {
+		t.Fatalf("T on the ship screen = %v", cmd)
+	}
+	if cmd := st.openTicket(false, now); cmd != fleetCmdNone {
+		t.Fatalf("openTicket on the ship screen = %v", cmd)
+	}
+}
+
+func TestFleetLowercaseTStillRaw(t *testing.T) {
+	now := time.Unix(1000, 0)
+	st := fleetTicketTestState("FR-84", now)
+	if cmd := st.handleKey("t", false, now); cmd != fleetCmdRawText {
+		t.Fatalf("t = %v", cmd)
 	}
 }

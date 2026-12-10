@@ -179,3 +179,26 @@ var errFakeFetch = errFake("fake fetch failure")
 type errFake string
 
 func (e errFake) Error() string { return string(e) }
+
+// FLEET's T box: a ticket section and no conversation divider or heading.
+func TestRenderInfoDialogTicketOnly(t *testing.T) {
+	header := []string{"FR-84", "card title"}
+	ticketSec := startAsyncSection("ticket", func(ctx context.Context) (PreviewResult, error) {
+		return PreviewResult{Content: "ticket body"}, nil
+	})
+	defer ticketSec.close()
+	out := renderInfoDialog(header, ticketSec, nil, 80, 24)
+	if !strings.Contains(out, "ticket:") || strings.Contains(out, "conversation") {
+		t.Fatalf("ticket-only box:\n%s", out)
+	}
+	dividerRow := confirmBoxV + " " + strings.Repeat(confirmBoxH, infoDialogInnerWidth) + " " + confirmBoxV
+	got := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimLeft(line, " ") == dividerRow {
+			got++
+		}
+	}
+	if got != 1 {
+		t.Fatalf("want 1 divider, got %d:\n%s", got, out)
+	}
+}
