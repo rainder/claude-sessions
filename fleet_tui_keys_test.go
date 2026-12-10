@@ -377,8 +377,8 @@ func TestFleetTicketKeyOpens(t *testing.T) {
 	}
 }
 
-// A card's raw ticket reaches cu's argv only when it is a plain ticket id:
-// an empty one does nothing, any other one toasts.
+// A card's raw ticket reaches cu's argv only when it is a plain ticket id;
+// any other one toasts. With no ticket and no id in the title, T toasts too.
 func TestFleetTicketKeyRefusesBadTicket(t *testing.T) {
 	now := time.Unix(1000, 0)
 	for _, raw := range []string{"", "  ", "-x", "DR-\x1b[0m1", "dr-1", "DR-1 --help", "DR-1234567890", "DR-"} {
@@ -388,7 +388,7 @@ func TestFleetTicketKeyRefusesBadTicket(t *testing.T) {
 		}
 		want := "ticket is not a plain id"
 		if strings.TrimSpace(raw) == "" {
-			want = ""
+			want = "no ticket on this card"
 		}
 		if st.toast != want {
 			t.Fatalf("T on %q toast %q, want %q", raw, st.toast, want)
@@ -440,5 +440,51 @@ func TestFleetLowercaseTStillRaw(t *testing.T) {
 	st := fleetTicketTestState("FR-84", now)
 	if cmd := st.handleKey("t", false, now); cmd != fleetCmdRawText {
 		t.Fatalf("t = %v", cmd)
+	}
+}
+
+// FLEET writes the ticket id into the title, not the ticket field: with no
+// ticket, T takes the first plain id in the title.
+func TestFleetTicketIDFromTitle(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for title, want := range map[string]string{
+		"DR-9090: SB rows typed \"other\"":            "DR-9090",
+		"DR-9087 + DR-9088: fix the minimatch alerts": "DR-9087",
+		"Send the reply in the DR-9306 thread?":       "DR-9306",
+		"DR-9378: Rinoj answered FR-161":              "DR-9378",
+		"TF #1355: run the plan proof":                "",
+		"aero-doc-flow PR #5588":                      "",
+		"dr-1 lower case":                             "",
+		"DR-1234567890 too long":                      "",
+	} {
+		st := fleetTicketTestState("", now)
+		st.items[st.sel].Card.Title = title
+		got := fleetCardTicketID(st.selected().Card)
+		if got != want {
+			t.Fatalf("title %q: id %q, want %q", title, got, want)
+		}
+		cmd := st.handleKey("T", false, now)
+		if want != "" && (cmd != fleetCmdTicket || st.toast != "") {
+			t.Fatalf("title %q: T = %v, toast %q", title, cmd, st.toast)
+		}
+		if want == "" && (cmd != fleetCmdNone || st.toast != "no ticket on this card") {
+			t.Fatalf("title %q: T = %v, toast %q", title, cmd, st.toast)
+		}
+	}
+}
+
+// An explicit ticket wins over an id in the title, and a bad explicit
+// ticket never falls back to the title.
+func TestFleetTicketFieldBeatsTitle(t *testing.T) {
+	now := time.Unix(1000, 0)
+	st := fleetTicketTestState("FR-84", now)
+	st.items[st.sel].Card.Title = "DR-1: other"
+	if id := fleetCardTicketID(st.selected().Card); id != "FR-84" {
+		t.Fatalf("id %q", id)
+	}
+	st = fleetTicketTestState("-x", now)
+	st.items[st.sel].Card.Title = "DR-1: other"
+	if id := fleetCardTicketID(st.selected().Card); id != "" {
+		t.Fatalf("bad ticket fell back to %q", id)
 	}
 }

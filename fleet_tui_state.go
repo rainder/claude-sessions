@@ -763,26 +763,36 @@ func (st *fleetViewState) handleKey(k string, inBatch bool, now time.Time) fleet
 // "-" would be read as a flag.
 var fleetTicketIDRe = regexp.MustCompile(`^[A-Z][A-Z0-9]*-[0-9]{1,9}$`)
 
-// fleetCardTicketID is c's raw ticket when it is a plain ticket id, else "".
+// fleetTitleTicketRe finds a plain ticket id inside a card title.
+var fleetTitleTicketRe = regexp.MustCompile(`\b[A-Z][A-Z0-9]*-[0-9]{1,9}\b`)
+
+// fleetCardTicketID is the ticket T opens for c: its raw ticket when set (a
+// plain id, else ""), or with no ticket the first plain id in its title.
+// FLEET writes the id into the title ("DR-9090: ..."), seldom the field.
 func fleetCardTicketID(c fleetCardView) string {
-	if id := strings.TrimSpace(c.rawTicket); fleetTicketIDRe.MatchString(id) {
-		return id
+	if raw := strings.TrimSpace(c.rawTicket); raw != "" {
+		if fleetTicketIDRe.MatchString(raw) {
+			return raw
+		}
+		return ""
 	}
-	return ""
+	return fleetTitleTicketRe.FindString(c.Title)
 }
 
 // openTicket is T on the card list: the selected card's ticket summary box.
 // Not in a paste or on the ship screen (no card there). A card with no
-// ticket does nothing; one whose ticket is not a plain id toasts.
+// ticket id toasts why.
 func (st *fleetViewState) openTicket(inBatch bool, now time.Time) fleetCmd {
 	it := st.selected()
 	if inBatch || st.shipOn() || it == nil {
 		return fleetCmdNone
 	}
 	if fleetCardTicketID(it.Card) == "" {
+		msg := "no ticket on this card"
 		if strings.TrimSpace(it.Card.rawTicket) != "" {
-			st.setToast("ticket is not a plain id", fleetToastWarn, now)
+			msg = "ticket is not a plain id"
 		}
+		st.setToast(msg, fleetToastWarn, now)
 		return fleetCmdNone
 	}
 	return fleetCmdTicket

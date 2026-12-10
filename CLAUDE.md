@@ -381,7 +381,8 @@ types into panes. Spec and plan: `docs/superpowers/`.
   in a paste): FLEET drops the card; the server records it as Dismissed.
   `T` (list screen, not in a paste) opens the `i` info box with only the
   ticket section (`showTicketDialog`); the card's raw ticket must match
-  `fleetTicketIDRe` before it reaches `cu` (empty = nothing, else a toast).
+  `fleetTicketIDRe` before it reaches `cu`; with no ticket (FLEET seldom
+  sets it) the first plain id in the title (`fleetCardTicketID`); none = a toast.
   The box's summary runs in the info dialog's `asyncSection` goroutine on
   the TUI's host (the one network call outside a `fleetJob`; FLEET's loop
   is blocked while it is open).
