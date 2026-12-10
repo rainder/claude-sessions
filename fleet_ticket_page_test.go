@@ -159,6 +159,22 @@ func TestFleetTicketDegradedIsReady(t *testing.T) {
 	}
 }
 
+func TestFleetTicketDegradedHidesError(t *testing.T) {
+	rig := newClarifyRig(t)
+	rig.cards(t, ticketPageCards)
+	f := stubTicketPage(t)
+	f.sumErr = errors.New("exit status 1: SECRET-ERR from claude")
+	ticketGet(t, rig, "c1", "DR-10")
+	b := ticketWait(t, rig, "c1", "DR-10")
+	_, _, raw := ticketGet(t, rig, "c1", "DR-10")
+	if b.State != "ready" || strings.Contains(raw, "SECRET-ERR") || strings.Contains(raw, "exit status") {
+		t.Fatalf("degraded leaked the error: %s", raw)
+	}
+	if !strings.HasPrefix(b.Text, "[summary unavailable]\n\n") || !strings.Contains(b.Text, "raw ticket text for DR-10") {
+		t.Fatalf("degraded text %q", b.Text)
+	}
+}
+
 func TestFleetTicketMustBeOnCard(t *testing.T) {
 	rig := newClarifyRig(t)
 	rig.cards(t, ticketPageCards)
