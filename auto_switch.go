@@ -17,9 +17,9 @@ import (
 
 // Automatic Claude account switch. A server loop reads the Claude numbers
 // the FLEET page already shows (s.fleetClaudeUsage: no fetch path of its
-// own) and, when the live saved account's fresh 7-day reading reaches the
+// own) and, when the live saved account's fresh 7-day reading reaches its
 // threshold, switches to the saved account with the lowest fresh 7-day
-// reading below it, through the page chip's own switch (fleetDoSwitch). A
+// reading among those below their own threshold, through the page chip's own switch (fleetDoSwitch). A
 // stale, expired or missing reading never triggers and is never a target. An
 // unsaved live login is never switched away from.
 //
@@ -42,9 +42,20 @@ const (
 )
 
 type autoSwitchConfig struct {
-	Enabled     bool    `json:"enabled"`
-	Threshold   float64 `json:"threshold"`
-	PollSeconds int     `json:"pollSeconds"`
+	Enabled   bool    `json:"enabled"`
+	Threshold float64 `json:"threshold"`
+	// AccountThresholds overrides Threshold per saved account name: the
+	// account switches away at its own value and is a target only below it.
+	AccountThresholds map[string]float64 `json:"accountThresholds,omitempty"`
+	PollSeconds       int                `json:"pollSeconds"`
+}
+
+// thresholdFor is name's threshold: its override, else the default.
+func (c autoSwitchConfig) thresholdFor(name string) float64 {
+	if t, ok := c.AccountThresholds[name]; ok {
+		return t
+	}
+	return c.Threshold
 }
 
 func defaultAutoSwitchConfig() autoSwitchConfig {
@@ -64,14 +75,24 @@ func parseAutoSwitchConfig(data []byte) (autoSwitchConfig, error) {
 	if dec.More() {
 		return autoSwitchConfig{}, errors.New("trailing data after the JSON object")
 	}
-	if math.IsNaN(c.Threshold) || c.Threshold < 50 || c.Threshold > 100 {
+	if !autoSwitchThresholdOK(c.Threshold) {
 		return autoSwitchConfig{}, errors.New("threshold must be 50..100")
+	}
+	for name, t := range c.AccountThresholds {
+		if !accountNameOK(name) {
+			return autoSwitchConfig{}, fmt.Errorf("accountThresholds: bad account name %q", name)
+		}
+		if !autoSwitchThresholdOK(t) {
+			return autoSwitchConfig{}, fmt.Errorf("accountThresholds[%s] must be 50..100", name)
+		}
 	}
 	if c.PollSeconds < 60 || c.PollSeconds > 3600 {
 		return autoSwitchConfig{}, errors.New("pollSeconds must be 60..3600")
 	}
 	return c, nil
 }
+
+func autoSwitchThresholdOK(t float64) bool { return !math.IsNaN(t) && t >= 50 && t <= 100 }
 
 // autoSwitchRecord is one switch attempt. Percents are 7-day, rounded.
 type autoSwitchRecord struct {
@@ -302,10 +323,10 @@ func autoSwitchActive(entries []claudeUsageNumbers, now time.Time) (claudeUsageN
 // autoSwitchNeedsFresh is the spend gate, decided on the disk-only numbers:
 // the possibly-fetching source is asked only when the live account's
 // reading is missing, past its weekly reset, autoSwitchRefreshEvery old, or
-// within autoSwitchNearMargin of the threshold. The stale flag is not an
+// within autoSwitchNearMargin of its threshold. The stale flag is not an
 // input (it is set after a few minutes); the reading's age is. An unsaved
 // live login never triggers, so it is never worth a fetch.
-func autoSwitchNeedsFresh(cached []claudeUsageNumbers, threshold float64, now time.Time) bool {
+func autoSwitchNeedsFresh(cached []claudeUsageNumbers, cfg autoSwitchConfig, now time.Time) bool {
 	for _, e := range cached {
 		if !e.Active {
 			continue
@@ -319,18 +340,18 @@ func autoSwitchNeedsFresh(cached []claudeUsageNumbers, threshold float64, now ti
 		if e.SevenDay.ResetsAt != nil && !e.SevenDay.ResetsAt.After(now) {
 			return true
 		}
-		return e.SevenDay.Pct >= threshold-autoSwitchNearMargin
+		return e.SevenDay.Pct >= cfg.thresholdFor(e.Name)-autoSwitchNearMargin
 	}
 	return true
 }
 
 // autoSwitchTarget is the saved account to switch to: another name in
 // names with a fresh reading whose 7-day, 5-hour and model-scoped weekly
-// windows are all below the threshold (a missing 5-hour or scoped reading
+// windows are all below its own threshold (a missing 5-hour or scoped reading
 // counts as below), the lowest 7-day; a tie goes to name order. unfresh
 // counts the other saved accounts left out for a stale, expired or missing
 // reading.
-func autoSwitchTarget(entries []claudeUsageNumbers, active string, names []string, threshold float64) (target claudeUsageNumbers, ok bool, unfresh int) {
+func autoSwitchTarget(entries []claudeUsageNumbers, active string, names []string, cfg autoSwitchConfig) (target claudeUsageNumbers, ok bool, unfresh int) {
 	byName := map[string]claudeUsageNumbers{}
 	for _, e := range entries {
 		if _, dup := byName[e.Name]; e.Name != "" && !e.Active && !dup {
@@ -347,6 +368,7 @@ func autoSwitchTarget(entries []claudeUsageNumbers, active string, names []strin
 			unfresh++
 			continue
 		}
+		threshold := cfg.thresholdFor(n)
 		if e.SevenDay.Pct >= threshold || (e.FiveHour != nil && e.FiveHour.Pct >= threshold) ||
 			(e.WeeklyScoped != nil && e.WeeklyScoped.Pct >= threshold) {
 			continue
@@ -454,7 +476,7 @@ func (s *server) autoSwitchTick() {
 	d.mu.Unlock()
 
 	now := d.clock()
-	if !autoSwitchNeedsFresh(s.autoSwitchCached(), cfg.Threshold, now) {
+	if !autoSwitchNeedsFresh(s.autoSwitchCached(), cfg, now) {
 		return
 	}
 	usage := s.fleetClaudeUsage()
@@ -462,7 +484,7 @@ func (s *server) autoSwitchTick() {
 	if !ok {
 		return // no fresh reading of a saved live account: never trigger
 	}
-	if active.SevenDay.Pct < cfg.Threshold {
+	if active.SevenDay.Pct < cfg.thresholdFor(active.Name) {
 		if st.NoTargetEpisode || st.NoTargetHedged {
 			d.update(func(st *autoSwitchState) { st.NoTargetEpisode, st.NoTargetHedged = false, false })
 		}
@@ -477,7 +499,7 @@ func (s *server) autoSwitchTick() {
 		fmt.Fprintf(os.Stderr, "auto switch: claude account list failed: %v\n", err)
 		return
 	}
-	target, ok, unfresh := autoSwitchTarget(usage, active.Name, names, cfg.Threshold)
+	target, ok, unfresh := autoSwitchTarget(usage, active.Name, names, cfg)
 	if !ok {
 		s.autoSwitchNoTarget(cfg, active, unfresh, st, now)
 		return
@@ -513,7 +535,7 @@ func (s *server) autoSwitchNoTarget(cfg autoSwitchConfig, active claudeUsageNumb
 	hedged := unfresh > 0
 	sent := false
 	if !st.NoTargetEpisode && !(hedged && st.NoTargetHedged) {
-		code := s.fleetSwitchNotify(accountToolClaude, autoSwitchNoTargetText(pct, cfg.Threshold, unfresh))
+		code := s.fleetSwitchNotify(accountToolClaude, autoSwitchNoTargetText(pct, cfg.thresholdFor(active.Name), unfresh))
 		sent = code == "sent" || code == "not_submitted"
 		d.mu.Lock()
 		logRefusal := !sent && code != d.noTargetCode
@@ -545,11 +567,12 @@ func (s *server) autoSwitchNoTarget(cfg autoSwitchConfig, active claudeUsageNumb
 func (s *server) autoSwitchRun(cfg autoSwitchConfig, active, target claudeUsageNumbers, now time.Time) {
 	d := &s.auto
 	fromPct, toPct := autoSwitchPct(active.SevenDay.Pct), autoSwitchPct(target.SevenDay.Pct)
-	t := autoSwitchThreshold(cfg.Threshold)
+	threshold := cfg.thresholdFor(active.Name)
+	t := autoSwitchThreshold(threshold)
 	done, err := s.fleetDoSwitch(accountToolClaude, target.Name, active.Name, true, func(old string) (string, string, string) {
 		return "auto-switch",
 			fmt.Sprintf("claude account %s -> %s (7-day %d%% -> %d%%, threshold %s%%)", old, target.Name, fromPct, toPct, t),
-			autoSwitchEventText(old, target.Name, fromPct, toPct, cfg.Threshold)
+			autoSwitchEventText(old, target.Name, fromPct, toPct, threshold)
 	})
 	if errors.Is(err, errFleetSwitchBusy) {
 		d.logf("busy: another switch is running; retry next poll")
@@ -562,7 +585,7 @@ func (s *server) autoSwitchRun(cfg autoSwitchConfig, active, target claudeUsageN
 		return
 	}
 	rec := &autoSwitchRecord{From: active.Name, To: target.Name, FromPct: fromPct, ToPct: toPct,
-		Threshold: cfg.Threshold, At: now.UTC().Format(time.RFC3339), OK: err == nil && !done.Noop}
+		Threshold: threshold, At: now.UTC().Format(time.RFC3339), OK: err == nil && !done.Noop}
 	switch {
 	case errors.Is(err, errFleetSwitchMoved):
 		rec.Error = "moved"
@@ -764,6 +787,14 @@ func printAutoSwitchStatus(w io.Writer, cfgPath, note string, cfg autoSwitchConf
 	fmt.Fprintf(w, "config:      %s (%s)\n", cfgPath, note)
 	fmt.Fprintf(w, "state:       %s\n", state)
 	fmt.Fprintf(w, "threshold:   %s%% 7-day\n", autoSwitchThreshold(cfg.Threshold))
+	names := make([]string, 0, len(cfg.AccountThresholds))
+	for n := range cfg.AccountThresholds {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(w, "  %-10s %s%% 7-day\n", n+":", autoSwitchThreshold(cfg.AccountThresholds[n]))
+	}
 	fmt.Fprintf(w, "poll:        %ds\n", cfg.PollSeconds)
 	fmt.Fprintf(w, "last switch: %s%s\n", autoSwitchRecordLine(st.Last), stateNote)
 	if st.LastOK != nil && (st.Last == nil || !st.Last.OK) {

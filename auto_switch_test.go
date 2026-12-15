@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -191,7 +192,7 @@ func TestAutoSwitchLowestSevenDayWinsTieByName(t *testing.T) {
 	if len(*h.switches) != 1 || (*h.switches)[0].name != "alpha" {
 		t.Fatalf("switches %v", *h.switches)
 	}
-	got, ok, _ := autoSwitchTarget([]claudeUsageNumbers{acct("home", true, 99), acct("work", false, 20), noFive}, "home", []string{"beta", "home", "work"}, 95)
+	got, ok, _ := autoSwitchTarget([]claudeUsageNumbers{acct("home", true, 99), acct("work", false, 20), noFive}, "home", []string{"beta", "home", "work"}, autoSwitchConfig{Threshold: 95})
 	if !ok || got.Name != "beta" {
 		t.Fatalf("target %+v %v", got, ok)
 	}
@@ -400,7 +401,7 @@ func TestAutoSwitchBadConfigKeepsLastGood(t *testing.T) {
 
 func TestParseAutoSwitchConfig(t *testing.T) {
 	c, err := parseAutoSwitchConfig([]byte(`{}`))
-	if err != nil || c != (autoSwitchConfig{Threshold: 95, PollSeconds: 120}) {
+	if err != nil || !reflect.DeepEqual(c, autoSwitchConfig{Threshold: 95, PollSeconds: 120}) {
 		t.Fatalf("%+v %v", c, err)
 	}
 	c, err = parseAutoSwitchConfig([]byte(`{"enabled": true, "threshold": 92.5, "pollSeconds": 60}`))
@@ -468,7 +469,7 @@ func TestAutoSwitchSetEnabled(t *testing.T) {
 		t.Fatalf("%+v %v", c, err)
 	}
 	data, _ := os.ReadFile(path)
-	if got, err := parseAutoSwitchConfig(data); err != nil || got != c {
+	if got, err := parseAutoSwitchConfig(data); err != nil || !reflect.DeepEqual(got, c) {
 		t.Fatalf("written %s: %v", data, err)
 	}
 	// A broken file: on refuses, off (the kill switch) still turns it off.
@@ -550,7 +551,7 @@ func TestAutoSwitchNeedsFresh(t *testing.T) {
 		{"unsaved live", []claudeUsageNumbers{fetchedAcct("", true, 99, now.Add(-time.Hour))}, false},
 	}
 	for _, c := range cases {
-		if got := autoSwitchNeedsFresh(c.cached, 95, now); got != c.want {
+		if got := autoSwitchNeedsFresh(c.cached, autoSwitchConfig{Threshold: 95}, now); got != c.want {
 			t.Errorf("%s: got %v", c.name, got)
 		}
 	}
@@ -687,7 +688,7 @@ func TestAutoSwitchScopedWeeklyOverIsNoTarget(t *testing.T) {
 	scoped.WeeklyScoped = &usageWindowNumbers{Label: "Opus", Pct: 95}
 	under := acct("spare", false, 40)
 	under.WeeklyScoped = &usageWindowNumbers{Label: "Opus", Pct: 94}
-	got, ok, unfresh := autoSwitchTarget([]claudeUsageNumbers{acct("home", true, 99), scoped, under}, "home", []string{"home", "spare", "work"}, 95)
+	got, ok, unfresh := autoSwitchTarget([]claudeUsageNumbers{acct("home", true, 99), scoped, under}, "home", []string{"home", "spare", "work"}, autoSwitchConfig{Threshold: 95})
 	if !ok || got.Name != "spare" || unfresh != 0 {
 		t.Fatalf("%+v %v %d", got, ok, unfresh)
 	}
@@ -776,5 +777,91 @@ func TestAutoSwitchSkipsProviderBilledHost(t *testing.T) {
 	}
 	if l := h.autoLog(t); strings.Count(l, "resumed: claude bills through the account again") != 1 {
 		t.Fatalf("auto log after resume %q", l)
+	}
+}
+
+func TestAutoSwitchAccountThresholds(t *testing.T) {
+	cfg := `{"enabled": true, "threshold": 99, "accountThresholds": {"home": 95, "alpha": 95}}`
+
+	// The live account's own threshold triggers: home at 96 switches.
+	h := autoSwitchTestServer(t)
+	writeAutoSwitchConfig(t, h.s, cfg)
+	*h.usage = []claudeUsageNumbers{acct("home", true, 96), acct("work", false, 40)}
+	h.s.autoSwitchTick()
+	if len(*h.switches) != 1 || (*h.switches)[0].name != "work" {
+		t.Fatalf("home at its 95%% override: switches %v", *h.switches)
+	}
+	if st := h.state(t); st.Last == nil || st.Last.Threshold != 95 {
+		t.Fatalf("record carries the live account's threshold: %+v", st.Last)
+	}
+
+	// An account without an override uses the default: home (live in the
+	// harness) at 96 stays, at 99 switches.
+	h = autoSwitchTestServer(t)
+	writeAutoSwitchConfig(t, h.s, `{"enabled": true, "threshold": 99, "accountThresholds": {"alpha": 95}}`)
+	*h.usage = []claudeUsageNumbers{acct("home", true, 96), acct("spare", false, 10)}
+	h.s.autoSwitchTick()
+	if len(*h.switches) != 0 {
+		t.Fatalf("home below the 99%% default: switches %v", *h.switches)
+	}
+	*h.usage = []claudeUsageNumbers{acct("home", true, 99), acct("spare", false, 10)}
+	h.s.autoSwitchTick()
+	if len(*h.switches) != 1 || (*h.switches)[0].name != "spare" {
+		t.Fatalf("home at the 99%% default: switches %v", *h.switches)
+	}
+
+	// A target must be below its own threshold: alpha at 96 (override 95) is
+	// out, spare at 97 (default 99) is in although alpha is lower.
+	c, err := parseAutoSwitchConfig([]byte(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok, _ := autoSwitchTarget([]claudeUsageNumbers{acct("work", true, 99), acct("alpha", false, 96), acct("spare", false, 97)},
+		"work", []string{"alpha", "spare", "work"}, c)
+	if !ok || got.Name != "spare" {
+		t.Fatalf("target %+v %v", got, ok)
+	}
+
+	// The spend gate's near margin follows the live account's threshold.
+	now := time.Date(2026, 10, 28, 10, 0, 0, 0, time.UTC)
+	fresh := func(name string, pct float64) []claudeUsageNumbers {
+		e := acct(name, true, pct)
+		e.FetchedAt = &now
+		return []claudeUsageNumbers{e}
+	}
+	if !autoSwitchNeedsFresh(fresh("home", 86), c, now) || autoSwitchNeedsFresh(fresh("work", 86), c, now) {
+		t.Fatal("near margin: home (95) is near at 86, work (99) is not")
+	}
+}
+
+func TestParseAutoSwitchAccountThresholds(t *testing.T) {
+	c, err := parseAutoSwitchConfig([]byte(`{"threshold": 99, "accountThresholds": {"askerla": 95, "dzinulia": 95}}`))
+	if err != nil || c.thresholdFor("askerla") != 95 || c.thresholdFor("dzinulia") != 95 || c.thresholdFor("vnaus") != 99 {
+		t.Fatalf("%+v %v", c, err)
+	}
+	for _, bad := range []string{
+		`{"accountThresholds": {"a": 49}}`, `{"accountThresholds": {"a": 101}}`,
+		`{"accountThresholds": {"../x": 95}}`, `{"accountThresholds": {"a": "95"}}`, `{"accountThresholds": [95]}`,
+	} {
+		if _, err := parseAutoSwitchConfig([]byte(bad)); err == nil {
+			t.Errorf("%s must be refused", bad)
+		}
+	}
+	var buf bytes.Buffer
+	printAutoSwitchStatus(&buf, "c.json", "ok", c, autoSwitchState{}, "")
+	if out := buf.String(); !strings.Contains(out, "threshold:   99% 7-day\n  askerla:   95% 7-day\n  dzinulia:  95% 7-day\n") {
+		t.Errorf("status:\n%s", out)
+	}
+	// on/off keeps the overrides.
+	path := filepath.Join(t.TempDir(), "auto-switch.json")
+	if err := os.WriteFile(path, []byte(`{"threshold": 99, "accountThresholds": {"askerla": 95}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, _, err := autoSwitchSetEnabled(path, true); err != nil || c.thresholdFor("askerla") != 95 {
+		t.Fatalf("%+v %v", c, err)
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), `"askerla": 95`) {
+		t.Fatalf("written %s", data)
 	}
 }

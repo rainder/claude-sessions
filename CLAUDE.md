@@ -262,7 +262,10 @@ types into panes. Spec and plan: `docs/superpowers/`.
   FLEETs).
 - **Outbox:** memory only; card answers are never held.
 - **Auto switch** (auto_switch.go): `auto-switch.json` (`enabled` false,
-  `threshold` 95, `pollSeconds` 120; parsed like the event configs). Spend
+  `threshold` 95, `pollSeconds` 120, optional `accountThresholds`
+  `{name: pct}`; parsed like the event configs). Every threshold rule below
+  uses the account's own value (`thresholdFor`): the live one's to trigger,
+  the spend gate and the record; each candidate's to be a target. Spend
   gate: disk-only numbers first; `fleetClaudeUsage` (which may run a pass)
   only when the live reading is missing, 30 min old, past its reset, or
   within 10 points of the threshold. Decides on those fresh numbers only.
