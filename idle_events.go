@@ -23,7 +23,8 @@ import (
 // pane — the job FLEET's Monitor loop over idle-stream.sh used to do, minus
 // the 30-minute re-arm. One report per last message: a later busy blip does
 // not send it again. The same message sends one reminder after
-// idleReminderEvery, then again after each further gap. A new final message
+// idleReminderEvery, then again after a gap that doubles each time, up to
+// idleReminderCap (4h, 8h, 16h, then 24h). A new final message
 // sends a new report after the normal idle or shell wait. Delivery goes
 // through the page's own send pipeline (fleetTypeInto), so every guard that
 // protects a page send protects this one: it types only into an empty,
@@ -41,7 +42,8 @@ const (
 	idleMessageMax    = 15  // entries in one message; the rest are "+N more"
 	idleLabelMax      = 40
 	idleLogEvery      = 10 * time.Minute // one log line per repeated refusal code
-	idleReminderEvery = 4 * time.Hour    // same last message: one reminder, then again each gap
+	idleReminderEvery = 4 * time.Hour    // same last message: the first reminder; each later gap doubles
+	idleReminderCap   = 24 * time.Hour   // the longest gap between two reminders
 	idleTestMessage   = fleetEventTag + " test: delivery check, no action needed"
 )
 
@@ -115,13 +117,15 @@ func parseIdleConfig(data []byte) (idleConfig, error) {
 // name the episode, so a send can drop one that ended (went busy, went away,
 // or became a new message) while it waited, and compute minutes at send time.
 // MsgID is the last message this line is about. Reminder marks a repeat of
-// a message already sent. Status, Tmux and Label are already sanitized.
+// a message already sent; First is that message's first delivery, so the
+// line can say how long it has been the same. Status, Tmux and Label are already sanitized.
 // Tickets are the row's own ticket ids (sessionOwnTickets); the send looks
 // their ClickUp status up then, and checks their shape again.
 type idleEvent struct {
 	Key      string    `json:"key"`
 	MsgID    string    `json:"msgId,omitempty"`
 	Reminder bool      `json:"reminder,omitempty"`
+	First    time.Time `json:"first,omitzero"`
 	PID      int       `json:"pid"`
 	Status   string    `json:"status"`
 	Tmux     string    `json:"tmux"`
@@ -131,16 +135,31 @@ type idleEvent struct {
 }
 
 // idleSent is one delivered message for a session key. SentAt is the last
-// delivery, so the next reminder is one gap later.
+// delivery, so the next reminder is one gap later. Reminders counts the
+// reminders delivered for this message and sets that gap (idleReminderGap).
+// FirstAt is the message's first delivery; zero (a state file from before
+// the field) reads as SentAt.
 type idleSent struct {
-	MsgID  string
-	SentAt time.Time
+	MsgID     string
+	SentAt    time.Time
+	FirstAt   time.Time
+	Reminders int
+}
+
+// firstAt is the message's first delivery, SentAt when none was stored.
+func (e idleSent) firstAt() time.Time {
+	if e.FirstAt.IsZero() {
+		return e.SentAt
+	}
+	return e.FirstAt
 }
 
 type idleSentFile struct {
-	Key    string `json:"key"`
-	MsgID  string `json:"msgId"`
-	SentAt string `json:"sentAt,omitempty"`
+	Key       string `json:"key"`
+	MsgID     string `json:"msgId"`
+	SentAt    string `json:"sentAt,omitempty"`
+	FirstAt   string `json:"firstAt,omitempty"`
+	Reminders int    `json:"reminders,omitempty"`
 }
 
 // idleStateFile is what survives a restart: the reported episodes (so a
@@ -334,7 +353,8 @@ func (d *idleDeps) loadStateLocked() {
 			continue
 		}
 		at, _ := time.Parse(time.RFC3339, e.SentAt)
-		d.sent[e.Key] = idleSent{MsgID: e.MsgID, SentAt: at}
+		first, _ := time.Parse(time.RFC3339, e.FirstAt)
+		d.sent[e.Key] = idleSent{MsgID: e.MsgID, SentAt: at, FirstAt: first, Reminders: max(e.Reminders, 0)}
 	}
 	d.batch = st.Batch
 	d.opened, _ = time.Parse(time.RFC3339, st.BatchOpened)
@@ -360,11 +380,14 @@ func (d *idleDeps) saveStateLocked() {
 		st.Sent = make([]idleSentFile, 0, len(keys))
 		for _, k := range keys {
 			e := d.sent[k]
-			at := ""
+			f := idleSentFile{Key: k, MsgID: e.MsgID, Reminders: e.Reminders}
 			if !e.SentAt.IsZero() {
-				at = e.SentAt.UTC().Format(time.RFC3339)
+				f.SentAt = e.SentAt.UTC().Format(time.RFC3339)
 			}
-			st.Sent = append(st.Sent, idleSentFile{Key: k, MsgID: e.MsgID, SentAt: at})
+			if !e.FirstAt.IsZero() {
+				f.FirstAt = e.FirstAt.UTC().Format(time.RFC3339)
+			}
+			st.Sent = append(st.Sent, f)
 		}
 	}
 	if st.Batch == nil {
@@ -619,13 +642,27 @@ func (d *idleDeps) inBatchLocked(key string) bool {
 	return false
 }
 
-// idleReminderPhrase is the marker on a repeat of the same message. The
-// hour count comes from idleReminderEvery, so the line and the wait agree.
-func idleReminderPhrase() string {
-	if idleReminderEvery%time.Hour == 0 {
-		return fmt.Sprintf("idle (reminder, %dh same message)", int(idleReminderEvery/time.Hour))
+// idleReminderGap is the wait from the last delivery to the next reminder
+// once n reminders of the same message went out: idleReminderEvery, doubled
+// for each reminder, never more than idleReminderCap.
+func idleReminderGap(n int) time.Duration {
+	gap := idleReminderEvery
+	for i := 0; i < n && gap < idleReminderCap; i++ {
+		gap *= 2
 	}
-	return fmt.Sprintf("idle (reminder, %s same message)", idleReminderEvery)
+	return min(gap, idleReminderCap)
+}
+
+// idleReminderPhrase is the marker on a repeat of the same message. The hour
+// count is the time since the message's first delivery, rounded down; a line
+// with no first delivery (a batch from before the field) says
+// idleReminderEvery, the first gap.
+func idleReminderPhrase(e idleEvent, now time.Time) string {
+	elapsed := idleReminderEvery
+	if !e.First.IsZero() {
+		elapsed = max(now.Sub(e.First), 0)
+	}
+	return fmt.Sprintf("idle (reminder, %dh same message)", int(elapsed/time.Hour))
 }
 
 // idleDetectLocked runs one poll over the live rows and queues an event per
@@ -636,8 +673,8 @@ func idleReminderPhrase() string {
 // a message already sent. Finished uses that same dedupe: one send per last
 // message, then a reminder after idleReminderEvery.
 // The same message queues one reminder after idleReminderEvery, then again
-// after each further gap. A new last message waits the normal idle or shell
-// gap.
+// after each further gap (idleReminderGap: it doubles up to idleReminderCap).
+// A new last message waits the normal idle or shell gap.
 func (s *server) idleDetectLocked(cfg idleConfig, sessions []Session, now time.Time) bool {
 	d := &s.idle
 	changed := false
@@ -698,13 +735,13 @@ func (s *server) idleDetectLocked(cfg idleConfig, sessions []Session, now time.T
 		// only queued stays unbound until it is delivered.
 		if d.reported[key] && !d.inBatchLocked(key) {
 			if _, ok := d.sent[key]; !ok {
-				d.sent[key] = idleSent{MsgID: msgID, SentAt: now}
+				d.sent[key] = idleSent{MsgID: msgID, SentAt: now, FirstAt: now}
 				changed = true
 			}
 		}
 		if d.sentCoversLocked(key, msgID) {
 			prev := d.sent[key]
-			if now.Sub(prev.SentAt) >= idleReminderEvery && !d.inBatchLocked(key) {
+			if now.Sub(prev.SentAt) >= idleReminderGap(prev.Reminders) && !d.inBatchLocked(key) {
 				if cards == nil {
 					cards = s.fleetSessionCards()
 				}
@@ -716,6 +753,7 @@ func (s *server) idleDetectLocked(cfg idleConfig, sessions []Session, now time.T
 					Key:      key,
 					MsgID:    msgID,
 					Reminder: true,
+					First:    prev.firstAt(),
 					PID:      row.PID,
 					Status:   idleStatus(row.Status),
 					Tmux:     idleTmux(row.Tmux),
@@ -960,14 +998,14 @@ func idleMessage(events []idleEvent, now time.Time, status func(string) string) 
 		if t, st, ok := idleFinished(e, status); ok {
 			head := "finished:"
 			if e.Reminder {
-				head = "finished" + strings.TrimPrefix(idleReminderPhrase(), "idle") + ":"
+				head = "finished" + strings.TrimPrefix(idleReminderPhrase(e, now), "idle") + ":"
 			}
 			parts = append(parts, fmt.Sprintf("%s %d %s %s %s", head, e.PID, e.Tmux, t, st))
 			continue
 		}
 		head := "idle:"
 		if e.Reminder {
-			head = idleReminderPhrase() + ":"
+			head = idleReminderPhrase(e, now) + ":"
 		}
 		parts = append(parts, fmt.Sprintf("%s %d %s %s (%d min) \"%s\"",
 			head, e.PID, e.Status, e.Tmux, int(now.Sub(e.Since)/time.Minute), e.Label))
@@ -1069,6 +1107,16 @@ func (s *server) idleDeliver(target, text string) (code, tmux string) {
 	return "sent", tmux
 }
 
+// idleDelivered is the sent entry for e once it is delivered at now. A
+// reminder of the stored message counts one more reminder and keeps its first
+// delivery; any other line is a first delivery and starts both again.
+func idleDelivered(prev idleSent, had bool, e idleEvent, now time.Time) idleSent {
+	if had && e.Reminder && prev.MsgID == e.MsgID {
+		return idleSent{MsgID: e.MsgID, SentAt: now, FirstAt: prev.firstAt(), Reminders: prev.Reminders + 1}
+	}
+	return idleSent{MsgID: e.MsgID, SentAt: now, FirstAt: now}
+}
+
 // idleSendLocked sends the pending batch when its window has run and the last
 // message is at least batchSeconds old. Ended episodes are dropped first;
 // when none is left, nothing is sent. A refusal keeps the batch for the next
@@ -1092,8 +1140,9 @@ func (s *server) idleSendLocked(cfg idleConfig, now time.Time) bool {
 	code, tmux := s.idleDeliver(cfg.Target, idleMessage(live, now, func(t string) string { return s.idleTicketStatus(t, now) }))
 	switch code {
 	case "sent", "not_submitted":
-		// Delivery, not queue time, starts the reminder gap. not_submitted
-		// counts as delivered: the text is already in the box.
+		// Delivery, not queue time, starts the reminder gap and counts the
+		// reminder. not_submitted counts as delivered: the text is already
+		// in the box.
 		if d.sent == nil {
 			d.sent = map[string]idleSent{}
 		}
@@ -1101,7 +1150,8 @@ func (s *server) idleSendLocked(cfg idleConfig, now time.Time) bool {
 			d.reported = map[string]bool{}
 		}
 		for _, e := range d.batch {
-			d.sent[e.Key] = idleSent{MsgID: e.MsgID, SentAt: now}
+			prev, had := d.sent[e.Key]
+			d.sent[e.Key] = idleDelivered(prev, had, e, now)
 			d.reported[e.Key] = true
 		}
 		if code == "sent" {

@@ -895,15 +895,224 @@ func TestIdleEventsSameMessageWaitsForTheReminder(t *testing.T) {
 		t.Fatalf("reminder not queued: typed %q batch %+v", rig.typed, rig.s.idle.batch)
 	}
 	rig.tick(60 * time.Second)
-	mark := idleReminderPhrase() + ":"
-	if len(rig.typed) != 2 || !strings.Contains(rig.typed[1], mark+" 4242 idle slack:0.0") {
+	if len(rig.typed) != 2 || !strings.Contains(rig.typed[1], "idle (reminder, 4h same message): 4242 idle slack:0.0") {
 		t.Fatalf("4h reminder: %q", rig.typed)
+	}
+	// The second gap is twice the first.
+	rig.tick(idleReminderEvery)
+	rig.tick(60 * time.Second)
+	if len(rig.typed) != 2 {
+		t.Fatalf("second reminder after 4h: %q", rig.typed)
 	}
 	rig.tick(idleReminderEvery)
 	rig.tick(60 * time.Second)
-	if len(rig.typed) != 3 || !strings.Contains(rig.typed[2], mark+" 4242 idle slack:0.0") {
-		t.Fatalf("8h reminder: %q", rig.typed)
+	if len(rig.typed) != 3 || !strings.Contains(rig.typed[2], "idle (reminder, 12h same message): 4242 idle slack:0.0") {
+		t.Fatalf("12h reminder: %q", rig.typed)
 	}
+}
+
+// idleSendReminder runs the clock to the moment the next reminder of key is
+// due (one minute short first, to show it is not early), then one batch
+// window to deliver it. It fails unless exactly one more line went out.
+func idleSendReminder(t *testing.T, rig *idleRig, key string, gap time.Duration) string {
+	t.Helper()
+	n := len(rig.typed)
+	last := rig.s.idle.sent[key].SentAt
+	rig.tick(last.Add(gap - time.Minute).Sub(rig.now))
+	if len(rig.s.idle.batch) != 0 || len(rig.typed) != n {
+		t.Fatalf("reminder before the %s gap: batch %+v typed %q", gap, rig.s.idle.batch, rig.typed)
+	}
+	rig.tick(time.Minute)
+	if len(rig.s.idle.batch) != 1 || !rig.s.idle.batch[0].Reminder {
+		t.Fatalf("reminder not queued at the %s gap: batch %+v", gap, rig.s.idle.batch)
+	}
+	rig.tick(60 * time.Second)
+	if len(rig.typed) != n+1 {
+		t.Fatalf("reminder not sent at the %s gap: %q", gap, rig.typed)
+	}
+	return rig.typed[n]
+}
+
+func TestIdleReminderGap(t *testing.T) {
+	want := []time.Duration{4 * time.Hour, 8 * time.Hour, 16 * time.Hour, 24 * time.Hour, 24 * time.Hour}
+	for n, w := range want {
+		if got := idleReminderGap(n); got != w {
+			t.Errorf("gap after %d reminders = %s, want %s", n, got, w)
+		}
+	}
+	if got := idleReminderGap(1000); got != idleReminderCap {
+		t.Errorf("gap after 1000 reminders = %s, want the cap", got)
+	}
+	if got := idleReminderGap(-1); got != idleReminderEvery {
+		t.Errorf("gap after -1 reminders = %s, want the base", got)
+	}
+}
+
+func TestIdleEventsReminderBacksOff(t *testing.T) {
+	rig := newIdleRig(t, idleCfgOn)
+	rig.s.idle.lastMessage = func(Session) (string, bool) { return "msg-1", true }
+	rig.rows = []Session{fleetRow(), worker(51, "z", "idle", "z:0.0")}
+	rig.tick(0)
+	rig.run(2 * time.Minute)
+	if len(rig.typed) != 1 {
+		t.Fatalf("first: %q", rig.typed)
+	}
+	const key = "51:z"
+	first := rig.s.idle.sent[key].SentAt
+	if e := rig.s.idle.sent[key]; e.FirstAt != first || e.Reminders != 0 {
+		t.Fatalf("after the report: %+v", e)
+	}
+	// Each reminder lands one gap after the last delivery, and its line
+	// counts whole hours from the first one: 4h+1m, 12h+2m, 28h+3m, ...
+	steps := []struct {
+		gap   time.Duration
+		hours int
+	}{
+		{4 * time.Hour, 4}, {8 * time.Hour, 12}, {16 * time.Hour, 28}, {24 * time.Hour, 52}, {24 * time.Hour, 76},
+	}
+	for i, st := range steps {
+		line := idleSendReminder(t, rig, key, st.gap)
+		want := fmt.Sprintf("idle (reminder, %dh same message): 51 idle z:0.0", st.hours)
+		if !strings.Contains(line, want) {
+			t.Fatalf("reminder %d: %q, want %q", i+1, line, want)
+		}
+		e := rig.s.idle.sent[key]
+		if e.Reminders != i+1 || e.FirstAt != first || e.SentAt != rig.now {
+			t.Fatalf("reminder %d: sent entry %+v", i+1, e)
+		}
+	}
+	// The count survives a restart.
+	rig.s.idle = idleDeps{}
+	rig.useDir(rig.s)
+	rig.s.idle.lastMessage = func(Session) (string, bool) { return "msg-1", true }
+	rig.tick(0)
+	if e := rig.s.idle.sent[key]; e.Reminders != len(steps) || !e.FirstAt.Equal(first) {
+		t.Fatalf("after restart: %+v", e)
+	}
+	idleSendReminder(t, rig, key, idleReminderCap)
+}
+
+func TestIdleEventsFinishedReminderSaysTheRealHours(t *testing.T) {
+	rig := newIdleRig(t, idleCfgOn)
+	rig.s.idle.lastMessage = func(Session) (string, bool) { return "msg-1", true }
+	rig.rows = []Session{fleetRow(), worker(2403923, "g", "idle", groupedIdleTmux)}
+	// The cached statuses would age out over the hours; pin them.
+	rig.s.idle.ticketStatus = func(id string) string {
+		return map[string]string{"DR-5241": "testing", "DR-5243": "done", "DR-5242": "complete"}[id]
+	}
+	rig.run(3 * time.Minute)
+	if len(rig.typed) != 1 {
+		t.Fatalf("first: %q", rig.typed)
+	}
+	key := idleKey(rig.rows[1])
+	idleSendReminder(t, rig, key, 4*time.Hour)
+	line := idleSendReminder(t, rig, key, 8*time.Hour)
+	if !strings.Contains(line, "finished (reminder, 12h same message): 2403923 "+groupedIdleTmux+" DR-5241 testing") {
+		t.Fatalf("second finished reminder: %q", line)
+	}
+}
+
+func TestIdleEventsNewMessageResetsTheReminderBackoff(t *testing.T) {
+	rig := newIdleRig(t, idleCfgOn)
+	msg := "msg-1"
+	rig.s.idle.lastMessage = func(Session) (string, bool) { return msg, true }
+	rig.rows = []Session{fleetRow(), worker(51, "z", "idle", "z:0.0")}
+	rig.tick(0)
+	rig.run(2 * time.Minute)
+	const key = "51:z"
+	idleSendReminder(t, rig, key, 4*time.Hour)
+	idleSendReminder(t, rig, key, 8*time.Hour)
+	msg = "msg-2"
+	rig.run(3 * time.Minute)
+	if len(rig.typed) != 4 || strings.Contains(rig.typed[3], "reminder") {
+		t.Fatalf("new message: %q", rig.typed)
+	}
+	e := rig.s.idle.sent[key]
+	if e.MsgID != "msg-2" || e.Reminders != 0 || e.FirstAt != e.SentAt {
+		t.Fatalf("new message entry: %+v", e)
+	}
+	line := idleSendReminder(t, rig, key, 4*time.Hour)
+	if !strings.Contains(line, "idle (reminder, 4h same message): 51 idle z:0.0") {
+		t.Fatalf("first reminder of the new message: %q", line)
+	}
+}
+
+// A state file from before the backoff has no reminder count and no first
+// delivery: it reads as none sent yet, first delivery = sentAt.
+func TestIdleEventsOldStateReadsAsNoReminders(t *testing.T) {
+	rig := newIdleRig(t, idleCfgOn)
+	rig.s.idle.lastMessage = func(Session) (string, bool) { return "msg-1", true }
+	rig.rows = []Session{fleetRow(), worker(51, "z", "idle", "z:0.0")}
+	sentAt := rig.now.Add(-3 * time.Hour)
+	old := fmt.Sprintf(`{"reported":["51:z"],"sent":[{"key":"51:z","msgId":"msg-1","sentAt":%q}],"batch":[]}`,
+		sentAt.Format(time.RFC3339))
+	state := filepath.Join(rig.dir, "state", "idle-events-state.json")
+	if err := os.MkdirAll(filepath.Dir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rig.tick(0)
+	const key = "51:z"
+	if e := rig.s.idle.sent[key]; e.Reminders != 0 || !e.FirstAt.IsZero() || !e.firstAt().Equal(sentAt) {
+		t.Fatalf("loaded: %+v", e)
+	}
+	line := idleSendReminder(t, rig, key, 4*time.Hour)
+	if !strings.Contains(line, "idle (reminder, 4h same message): 51 idle z:0.0") {
+		t.Fatalf("reminder: %q", line)
+	}
+	e := rig.s.idle.sent[key]
+	if e.Reminders != 1 || !e.FirstAt.Equal(sentAt) {
+		t.Fatalf("after the reminder: %+v", e)
+	}
+	data, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st idleStateFile
+	if json.Unmarshal(data, &st) != nil || len(st.Sent) != 1 || st.Sent[0].Reminders != 1 ||
+		st.Sent[0].FirstAt != sentAt.UTC().Format(time.RFC3339) {
+		t.Fatalf("state %s", data)
+	}
+	line = idleSendReminder(t, rig, key, 8*time.Hour)
+	if !strings.Contains(line, "idle (reminder, 12h same message)") {
+		t.Fatalf("second reminder: %q", line)
+	}
+}
+
+// A refused delivery keeps the reminder in the batch and does not count it:
+// the gap after it is still the one for the reminder that finally went out.
+func TestIdleEventsRefusedReminderDoesNotAdvanceTheBackoff(t *testing.T) {
+	rig := newIdleRig(t, idleCfgOn)
+	rig.s.idle.lastMessage = func(Session) (string, bool) { return "msg-1", true }
+	rig.rows = []Session{fleetRow(), worker(51, "z", "idle", "z:0.0")}
+	rig.tick(0)
+	rig.run(2 * time.Minute)
+	const key = "51:z"
+	before := rig.s.idle.sent[key]
+	rig.tick(4 * time.Hour)
+	if len(rig.s.idle.batch) != 1 || !rig.s.idle.batch[0].Reminder {
+		t.Fatalf("reminder not queued: %+v", rig.s.idle.batch)
+	}
+	rig.captures = []string{boxCapture("half a thought")}
+	rig.tick(60 * time.Second)
+	rig.tick(60 * time.Second)
+	if len(rig.typed) != 1 || len(rig.s.idle.batch) != 1 {
+		t.Fatalf("refused: typed %q batch %+v", rig.typed, rig.s.idle.batch)
+	}
+	if e := rig.s.idle.sent[key]; e != before {
+		t.Fatalf("refusal changed the sent entry: %+v, was %+v", e, before)
+	}
+	rig.captures = nil
+	rig.tick(30 * time.Second)
+	if len(rig.typed) != 2 || !strings.Contains(rig.typed[1], "idle (reminder, 4h same message)") {
+		t.Fatalf("retry: %q", rig.typed)
+	}
+	if e := rig.s.idle.sent[key]; e.Reminders != 1 || e.SentAt != rig.now || e.FirstAt != before.FirstAt {
+		t.Fatalf("after delivery: %+v", e)
+	}
+	idleSendReminder(t, rig, key, 8*time.Hour)
 }
 
 func TestIdleEventsNewMessageReportsAgain(t *testing.T) {

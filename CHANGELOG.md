@@ -491,6 +491,13 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Idle events back off their reminders. A session that stays on the same
+  last message is reminded 4 h after the report, then the gap doubles (8 h,
+  16 h) up to 24 h, so reminders land at about 4 h, 12 h, 28 h, 52 h, …
+  instead of every 4 h. The line says the real time since the first
+  delivery, `idle (reminder, 12h same message)`. The count lives in the
+  state file's `sent` entries (`reminders`, `firstAt`); a new message starts
+  it again, and an older state file reads as no reminders yet.
 - The FLEET view no longer moves the list when the selection changes. Each
   card is one list line; the selected card shows in full in a details panel
   under a rule, which starts on the same row for every card. A long list
