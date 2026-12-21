@@ -48,8 +48,8 @@ type summaryCache struct {
 }
 
 // retryAfterError is a failure that knows how long until a retry could
-// help: summarize's breaker (info_summarize.go) returns one for every failure
-// it counts and while it blocks. getOrFetch keeps a failed entry that long
+// help: summarize (info_summarize.go) returns one for every failed run but a
+// cancellation, and for a run its breaker refuses. getOrFetch keeps a failed entry that long
 // (at least failTTL, at most successTTL), so an open breaker is not probed
 // again every failTTL by a cu fetch that cannot be summarized anyway.
 type retryAfterError struct {

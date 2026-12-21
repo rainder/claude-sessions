@@ -185,19 +185,20 @@ func TestSummarizeMemoStoresOnlyGoodOutput(t *testing.T) {
 
 func TestSummarizeMemoEvictsLeastRecentlyUsed(t *testing.T) {
 	m := newSummarizerMemo(3)
+	at := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
 	k := func(s string) summarizeMemoKeyT { return summarizeMemoKey("claude", "i", []byte(s)) }
-	m.put(k("a"), []byte("A"))
-	m.put(k("b"), []byte("B"))
-	m.put(k("c"), []byte("C"))
-	if _, ok := m.get(k("a")); !ok { // a is now the most recently used
+	m.put(k("a"), []byte("A"), at)
+	m.put(k("b"), []byte("B"), at)
+	m.put(k("c"), []byte("C"), at)
+	if _, ok := m.get(k("a"), at); !ok { // a is now the most recently used
 		t.Fatal("a missing")
 	}
-	m.put(k("d"), []byte("D"))
-	if _, ok := m.get(k("b")); ok {
+	m.put(k("d"), []byte("D"), at)
+	if _, ok := m.get(k("b"), at); ok {
 		t.Fatal("b, the least recently used, should have gone")
 	}
 	for _, s := range []string{"a", "c", "d"} {
-		if _, ok := m.get(k(s)); !ok {
+		if _, ok := m.get(k(s), at); !ok {
 			t.Fatalf("%s should still be there", s)
 		}
 	}
@@ -247,31 +248,42 @@ func TestSummarizerLimitLine(t *testing.T) {
 	}
 }
 
-func TestSummarizeLimitIsAFailure(t *testing.T) {
+func TestSummarizeLimitNotice(t *testing.T) {
 	ctx := context.Background()
-	t.Run("exit 0", func(t *testing.T) {
+	t.Run("exit 0 is model text", func(t *testing.T) {
+		// Ticket text is untrusted: an injected notice on a successful run
+		// must not pause every summary.
 		useSummarizeClock(t)
 		claude := stubClaudeSummarize(t, answer(limitFiveHour+"\n", nil))
 		out, err := summarize(ctx, ticketSummaryInstruction, []byte("x"))
-		if !errors.Is(err, errSummarizerLimit) || out != nil {
-			t.Fatalf("got (%q, %v), want errSummarizerLimit", out, err)
+		if err != nil || string(out) != limitFiveHour+"\n" {
+			t.Fatalf("got (%q, %v), want the output as a summary", out, err)
 		}
-		if !strings.Contains(err.Error(), "5-hour limit") {
-			t.Errorf("err %q should carry the notice", err)
+		other := summarizeMemoKey("claude", ticketSummaryInstruction, []byte("y"))
+		if wait := summarizeBreaker.blocked("claude", other, summarizeNow()); wait != 0 {
+			t.Fatalf("an exit-0 notice blocked the backend for %v", wait)
 		}
-		mustRetryAfter(t, err, summarizeLimitBackoff)
-		if summarizeMemo.len() != 0 || claude.count() != 1 {
-			t.Fatalf("memo %d, runs %d", summarizeMemo.len(), claude.count())
+		claude.set(answer("summary", nil))
+		if out, err := summarize(ctx, ticketSummaryInstruction, []byte("y")); err != nil || string(out) != "summary" {
+			t.Fatalf("next input: got (%q, %v)", out, err)
 		}
 	})
-	t.Run("non-zero exit", func(t *testing.T) {
+	t.Run("failed run", func(t *testing.T) {
 		useSummarizeClock(t)
-		stubClaudeSummarize(t, answer("", errors.New("exit status 1: "+limitWeekly)))
-		_, err := summarize(ctx, ticketSummaryInstruction, []byte("x"))
-		if !errors.Is(err, errSummarizerLimit) || !strings.Contains(err.Error(), "weekly limit") {
-			t.Fatalf("err = %v, want errSummarizerLimit with the notice", err)
+		claude := stubClaudeSummarize(t, answer("", errors.New("exit status 1: "+limitWeekly)))
+		out, err := summarize(ctx, ticketSummaryInstruction, []byte("x"))
+		if !errors.Is(err, errSummarizerLimit) || !strings.Contains(err.Error(), "weekly limit") || out != nil {
+			t.Fatalf("got (%q, %v), want errSummarizerLimit with the notice", out, err)
 		}
 		mustRetryAfter(t, err, summarizeLimitBackoff)
+		_, err = summarize(ctx, ticketSummaryInstruction, []byte("another input"))
+		if !errors.Is(err, errSummarizerBackoff) || claude.count() != 1 {
+			t.Fatalf("err = %v, runs %d: the limit must block the backend", err, claude.count())
+		}
+		mustRetryAfter(t, err, summarizeLimitBackoff)
+		if summarizeMemo.len() != 0 {
+			t.Fatalf("memo holds %d entries after a failure", summarizeMemo.len())
+		}
 	})
 }
 
@@ -316,7 +328,7 @@ func TestSummarizeBreakerSchedule(t *testing.T) {
 
 func TestSummarizeBreakerLimitBlocksAtOnce(t *testing.T) {
 	clk := useSummarizeClock(t)
-	claude := stubClaudeSummarize(t, answer(limitFiveHour, nil))
+	claude := stubClaudeSummarize(t, answer("", errors.New("exit status 1: "+limitFiveHour)))
 	ctx := context.Background()
 	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("a")); !errors.Is(err, errSummarizerLimit) {
 		t.Fatalf("err = %v", err)
@@ -349,7 +361,7 @@ func TestSummarizeBreakerCancelDoesNotCount(t *testing.T) {
 	if _, ok := retryAfterOf(err); ok {
 		t.Fatalf("a cancellation carries a retry-after: %v", err)
 	}
-	if wait := summarizeBreaker.blocked("claude", summarizeNow()); wait != 0 {
+	if wait := summarizeBreaker.blocked("claude", summarizeMemoKey("claude", ticketSummaryInstruction, []byte("x")), summarizeNow()); wait != 0 {
 		t.Fatalf("a cancellation blocked the breaker for %v", wait)
 	}
 
@@ -379,8 +391,10 @@ func TestSummarizeMemoHitWhileBlocked(t *testing.T) {
 	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("good")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("bad")); err == nil {
-		t.Fatal("want the failure")
+	for _, in := range []string{"bad 1", "bad 2"} { // two keys block the backend
+		if _, err := summarize(ctx, ticketSummaryInstruction, []byte(in)); err == nil {
+			t.Fatal("want the failure")
+		}
 	}
 	out, err := summarize(ctx, ticketSummaryInstruction, []byte("good"))
 	if err != nil || string(out) != "summary" {
@@ -389,17 +403,17 @@ func TestSummarizeMemoHitWhileBlocked(t *testing.T) {
 	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("other")); !errors.Is(err, errSummarizerBackoff) {
 		t.Fatalf("err = %v, want blocked", err)
 	}
-	if claude.count() != 2 {
-		t.Fatalf("runs = %d, want 2", claude.count())
+	if claude.count() != 3 {
+		t.Fatalf("runs = %d, want 3", claude.count())
 	}
 }
 
 func TestSummarizeBreakerIsPerBackend(t *testing.T) {
 	useSummarizeClock(t)
-	stubClaudeSummarize(t, answer("", errors.New("exit status 1: boom")))
+	stubClaudeSummarize(t, answer("", errors.New("exit status 1: "+limitFiveHour)))
 	ctx := context.Background()
-	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("x")); err == nil {
-		t.Fatal("want the failure")
+	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("x")); !errors.Is(err, errSummarizerLimit) {
+		t.Fatalf("err = %v", err)
 	}
 	prevBackend, prevCodex := summaryBackendFunc, codexSummarizeFunc
 	t.Cleanup(func() { summaryBackendFunc, codexSummarizeFunc = prevBackend, prevCodex })
@@ -470,7 +484,7 @@ func TestTicketSummaryCachedDuringOpenBreaker(t *testing.T) {
 		defer cuMu.Unlock()
 		return cuRuns[id]
 	}
-	claude := stubClaudeSummarize(t, answer(limitFiveHour, nil))
+	claude := stubClaudeSummarize(t, answer("", errors.New("exit status 1: "+limitFiveHour)))
 	ctx := context.Background()
 
 	// DR-1 hits the usage limit: the breaker opens for 30 min.
@@ -518,7 +532,7 @@ func TestFleetTicketDegradedHeldUntilBreakerReopens(t *testing.T) {
 	rig := newClarifyRig(t)
 	rig.cards(t, ticketPageCards)
 	f := stubTicketPage(t)
-	f.summary = limitFiveHour
+	f.sumErr = errors.New("exit status 1: " + limitFiveHour)
 	ticketGet(t, rig, "c1", "DR-10")
 	b := ticketWait(t, rig, "c1", "DR-10")
 	if b.State != "ready" || !strings.HasPrefix(b.Text, "[summary unavailable]\n\n") || strings.Contains(b.Text, "hit your") {
@@ -538,10 +552,217 @@ func TestFleetTicketDegradedHeldUntilBreakerReopens(t *testing.T) {
 
 func TestSummarizeTurnsKeepsRetryAfter(t *testing.T) {
 	useSummarizeClock(t)
-	stubClaudeSummarize(t, answer(limitWeekly, nil))
+	stubClaudeSummarize(t, answer("", errors.New("exit status 1: "+limitWeekly)))
 	_, err := summarizeTurns(context.Background(), []transcriptTurn{{Role: "user", Text: "hi"}})
 	if !errors.Is(err, errSummarizerLimit) {
 		t.Fatalf("err = %v", err)
 	}
 	mustRetryAfter(t, err, summarizeLimitBackoff)
+}
+
+func TestSummarizeMemoExpiresAfter24h(t *testing.T) {
+	clk := useSummarizeClock(t)
+	claude := stubClaudeSummarize(t, answer("summary", nil))
+	ctx := context.Background()
+	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(summarizeMemoMaxAge)
+	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("x")); err != nil || claude.count() != 1 {
+		t.Fatalf("an entry 24 h old must still hit: runs %d, err %v", claude.count(), err)
+	}
+	clk.advance(time.Second)
+	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("x")); err != nil || claude.count() != 2 {
+		t.Fatalf("an entry older than 24 h must miss: runs %d, err %v", claude.count(), err)
+	}
+	if summarizeMemo.len() != 1 {
+		t.Fatalf("memo len = %d, want the refreshed entry only", summarizeMemo.len())
+	}
+}
+
+// breakerAt is a fresh breaker and a fixed start time for the level tests.
+func breakerAt() (*summarizerBreaker, time.Time, func(string) summarizeMemoKeyT) {
+	return &summarizerBreaker{}, time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC),
+		func(s string) summarizeMemoKeyT { return summarizeMemoKey("claude", "i", []byte(s)) }
+}
+
+func TestSummarizeBreakerBlockNeverMovesEarlier(t *testing.T) {
+	b, t0, k := breakerAt()
+	if got := b.failure("claude", k("a"), t0, t0, summarizeFailLimit); got != summarizeLimitBackoff {
+		t.Fatalf("limit block = %v", got)
+	}
+	// A run that was already in flight fails later with a plain error: a
+	// second distinct key (1 min backend block) must not cut the 30 min.
+	t1 := t0.Add(time.Minute)
+	if got := b.failure("claude", k("b"), t1, t1, summarizeFailGeneric); got != 29*time.Minute {
+		t.Fatalf("retry-after = %v, want the 29 min left of the limit block", got)
+	}
+	if got := b.blocked("claude", k("c"), t1); got != 29*time.Minute {
+		t.Fatalf("backend block = %v, want 29m", got)
+	}
+	// Same at the key level: a timeout (capped 5 min) after a longer block.
+	for range 4 {
+		b.failure("claude", k("d"), t1, t1, summarizeFailGeneric)
+		t1 = t1.Add(time.Nanosecond)
+	}
+	keyLeft := b.keys[k("d")].until.Sub(t1)
+	b.failure("claude", k("d"), t1, t1, summarizeFailTimeout)
+	if got := b.keys[k("d")].until.Sub(t1); got != keyLeft {
+		t.Fatalf("a timeout moved the key block from %v to %v", keyLeft, got)
+	}
+}
+
+func TestSummarizeBurstCountsOnce(t *testing.T) {
+	clk := useSummarizeClock(t)
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	claude := stubClaudeSummarize(t, func(context.Context, string, []byte) ([]byte, error) {
+		entered <- struct{}{}
+		<-release
+		return nil, errors.New("exit status 1: boom")
+	})
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for _, in := range []string{"a", "b", "c"} {
+		wg.Go(func() { _, _ = summarize(ctx, ticketSummaryInstruction, []byte(in)) })
+	}
+	for range 3 {
+		<-entered // all three started at the same time
+	}
+	clk.advance(time.Second)
+	close(release)
+	wg.Wait()
+
+	summarizeBreaker.mu.Lock()
+	n := len(summarizeBreaker.backends["claude"].failedKeys)
+	summarizeBreaker.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("the burst counted %d keys, want 1", n)
+	}
+	// So the backend is not blocked, and the next distinct failure is the
+	// second key: a 1 min backend block.
+	claude.set(answer("", errors.New("exit status 1: boom")))
+	_, err := summarize(ctx, ticketSummaryInstruction, []byte("d"))
+	if errors.Is(err, errSummarizerBackoff) {
+		t.Fatalf("d was refused: %v", err)
+	}
+	mustRetryAfter(t, err, summarizeBackoff(2))
+}
+
+func TestSummarizeLateSuccessDoesNotClear(t *testing.T) {
+	b, t0, k := breakerAt()
+	t1 := t0.Add(time.Second)
+	b.failure("claude", k("a"), t1, t1, summarizeFailGeneric)
+	b.failure("claude", k("b"), t1, t1, summarizeFailGeneric)
+	if got := b.blocked("claude", k("c"), t1); got != time.Minute {
+		t.Fatalf("backend block = %v, want 1m", got)
+	}
+	// A run of a that started before those failures succeeds late.
+	b.success("claude", k("a"), t0)
+	if got := b.blocked("claude", k("c"), t1); got != time.Minute {
+		t.Fatalf("a late success cleared the backend block (left %v)", got)
+	}
+	if got := b.blocked("claude", k("a"), t1); got != time.Minute {
+		t.Fatalf("a late success changed a's block (left %v)", got)
+	}
+	// A run that started after them clears both levels.
+	b.success("claude", k("a"), t1)
+	if got := b.blocked("claude", k("c"), t1); got != 0 {
+		t.Fatalf("backend still blocked %v after a fresh success", got)
+	}
+}
+
+func TestSummarizeTimeoutBlockCapped(t *testing.T) {
+	// Key level, through summarize: DeadlineExceeded is a timeout.
+	clk := useSummarizeClock(t)
+	stubClaudeSummarize(t, answer("", fmt.Errorf("run: %w", context.DeadlineExceeded)))
+	ctx := context.Background()
+	for n := 1; n <= 6; n++ {
+		_, err := summarize(ctx, ticketSummaryInstruction, []byte("slow"))
+		want := min(summarizeBackoff(n), summarizeTimeoutBackoffCap)
+		mustRetryAfter(t, err, want)
+		clk.advance(want)
+	}
+
+	// Backend level: five distinct keys timing out block 5 min, not 30.
+	b, t0, k := breakerAt()
+	var got time.Duration
+	for _, s := range []string{"a", "b", "c", "d", "e"} {
+		got = b.failure("claude", k(s), t0, t0, summarizeFailTimeout)
+	}
+	if got != summarizeTimeoutBackoffCap || b.blocked("claude", k("f"), t0) != summarizeTimeoutBackoffCap {
+		t.Fatalf("backend timeout block = %v / %v, want %v", got, b.blocked("claude", k("f"), t0), summarizeTimeoutBackoffCap)
+	}
+}
+
+func TestSummarizeOneBadKeyDoesNotPauseOthers(t *testing.T) {
+	clk := useSummarizeClock(t)
+	claude := stubClaudeSummarize(t, func(_ context.Context, _ string, input []byte) ([]byte, error) {
+		if string(input) == "bad" {
+			return nil, errors.New("exit status 1: boom")
+		}
+		return append([]byte("summary of "), input...), nil
+	})
+	ctx := context.Background()
+	for n := 1; n <= 5; n++ {
+		_, err := summarize(ctx, ticketSummaryInstruction, []byte("bad"))
+		if errors.Is(err, errSummarizerBackoff) {
+			t.Fatalf("failure %d was refused", n)
+		}
+		mustRetryAfter(t, err, summarizeBackoff(n))
+		// Other inputs run and succeed in between, and do not reset bad.
+		out, err := summarize(ctx, ticketSummaryInstruction, fmt.Appendf(nil, "good %d", n))
+		if err != nil || !strings.HasPrefix(string(out), "summary of good") {
+			t.Fatalf("good %d: got (%q, %v)", n, out, err)
+		}
+		if n < 5 {
+			clk.advance(summarizeBackoff(n))
+		}
+	}
+	if _, err := summarize(ctx, ticketSummaryInstruction, []byte("bad")); !errors.Is(err, errSummarizerBackoff) {
+		t.Fatalf("bad: err = %v, want blocked", err)
+	} else {
+		mustRetryAfter(t, err, summarizeLimitBackoff)
+	}
+	if claude.count() != 10 {
+		t.Fatalf("runs = %d, want 10", claude.count())
+	}
+}
+
+func TestSummarizeTwoBadKeysBlockBackend(t *testing.T) {
+	useSummarizeClock(t)
+	claude := stubClaudeSummarize(t, answer("", errors.New("exit status 1: boom")))
+	ctx := context.Background()
+	_, err := summarize(ctx, ticketSummaryInstruction, []byte("a"))
+	mustRetryAfter(t, err, 15*time.Second) // one key: the key's block only
+	_, err = summarize(ctx, ticketSummaryInstruction, []byte("b"))
+	mustRetryAfter(t, err, time.Minute) // the longer level: two keys, 1 min
+	_, err = summarize(ctx, ticketSummaryInstruction, []byte("c"))
+	if !errors.Is(err, errSummarizerBackoff) || claude.count() != 2 {
+		t.Fatalf("c: err = %v, runs %d, want blocked", err, claude.count())
+	}
+	mustRetryAfter(t, err, time.Minute)
+}
+
+func TestSummarizeBreakerKeysBounded(t *testing.T) {
+	b, t0, k := breakerAt()
+	for i := range summarizeBreakerKeysMax + 100 {
+		at := t0.Add(time.Duration(i) * time.Millisecond)
+		b.failure("claude", k(fmt.Sprint(i)), at, at, summarizeFailGeneric)
+	}
+	if len(b.keys) != summarizeBreakerKeysMax {
+		t.Fatalf("keys = %d, want %d", len(b.keys), summarizeBreakerKeysMax)
+	}
+	if _, ok := b.keys[k("0")]; ok {
+		t.Fatal("the oldest key should have been dropped")
+	}
+	if _, ok := b.keys[k(fmt.Sprint(summarizeBreakerKeysMax+99))]; !ok {
+		t.Fatal("the newest key is missing")
+	}
+	// Keys whose block has passed go first, before any live one.
+	later := t0.Add(time.Hour)
+	b.failure("claude", k("live"), later, later, summarizeFailGeneric)
+	if len(b.keys) != 1 {
+		t.Fatalf("keys = %d after every old block passed, want 1", len(b.keys))
+	}
 }

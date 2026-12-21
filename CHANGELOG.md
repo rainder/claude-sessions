@@ -516,13 +516,16 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   CLAUDE.md, hooks, skills, plugins or MCP context ($0.005 instead of $0.079
   on a one-line input) and no transcript left under `~/.claude/projects`.
   Every summary goes through one entry point that remembers its last 512
-  answers by backend, instruction and input, so the hourly ticket refresh
-  runs only `cu fetch` unless the ticket text changed. After a failure the
-  summarizer pauses instead of retrying every 15 s: 15 s, 1 min, 5 min,
-  15 min, then 30 min, and 30 min at once on `You've hit your … limit`,
-  which is now a failure, never a summary, whatever the exit code. A
-  ticket that could not be summarized keeps its raw-text fallback until
-  the pause ends, without a new `cu fetch`.
+  answers by backend, instruction and input for 24 h, so the hourly ticket
+  refresh runs only `cu fetch` unless the ticket text changed. After a
+  failure the summarizer pauses instead of retrying every 15 s: an input
+  that keeps failing waits 15 s, 1 min, 5 min, 15 min, then 30 min on its
+  own while other inputs still run; failures of two or more distinct
+  inputs pause the whole backend on the same schedule, and a failed run
+  that reports `You've hit your … limit` pauses it 30 min at once. A
+  timeout pauses at most 5 min. A ticket that could not be summarized
+  keeps its raw-text fallback until the pause ends, without a new
+  `cu fetch`.
 - A TUI row that fills the whole width no longer loses its last character.
   The screen renderer wrote erase-line after it, and with autowrap off the
   cursor sat on that last cell.
