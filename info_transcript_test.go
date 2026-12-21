@@ -250,6 +250,7 @@ func TestSummarizeTurnsEmpty(t *testing.T) {
 }
 
 func TestSummarizeTurnsCallsClaude(t *testing.T) {
+	resetSummarizer(t)
 	prev := claudeSummarizeFunc
 	t.Cleanup(func() { claudeSummarizeFunc = prev })
 	claudeSummarizeFunc = func(ctx context.Context, instruction string, input []byte) ([]byte, error) {
@@ -268,6 +269,7 @@ func TestSummarizeTurnsCallsClaude(t *testing.T) {
 }
 
 func TestSummarizeTurnsClaudeFails(t *testing.T) {
+	resetSummarizer(t)
 	prev := claudeSummarizeFunc
 	t.Cleanup(func() { claudeSummarizeFunc = prev })
 	claudeSummarizeFunc = func(ctx context.Context, instruction string, input []byte) ([]byte, error) {
@@ -298,6 +300,7 @@ func TestFetchConversationSummaryLocalNoTranscript(t *testing.T) {
 }
 
 func TestFetchConversationSummaryLocalSuccess(t *testing.T) {
+	resetSummarizer(t)
 	prev := claudeSummarizeFunc
 	t.Cleanup(func() { claudeSummarizeFunc = prev })
 	claudeSummarizeFunc = func(ctx context.Context, instruction string, input []byte) ([]byte, error) {
@@ -328,6 +331,7 @@ func TestFetchConversationSummaryLocalSuccess(t *testing.T) {
 // on disk invalidates the cache key (mtime/size change) so claude is
 // invoked again.
 func TestFetchConversationSummaryLocalCacheInvalidation(t *testing.T) {
+	resetSummarizer(t)
 	prevFunc := claudeSummarizeFunc
 	t.Cleanup(func() { claudeSummarizeFunc = prevFunc })
 	var calls int
@@ -386,6 +390,7 @@ func TestFetchConversationSummaryLocalCacheInvalidation(t *testing.T) {
 // output through sanitizeTerminalText — the summary text is untrusted and
 // flows straight into a terminal-rendered PreviewResult.Content.
 func TestSummarizeTurnsSanitizesOutput(t *testing.T) {
+	resetSummarizer(t)
 	prev := claudeSummarizeFunc
 	t.Cleanup(func() { claudeSummarizeFunc = prev })
 	claudeSummarizeFunc = func(ctx context.Context, instruction string, input []byte) ([]byte, error) {
@@ -404,6 +409,7 @@ func TestSummarizeTurnsSanitizesOutput(t *testing.T) {
 }
 
 func TestFetchConversationSummaryRemote(t *testing.T) {
+	resetSummarizer(t)
 	prevClaude := claudeSummarizeFunc
 	t.Cleanup(func() { claudeSummarizeFunc = prevClaude })
 	claudeSummarizeFunc = func(ctx context.Context, instruction string, input []byte) ([]byte, error) {

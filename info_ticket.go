@@ -44,7 +44,8 @@ const (
 	// ticketSummaryDegradedSource marks a PreviewResult where cu fetch
 	// succeeded but claude summarization failed — used by
 	// fetchTicketSummaryCached to route this outcome to the cache's short
-	// failTTL instead of its hour-long successTTL, even though
+	// failTTL (or the summarizer breaker's retry-after, when longer)
+	// instead of its hour-long successTTL, even though
 	// fetchTicketSummary itself returns a nil error for it.
 	ticketSummaryDegradedSource = "ticket-degraded"
 )
@@ -73,16 +74,24 @@ func truncRawBytes(s string, n int) string {
 //     blanks when only the LLM leg failed.
 //   - both succeed: returns the trimmed summary.
 func fetchTicketSummary(ctx context.Context, ticketID string) (PreviewResult, error) {
+	r, _, err := fetchTicketSummaryDetail(ctx, ticketID)
+	return r, err
+}
+
+// fetchTicketSummaryDetail is fetchTicketSummary that also returns the
+// summarizer's error behind a degraded result (nil otherwise), so
+// fetchTicketSummaryCached can keep the breaker's retry-after.
+func fetchTicketSummaryDetail(ctx context.Context, ticketID string) (r PreviewResult, summarizeErr, err error) {
 	raw, err := cuFetchFunc(ctx, ticketID)
 	if err != nil {
-		return PreviewResult{}, fmt.Errorf("cu fetch failed: %w", err)
+		return PreviewResult{}, nil, fmt.Errorf("cu fetch failed: %w", err)
 	}
-	summary, err := resolveSummarizeFunc()(ctx, ticketSummaryInstruction, raw)
+	summary, err := summarize(ctx, ticketSummaryInstruction, raw)
 	if err != nil {
 		content := fmt.Sprintf("[summary unavailable: %s]\n\n%s", err, truncRawBytes(string(raw), ticketRawCap))
-		return PreviewResult{Source: ticketSummaryDegradedSource, Label: ticketID, Content: sanitizeTerminalText(content)}, nil
+		return PreviewResult{Source: ticketSummaryDegradedSource, Label: ticketID, Content: sanitizeTerminalText(content)}, err, nil
 	}
-	return PreviewResult{Source: "ticket", Label: ticketID, Content: sanitizeTerminalText(strings.TrimSpace(string(summary)))}, nil
+	return PreviewResult{Source: "ticket", Label: ticketID, Content: sanitizeTerminalText(strings.TrimSpace(string(summary)))}, nil, nil
 }
 
 const (
@@ -97,16 +106,17 @@ const (
 var ticketCache = newSummaryCache(ticketCacheTTL, ticketCacheFailTTL, ticketCacheFetchTimeout, ticketCacheMax)
 
 // fetchTicketSummaryCached wraps fetchTicketSummary in ticketCache, keyed by
-// ticket id — the whole cu+claude pipeline is cached as one unit, since
-// there's no cheap separate "has this ticket changed" check worth doing
-// before deciding to refetch.
+// ticket id. An expired entry runs cu fetch again, but the summarizer only
+// when the ticket text changed: summarize's memo (info_summarize.go) answers
+// an unchanged `cu fetch` (byte-identical) without a model call.
 func fetchTicketSummaryCached(ctx context.Context, ticketID string) (PreviewResult, error) {
 	result, err := ticketCache.getOrFetch(ctx, ticketID, func(fetchCtx context.Context) (PreviewResult, error) {
-		r, err := fetchTicketSummary(fetchCtx, ticketID)
+		r, summarizeErr, err := fetchTicketSummaryDetail(fetchCtx, ticketID)
 		if err == nil && r.Source == ticketSummaryDegradedSource {
-			// Steer getOrFetch to failTTL instead of successTTL — the
+			// Steer getOrFetch to failTTL (or the summarizer breaker's
+			// retry-after, when longer) instead of successTTL — the
 			// caller below strips this back to a nil error.
-			return r, errTicketSummaryDegraded
+			return r, withRetryAfter(errTicketSummaryDegraded, summarizeErr)
 		}
 		return r, err
 	})

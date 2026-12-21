@@ -139,8 +139,19 @@ const claudeSystemPrompt = "You are a plain-English summarizer. Base your answer
 // cmd.Dir stays a neutral, non-project directory (os.TempDir()) as a third,
 // independent layer — belt and braces once --tools ""/--system-prompt make
 // it no longer load-bearing on its own for this call shape.
+//
+// --safe-mode drops what --bare would without touching auth: CLAUDE.md,
+// hooks, skills, plugins and MCP servers are never loaded, so they are not
+// sent as context on every call. --strict-mcp-config adds no --mcp-config,
+// so no MCP server is configured at all. --no-session-persistence writes no
+// transcript: every call used to leave one under ~/.claude/projects (84,602
+// files, 24 GB in a week). Measured on one one-line input against the real
+// CLI: before, cache_read 240,728 + cache_write 13,619 tokens, $0.079 a
+// call; with the three flags, cache_write 1,184 and cache_read 0, $0.0052,
+// an equally good answer, OAuth still working.
 func claudeSummarizeCmd(ctx context.Context, instruction string, input []byte) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "claude", "--model", "sonnet", "--effort", "low",
+		"--safe-mode", "--strict-mcp-config", "--no-session-persistence",
 		"--tools", "", "--system-prompt", claudeSystemPrompt, "-p", instruction)
 	cmd.Dir = os.TempDir()
 	cmd.WaitDelay = subprocessWaitDelay
@@ -159,8 +170,23 @@ var summaryBackendFunc = LoadSummaryBackend
 // (LoadSummaryBackend/SaveSummaryBackend, config.go). Called fresh on every
 // summarization request rather than cached, so a mid-session backend switch
 // takes effect on the next ticket/conversation summary without a restart.
+// Callers go through summarize (info_summarize.go), never this directly.
 func resolveSummarizeFunc() func(context.Context, string, []byte) ([]byte, error) {
-	if summaryBackendFunc() == "codex" {
+	return summarizeFuncFor(summaryBackendName(summaryBackendFunc()))
+}
+
+// summaryBackendName is the backend a configured value selects: "codex",
+// or "claude" for anything else, as resolveSummarizeFunc picks.
+func summaryBackendName(configured string) string {
+	if configured == "codex" {
+		return "codex"
+	}
+	return "claude"
+}
+
+// summarizeFuncFor is the exec seam for a summaryBackendName.
+func summarizeFuncFor(backend string) func(context.Context, string, []byte) ([]byte, error) {
+	if backend == "codex" {
 		return codexSummarizeFunc
 	}
 	return claudeSummarizeFunc

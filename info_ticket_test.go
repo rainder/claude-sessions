@@ -37,6 +37,7 @@ func TestDetectTicketID(t *testing.T) {
 }
 
 func TestFetchTicketSummarySuccess(t *testing.T) {
+	resetSummarizer(t)
 	prevCu, prevClaude := cuFetchFunc, claudeSummarizeFunc
 	t.Cleanup(func() { cuFetchFunc, claudeSummarizeFunc = prevCu, prevClaude })
 
@@ -78,6 +79,7 @@ func TestFetchTicketSummaryCuFails(t *testing.T) {
 }
 
 func TestFetchTicketSummaryClaudeFailsFallsBackToRaw(t *testing.T) {
+	resetSummarizer(t)
 	prevCu, prevClaude := cuFetchFunc, claudeSummarizeFunc
 	t.Cleanup(func() { cuFetchFunc, claudeSummarizeFunc = prevCu, prevClaude })
 	cuFetchFunc = func(ctx context.Context, id string) ([]byte, error) {
@@ -99,6 +101,7 @@ func TestFetchTicketSummaryClaudeFailsFallsBackToRaw(t *testing.T) {
 }
 
 func TestFetchTicketSummaryRawFallbackTruncatesMultilineWithoutGutter(t *testing.T) {
+	resetSummarizer(t)
 	prevCu, prevClaude := cuFetchFunc, claudeSummarizeFunc
 	t.Cleanup(func() { cuFetchFunc, claudeSummarizeFunc = prevCu, prevClaude })
 
@@ -148,6 +151,7 @@ func TestFetchTicketSummaryRawFallbackTruncatesMultilineWithoutGutter(t *testing
 }
 
 func TestFetchTicketSummaryCachedAvoidsRefetch(t *testing.T) {
+	resetSummarizer(t)
 	prevCu, prevClaude := cuFetchFunc, claudeSummarizeFunc
 	t.Cleanup(func() { cuFetchFunc, claudeSummarizeFunc = prevCu, prevClaude })
 	prevCache := ticketCache
@@ -182,6 +186,7 @@ func TestFetchTicketSummaryCachedAvoidsRefetch(t *testing.T) {
 // errTicketSummaryDegraded sentinel never leaks out of
 // fetchTicketSummaryCached to its own caller.
 func TestFetchTicketSummaryCachedDegradedUsesFailTTL(t *testing.T) {
+	resetSummarizer(t)
 	prevCu, prevClaude := cuFetchFunc, claudeSummarizeFunc
 	t.Cleanup(func() { cuFetchFunc, claudeSummarizeFunc = prevCu, prevClaude })
 	prevCache := ticketCache
@@ -232,6 +237,7 @@ func waitForTicketPrefetchIdle(t *testing.T, id string) {
 }
 
 func TestPrefetchTicketSummarySkipsWhenFresh(t *testing.T) {
+	resetSummarizer(t)
 	prevCache := ticketCache
 	t.Cleanup(func() { ticketCache = prevCache })
 	ticketCache = newSummaryCache(time.Hour, 15*time.Second, 20*time.Second, 64)
@@ -260,6 +266,7 @@ func TestPrefetchTicketSummarySkipsWhenFresh(t *testing.T) {
 }
 
 func TestPrefetchTicketSummaryDedupesConcurrentCalls(t *testing.T) {
+	resetSummarizer(t)
 	prevCache := ticketCache
 	t.Cleanup(func() { ticketCache = prevCache })
 	ticketCache = newSummaryCache(time.Hour, 15*time.Second, time.Second, 64)
@@ -290,6 +297,7 @@ func TestPrefetchTicketSummaryDedupesConcurrentCalls(t *testing.T) {
 }
 
 func TestPrefetchTicketSummaryRespectsConcurrencyCap(t *testing.T) {
+	resetSummarizer(t)
 	prevCache := ticketCache
 	t.Cleanup(func() { ticketCache = prevCache })
 	ticketCache = newSummaryCache(time.Hour, 15*time.Second, time.Second, 64)

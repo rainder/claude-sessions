@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -42,6 +43,53 @@ type summaryCache struct {
 	failTTL      time.Duration
 	fetchTimeout time.Duration
 	max          int
+	// now is the cache's clock: time.Now, swapped by tests.
+	now func() time.Time
+}
+
+// retryAfterError is a failure that knows how long until a retry could
+// help: summarize's breaker (info_summarize.go) returns one for every failure
+// it counts and while it blocks. getOrFetch keeps a failed entry that long
+// (at least failTTL, at most successTTL), so an open breaker is not probed
+// again every failTTL by a cu fetch that cannot be summarized anyway.
+type retryAfterError struct {
+	err   error
+	after time.Duration
+}
+
+func (e *retryAfterError) Error() string { return e.err.Error() }
+func (e *retryAfterError) Unwrap() error { return e.err }
+
+// RetryAfter is how long until a retry could succeed.
+func (e *retryAfterError) RetryAfter() time.Duration { return e.after }
+
+// retryAfterOf finds a retryAfterError anywhere in err's chain.
+func retryAfterOf(err error) (time.Duration, bool) {
+	var ra *retryAfterError
+	if errors.As(err, &ra) {
+		return ra.after, true
+	}
+	return 0, false
+}
+
+// withRetryAfter wraps err with the retry-after that cause carries, if any:
+// a caller that turns a summarizer failure into its own error (the ticket
+// paths' errTicketSummaryDegraded) keeps the breaker's time.
+func withRetryAfter(err, cause error) error {
+	if d, ok := retryAfterOf(cause); ok {
+		return &retryAfterError{err: err, after: d}
+	}
+	return err
+}
+
+// failExpiry is how long a failed entry stays: failTTL, or the error's
+// retry-after when longer, capped at successTTL.
+func (c *summaryCache) failExpiry(err error) time.Duration {
+	ttl := c.failTTL
+	if d, ok := retryAfterOf(err); ok && d > ttl {
+		ttl = min(d, c.successTTL)
+	}
+	return ttl
 }
 
 func newSummaryCache(successTTL, failTTL, fetchTimeout time.Duration, max int) *summaryCache {
@@ -51,6 +99,7 @@ func newSummaryCache(successTTL, failTTL, fetchTimeout time.Duration, max int) *
 		failTTL:      failTTL,
 		fetchTimeout: fetchTimeout,
 		max:          max,
+		now:          time.Now,
 	}
 }
 
@@ -66,7 +115,7 @@ func (c *summaryCache) getOrFetch(ctx context.Context, key string, fetch func(co
 		default:
 			inFlight = true
 		}
-		if inFlight || time.Now().Before(e.expires) {
+		if inFlight || c.now().Before(e.expires) {
 			c.mu.Unlock()
 			select {
 			case <-e.done:
@@ -104,9 +153,9 @@ func (c *summaryCache) getOrFetch(ctx context.Context, key string, fetch func(co
 			// in-flight entry with nobody left to finish it, never evicted
 			// by prune().
 			if e.err == nil {
-				e.expires = time.Now().Add(c.successTTL)
+				e.expires = c.now().Add(c.successTTL)
 			} else {
-				e.expires = time.Now().Add(c.failTTL)
+				e.expires = c.now().Add(c.failExpiry(e.err))
 			}
 			close(e.done)
 		}()
@@ -139,7 +188,7 @@ func (c *summaryCache) fresh(key string) bool {
 	}
 	select {
 	case <-e.done:
-		return time.Now().Before(e.expires)
+		return c.now().Before(e.expires)
 	default:
 		return true
 	}
@@ -157,7 +206,7 @@ func (c *summaryCache) peek(key string) (result PreviewResult, err error, ok boo
 	}
 	select {
 	case <-e.done:
-		if time.Now().Before(e.expires) {
+		if c.now().Before(e.expires) {
 			return e.result, e.err, true
 		}
 	default:
@@ -170,7 +219,7 @@ func (c *summaryCache) peek(key string) (result PreviewResult, err error, ok boo
 // in-flight entry (done not yet closed) is never evicted: its key is the
 // only thing joiners have to find it by. Caller holds c.mu.
 func (c *summaryCache) prune() {
-	now := time.Now()
+	now := c.now()
 	for k, e := range c.entries {
 		select {
 		case <-e.done:

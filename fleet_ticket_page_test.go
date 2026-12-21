@@ -34,6 +34,7 @@ func (f *ticketPageFake) calls() int {
 
 func stubTicketPage(t *testing.T) *ticketPageFake {
 	t.Helper()
+	resetSummarizer(t)
 	f := &ticketPageFake{summary: "A short summary."}
 	prevBin, prevClaude := cuFetchBinFunc, claudeSummarizeFunc
 	t.Cleanup(func() { cuFetchBinFunc, claudeSummarizeFunc = prevBin, prevClaude })

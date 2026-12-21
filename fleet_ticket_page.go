@@ -71,15 +71,16 @@ func (t *fleetTicketSummaries) start(id string, cuPath func() string) {
 		defer func() { <-t.sem }()
 		began := time.Now()
 		_, err := t.cache.getOrFetch(context.Background(), id, func(ctx context.Context) (PreviewResult, error) {
-			r, err := fleetTicketFetch(ctx, bin, id)
+			r, summarizeErr, err := fleetTicketFetch(ctx, bin, id)
 			switch {
 			case err != nil && ctx.Err() != nil:
 				return PreviewResult{}, errFleetTicketTimeout
 			case err != nil:
 				return PreviewResult{}, errFleetTicketFetch
 			case r.Source == ticketSummaryDegradedSource:
-				// The cache's short failTTL, as fetchTicketSummaryCached.
-				return r, errTicketSummaryDegraded
+				// The cache's short failTTL, or the summarizer breaker's
+				// retry-after when longer, as fetchTicketSummaryCached.
+				return r, withRetryAfter(errTicketSummaryDegraded, summarizeErr)
 			}
 			return r, nil
 		})
@@ -97,21 +98,23 @@ func (t *fleetTicketSummaries) start(id string, cuPath func() string) {
 	}()
 }
 
-// fleetTicketFetch is fetchTicketSummary for the page: cu through bin, then
-// the summarizer. A summarizer failure is the degraded result with a fixed
-// note in front of the raw cu text, never the error's text: that holds the
-// summarizer's own output, and the page is not this host's terminal.
-func fleetTicketFetch(ctx context.Context, bin, id string) (PreviewResult, error) {
+// fleetTicketFetch is fetchTicketSummaryDetail for the page: cu through bin,
+// then the summarizer. A summarizer failure is the degraded result with a
+// fixed note in front of the raw cu text, never the error's text: that
+// holds the summarizer's own output, and the page is not this host's
+// terminal. summarizeErr is that failure (nil otherwise), returned only so
+// start can keep its retry-after.
+func fleetTicketFetch(ctx context.Context, bin, id string) (r PreviewResult, summarizeErr, err error) {
 	raw, err := cuFetchBinFunc(ctx, bin, id)
 	if err != nil {
-		return PreviewResult{}, err
+		return PreviewResult{}, nil, err
 	}
-	summary, err := resolveSummarizeFunc()(ctx, ticketSummaryInstruction, raw)
+	summary, err := summarize(ctx, ticketSummaryInstruction, raw)
 	if err != nil {
 		content := "[summary unavailable]\n\n" + truncRawBytes(string(raw), ticketRawCap)
-		return PreviewResult{Source: ticketSummaryDegradedSource, Label: id, Content: sanitizeTerminalText(content)}, nil
+		return PreviewResult{Source: ticketSummaryDegradedSource, Label: id, Content: sanitizeTerminalText(content)}, err, nil
 	}
-	return PreviewResult{Source: "ticket", Label: id, Content: sanitizeTerminalText(strings.TrimSpace(string(summary)))}, nil
+	return PreviewResult{Source: "ticket", Label: id, Content: sanitizeTerminalText(strings.TrimSpace(string(summary)))}, nil, nil
 }
 
 // fleetTicketResponse is GET /fleet/ticket's 200 body. Text is set when

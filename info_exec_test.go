@@ -149,13 +149,13 @@ func TestClaudeSummarizeCmdArgs(t *testing.T) {
 			name:        "summarize instruction",
 			instruction: "summarize this ticket",
 			input:       []byte("ticket body"),
-			wantArgs:    []string{"claude", "--model", "sonnet", "--effort", "low", "--tools", "", "--system-prompt", claudeSystemPrompt, "-p", "summarize this ticket"},
+			wantArgs:    []string{"claude", "--model", "sonnet", "--effort", "low", "--safe-mode", "--strict-mcp-config", "--no-session-persistence", "--tools", "", "--system-prompt", claudeSystemPrompt, "-p", "summarize this ticket"},
 		},
 		{
 			name:        "empty input",
 			instruction: "instr",
 			input:       []byte(""),
-			wantArgs:    []string{"claude", "--model", "sonnet", "--effort", "low", "--tools", "", "--system-prompt", claudeSystemPrompt, "-p", "instr"},
+			wantArgs:    []string{"claude", "--model", "sonnet", "--effort", "low", "--safe-mode", "--strict-mcp-config", "--no-session-persistence", "--tools", "", "--system-prompt", claudeSystemPrompt, "-p", "instr"},
 		},
 	}
 	for _, tt := range tests {

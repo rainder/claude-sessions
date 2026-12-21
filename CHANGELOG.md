@@ -511,6 +511,18 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Ticket and conversation summaries cost far less. The `claude -p` call
+  runs with `--safe-mode --strict-mcp-config --no-session-persistence`: no
+  CLAUDE.md, hooks, skills, plugins or MCP context ($0.005 instead of $0.079
+  on a one-line input) and no transcript left under `~/.claude/projects`.
+  Every summary goes through one entry point that remembers its last 512
+  answers by backend, instruction and input, so the hourly ticket refresh
+  runs only `cu fetch` unless the ticket text changed. After a failure the
+  summarizer pauses instead of retrying every 15 s: 15 s, 1 min, 5 min,
+  15 min, then 30 min, and 30 min at once on `You've hit your … limit`,
+  which is now a failure, never a summary, whatever the exit code. A
+  ticket that could not be summarized keeps its raw-text fallback until
+  the pause ends, without a new `cu fetch`.
 - A TUI row that fills the whole width no longer loses its last character.
   The screen renderer wrote erase-line after it, and with autowrap off the
   cursor sat on that last cell.
