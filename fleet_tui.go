@@ -918,8 +918,9 @@ func fleetLoopTimeout(st *fleetViewState, pollAt, now time.Time) time.Duration {
 // closes it; network calls run in jobs that wake it through pipes, and the
 // loop also checks them on every pass, so a job without a pipe still lands.
 // attach runs the terminal handoff for the a key (srv nil: this host); nil
-// turns the key off.
-func runFleetView(src *fleetLocal, wakes []wakeFD, attach func(srv *ServerConfig, tmux string) error) {
+// turns the key off. usage is the header's account line, read before every
+// frame; it may return nil (no bar).
+func runFleetView(src *fleetLocal, wakes []wakeFD, usage func() *accountUsageLine, attach func(srv *ServerConfig, tmux string) error) {
 	fd := int(os.Stdin.Fd())
 	dec := newInputDecoder()
 	screen := newScreenRenderer(os.Stdout)
@@ -955,6 +956,7 @@ func runFleetView(src *fleetLocal, wakes []wakeFD, attach func(srv *ServerConfig
 		if err != nil {
 			cols, rows = 0, 0
 		}
+		l.st.usage = usage()
 		_ = screen.Draw(renderFleetView(l.st, cols, rows, time.Now()), cols, rows)
 		events, _ := pollEvents(dec, l.timeout(time.Now()), l.wakes(wakes))
 		now := time.Now()
@@ -1007,6 +1009,7 @@ func runFleetView(src *fleetLocal, wakes []wakeFD, attach func(srv *ServerConfig
 }
 
 const (
+	fleetSGRInbox   = "1;36"
 	fleetSGRApprove = "1;31"
 	fleetSGRDecide  = "1;33"
 	fleetSGRAlive   = "32"
@@ -1313,7 +1316,8 @@ func fleetListRule(cols, above, below int) string {
 	return dim(strings.Repeat("─", cols-len([]rune(label))-2) + label + "──")
 }
 
-// fleetHeaderLine is FLEET's status, the state file's age and the counts.
+// fleetHeaderLine is FLEET's status, the state file's age and, at the right,
+// the live Claude account's weekly usage.
 func fleetHeaderLine(st *fleetViewState, cols int, now time.Time) string {
 	if st.err != "" || !st.loaded {
 		return bold("FLEET")
@@ -1350,10 +1354,9 @@ func fleetHeaderLine(st *fleetViewState, cols int, now time.Time) string {
 		}
 		left += "  " + stamp
 	}
-	n := countFleetCards(v)
-	right := fmt.Sprintf("%d approve · %d decide · %d sent", n.Approve, n.Decide, n.Sent)
-	if pad := cols - visualLen(left) - len([]rune(right)); pad >= 2 {
-		return left + strings.Repeat(" ", pad) + right
+	room := cols - visualLen(left) - 2
+	if right := fleetUsageText(st.usage, room, now); right != "" {
+		return left + strings.Repeat(" ", cols-visualLen(left)-visualLen(right)) + right
 	}
 	return left
 }
@@ -1508,6 +1511,7 @@ func fleetToastLine(st *fleetViewState, now time.Time) string {
 }
 
 var fleetSectionTitles = map[fleetSection]string{
+	fleetSecInbox:   colorize(fleetSGRInbox, "INBOX"),
 	fleetSecApprove: colorize(fleetSGRApprove, "APPROVE"),
 	fleetSecDecide:  colorize(fleetSGRDecide, "DECIDE"),
 	fleetSecSent:    dim("SENT — WAITING FOR FLEET"),
@@ -1566,6 +1570,22 @@ func fleetCollapsedRow(it fleetItem, selected, chat bool, cols int, now time.Tim
 		prefix = "▸ "
 	}
 	head := prefix
+	mark := func(row string) string { return row }
+	if it.Section == fleetSecInbox {
+		// "email    ! title": where the card came from, and a red ! on an
+		// approval, so it never reads as a harmless question.
+		head += fmt.Sprintf("%-*s ", len(fleetNoTicketTag), fleetCardOrigin(it.Card))
+		if it.Card.Kind == "explicit-yes" {
+			plain, red := head+"!", head+colorize(fleetSGRApprove, "!")
+			if selected {
+				red += "\x1b[1m" // the mark's reset ended the row's bold
+			}
+			mark = func(row string) string { return strings.Replace(row, plain, red, 1) }
+			head += "! "
+		} else {
+			head += "  "
+		}
+	}
 	if t := fleetOneLine(it.Card.Ticket); t != "" {
 		head += t + "  "
 	}
@@ -1585,17 +1605,17 @@ func fleetCollapsedRow(it fleetItem, selected, chat bool, cols int, now time.Tim
 			right += " · " + age
 		}
 		if chat {
-			return fleetMarkedRow(head+title, right, cols, selected)
+			return mark(fleetMarkedRow(head+title, right, cols, selected))
 		}
 		row = fleetRowRight(head+title, right, cols)
 	}
 	if selected {
-		return bold(row)
+		return mark(bold(row))
 	}
 	if it.Section == fleetSecSent {
 		return dim(row)
 	}
-	return row
+	return mark(row)
 }
 
 // fleetMarkedRow is fleetRowRight with a dim fleetClarifyMark right after
@@ -1643,6 +1663,12 @@ func fleetDetailLines(st *fleetViewState, it fleetItem, cols int, now time.Time)
 		}
 	}
 	meta := []string{fleetSectionTitles[it.Section]}
+	if it.Section == fleetSecInbox {
+		meta = append(meta, fleetCardOrigin(c))
+		if c.Kind == "explicit-yes" {
+			meta = append(meta, colorize(fleetSGRApprove, "needs your approval"))
+		}
+	}
 	if c.Ticket != "" {
 		meta = append(meta, c.Ticket)
 	}

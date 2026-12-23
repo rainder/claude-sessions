@@ -23,6 +23,9 @@ func sessChatView() fleetStateView {
 		fleetTmuxCard("q", "", "Fix \x1b[31mtwo", ""),
 		fleetTmuxCard("e", "gone-1", "", ""),
 	)
+	for i := range v.Cards {
+		v.Cards[i].Source = "ticket" // one section, in this order
+	}
 	v.Sessions = []fleetWorkSession{
 		{Tmux: "promote-prod-1", Name: "Promote \x1b]0;x\x07prod", SessionID: sessChatSID},
 		{Tmux: "fix-two", Name: "Fix \x1b[31mtwo", SessionID: "sid-two"},

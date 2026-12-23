@@ -13,12 +13,12 @@ func fleetViewFixture() fleetStateView {
 	unconf := fleetAnswer{CardHash: "h", Attempts: []fleetAttempt{{OptionKey: "a", Status: fleetAttemptUnconfirmed}}}
 	return fleetStateView{
 		Cards: []fleetCardView{
-			{ID: "a", Kind: "explicit-yes"},
-			{ID: "b", Kind: "needs-you"},
-			{ID: "c", Kind: "needs-you"},
-			{ID: "d", Kind: "done"},
-			{Kind: "needs-you", Title: "e"},
-			{ID: "f", Kind: "explicit-yes"},
+			{ID: "a", Source: "ticket", Kind: "explicit-yes"},
+			{ID: "b", Source: "ticket", Kind: "needs-you"},
+			{ID: "c", Source: "ticket", Kind: "needs-you"},
+			{ID: "d", Source: "ticket", Kind: "done"},
+			{Source: "ticket", Kind: "needs-you", Title: "e"},
+			{ID: "f", Source: "ticket", Kind: "explicit-yes"},
 		},
 		Answered: map[string]fleetAnswer{"b": unconf, "c": sent},
 	}
@@ -419,15 +419,15 @@ func TestFleetItemsSortByPriorityThenAge(t *testing.T) {
 	sent := fleetAnswer{CardHash: "h", Attempts: []fleetAttempt{{OptionKey: "a", Status: fleetAttemptSent}}}
 	v := fleetStateView{
 		Cards: []fleetCardView{
-			{ID: "n-new", Kind: "needs-you", FirstSeenAt: "2026-10-24T12:00:00Z"},
-			{ID: "y-low", Kind: "explicit-yes", Priority: 4, FirstSeenAt: "2026-10-24T08:00:00Z"},
-			{ID: "n-none", Kind: "needs-you"},
-			{ID: "n-urgent", Kind: "needs-you", Priority: 1, FirstSeenAt: "2026-10-24T13:00:00Z"},
-			{ID: "s-2", Kind: "needs-you", Priority: 4},
-			{ID: "n-old", Kind: "needs-you", FirstSeenAt: "2026-10-24T09:00:00Z"},
-			{ID: "y-high", Kind: "explicit-yes", Priority: 2, FirstSeenAt: "2026-10-24T11:00:00Z"},
-			{ID: "s-1", Kind: "explicit-yes", Priority: 1},
-			{ID: "n-bad", Kind: "needs-you", FirstSeenAt: "yesterday"},
+			{ID: "n-new", Source: "ticket", Kind: "needs-you", FirstSeenAt: "2026-10-24T12:00:00Z"},
+			{ID: "y-low", Source: "ticket", Kind: "explicit-yes", Priority: 4, FirstSeenAt: "2026-10-24T08:00:00Z"},
+			{ID: "n-none", Source: "ticket", Kind: "needs-you"},
+			{ID: "n-urgent", Source: "ticket", Kind: "needs-you", Priority: 1, FirstSeenAt: "2026-10-24T13:00:00Z"},
+			{ID: "s-2", Source: "ticket", Kind: "needs-you", Priority: 4},
+			{ID: "n-old", Source: "ticket", Kind: "needs-you", FirstSeenAt: "2026-10-24T09:00:00Z"},
+			{ID: "y-high", Source: "ticket", Kind: "explicit-yes", Priority: 2, FirstSeenAt: "2026-10-24T11:00:00Z"},
+			{ID: "s-1", Source: "ticket", Kind: "explicit-yes", Priority: 1},
+			{ID: "n-bad", Source: "ticket", Kind: "needs-you", FirstSeenAt: "yesterday"},
 		},
 		Answered: map[string]fleetAnswer{"s-1": sent, "s-2": sent},
 	}

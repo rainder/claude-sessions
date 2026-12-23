@@ -257,6 +257,17 @@ types into panes. Spec and plan: `docs/superpowers/`.
   is the fixed label, never the card's string. Not in `cardHash`. The TUI
   details panel draws it under the meta line (`fleetEnvLines`, same colours,
   wrapped) and the raw screen plain; no line when empty.
+- **INBOX.** Optional card field `source`: `ticket`, `slack`, `dm`, `email`,
+  `reminder`, `session`. Any but `ticket` puts an open card in INBOX, the
+  first list; unset or unknown falls back to "no ticket field and no ticket
+  id in the title" (never the summary), tagged `no ticket`
+  (`fleetCardOrigin`, node-tested against the page's `cardOrigin`). It picks
+  the list only: `kind` still decides confirmation, `R`, `A` and push, and an
+  INBOX approval draws a red `!`. Not in `cardHash`. `fleet-state.py` refuses
+  an unknown value.
+- **TUI header usage** (fleet_usage_line.go): the live account's 7-day bar at
+  the right of the header row, from the main screen's hubs, never a fetch;
+  none on Vertex or Bedrock. Narrow: reset, name, then bar cells go first.
 - **Start FLEET:** a mutex across the handler, a 60s gap, a fresh collect,
   and a pending start blocks a second spawn (two taps must not make two
   FLEETs).

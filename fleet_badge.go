@@ -124,7 +124,8 @@ func (h *FleetBadgeHub) Refresh() {
 // Shutdown stops the background goroutine.
 func (h *FleetBadgeHub) Shutdown() { close(h.stop) }
 
-// fleetBadgeText is the header badge: "FLEET 1 approve · 2 decide", with a
+// fleetBadgeText is the header badge: "FLEET 3 inbox · 1 approve · 2 decide"
+// (the inbox count is red when it holds an approval, and left out at zero), with a
 // count in color when it is non-zero and dim when it is zero, and
 // "FLEET@<host>" when FLEET runs on a remote host. It is empty when FLEET is
 // not reachable, and when nothing waits for Andy (Sent cards are already
@@ -136,7 +137,7 @@ func fleetBadgeText(s fleetBadgeSnap) string {
 		return colorize("1;33", "FLEET ?")
 	}
 	c := s.Counts
-	if !s.OK || c.Approve+c.Decide == 0 {
+	if !s.OK || c.Inbox+c.Approve+c.Decide == 0 {
 		return ""
 	}
 	name := "FLEET"
@@ -149,6 +150,13 @@ func fleetBadgeText(s fleetBadgeSnap) string {
 			return dim(s)
 		}
 		return colorize(sgr, s)
+	}
+	if c.Inbox > 0 {
+		sgr := fleetSGRInbox
+		if c.InboxApprove > 0 {
+			sgr = fleetSGRApprove
+		}
+		name += " " + seg(sgr, c.Inbox, "inbox") + " ·"
 	}
 	return name + " " + seg("1;31", c.Approve, "approve") + " · " + seg("1;33", c.Decide, "decide")
 }

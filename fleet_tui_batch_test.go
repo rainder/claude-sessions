@@ -48,7 +48,7 @@ func TestFleetLeanBatchSet(t *testing.T) {
 	noSend := fleetBatchCard("f", "needs-you", "not-yet")
 	noSend.Options[1].Send = ""
 	untitled := fleetBatchCard("t", "needs-you", "yes")
-	untitled.Ticket = ""
+	untitled.Ticket, untitled.Source = "", "ticket"
 	v := fleetTestView(
 		fleetBatchCard("a", "needs-you", "not-yet"),
 		fleetBatchCard("b", "explicit-yes", "yes"),

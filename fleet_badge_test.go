@@ -9,13 +9,13 @@ import (
 )
 
 func TestFleetBadgeText(t *testing.T) {
-	if got := fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{1, 2, 3}, OK: false}); got != "" {
+	if got := fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{Approve: 1, Decide: 2, Sent: 3}, OK: false}); got != "" {
 		t.Fatalf("not ok: got %q, want empty", got)
 	}
-	if got := fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{0, 0, 3}, OK: true}); got != "" {
+	if got := fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{Sent: 3}, OK: true}); got != "" {
 		t.Fatalf("only sent: got %q, want empty", got)
 	}
-	got := fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{1, 2, 0}, OK: true})
+	got := fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{Approve: 1, Decide: 2}, OK: true})
 	if s := stripANSI(got); s != "FLEET 1 approve · 2 decide" {
 		t.Fatalf("plain text = %q", s)
 	}
@@ -24,7 +24,7 @@ func TestFleetBadgeText(t *testing.T) {
 			t.Fatalf("badge %q missing %q", got, want)
 		}
 	}
-	got = fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{0, 2, 0}, OK: true})
+	got = fleetBadgeText(fleetBadgeSnap{Counts: fleetCardCounts{Decide: 2}, OK: true})
 	if !strings.Contains(got, dim("0 approve")) {
 		t.Fatalf("zero approve not dim: %q", got)
 	}
@@ -52,7 +52,7 @@ func TestFleetBadgeHubSnapshot(t *testing.T) {
 	var view atomic.Value
 	var errNow atomic.Bool
 	var calls atomic.Int32
-	view.Store(fleetBadgeAliveView(fleetCardView{ID: "a", Kind: "explicit-yes"}))
+	view.Store(fleetBadgeAliveView(fleetCardView{ID: "a", Source: "ticket", Kind: "explicit-yes"}))
 	h := NewFleetBadgeHub(func() (fleetStateView, error) {
 		calls.Add(1)
 		if errNow.Load() {
@@ -79,7 +79,7 @@ func TestFleetBadgeHubSnapshot(t *testing.T) {
 		t.Fatal("recovery: ok stayed false")
 	}
 
-	view.Store(fleetStateView{Fleet: fleetSession{Alive: false}, Cards: []fleetCardView{{ID: "a", Kind: "explicit-yes"}}})
+	view.Store(fleetStateView{Fleet: fleetSession{Alive: false}, Cards: []fleetCardView{{ID: "a", Source: "ticket", Kind: "explicit-yes"}}})
 	h.Refresh()
 	if _, ok := waitFleetBadge(t, h, func(_ fleetCardCounts, ok bool) bool { return !ok }); ok {
 		t.Fatal("not alive: ok stayed true")

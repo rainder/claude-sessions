@@ -196,6 +196,7 @@ main { max-width: 1600px; margin: 0 auto; padding: 12px max(env(safe-area-inset-
 section { min-width: 0; }
 .sec-h { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
 .sec-h .n { font-weight: 600; letter-spacing: 0; padding: 0 7px; border-radius: 99px; background: var(--surface2); font-variant-numeric: tabular-nums; }
+.sec-inbox .sec-h { color: var(--accent); } .sec-inbox .sec-h .n { background: var(--accent-tint); }
 .sec-yes .sec-h { color: var(--red); } .sec-yes .sec-h .n { background: var(--red-tint); }
 .sec-needs .sec-h { color: var(--amber); } .sec-needs .sec-h .n { background: var(--amber-tint); }
 .empty { margin: 0; padding: 10px 12px; font-size: 14px; color: var(--muted); border: 1px dashed var(--line); border-radius: 10px; }
@@ -227,6 +228,7 @@ section { min-width: 0; }
 .env-dev { color: var(--accent); background: var(--accent-tint); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
 .env-predev { color: var(--magenta); background: color-mix(in srgb, var(--magenta) 12%, transparent); border-color: color-mix(in srgb, var(--magenta) 40%, transparent); }
 .env-unset { font-weight: 500; }
+.origin { color: var(--accent); font-weight: 650; }
 .card .summary { margin: 10px 0 0; font-size: 14.5px; }
 /* A folded card: its header is one button that opens and closes it. Shut,
    the title keeps to two lines and the lean to one. */
@@ -948,6 +950,10 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
 
   <div class="layout">
     <div class="col col-decide">
+      <section class="sec-inbox" id="sec-inbox" aria-labelledby="h-inbox" hidden>
+        <h2 class="sec-h" id="h-inbox">Inbox <span class="n" id="n-inbox">0</span></h2>
+        <div id="list-inbox"></div>
+      </section>
       <section class="sec-yes" id="sec-yes" aria-labelledby="h-yes">
         <h2 class="sec-h" id="h-yes">Needs your explicit yes <span class="n" id="n-yes">0</span></h2>
         <div id="list-yes"></div>
@@ -2344,6 +2350,23 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     for (const e of ENV_ORDER) if (have.has(e) && (e !== "none" || !out.length)) out.push(e);
     return out;
   }
+  // cardOrigin: "" for a card from the ticket flow, else where it came from,
+  // which puts it in Inbox and is its tag there. Always a fixed string. A
+  // valid source decides; without one, a card with no ticket field and no
+  // ticket id in its title is "no ticket" (the summary often names related
+  // tickets, so it does not count). fleetCardOrigin (fleet_card.go) is the
+  // same rule, node-tested against it.
+  const SOURCES = ["ticket", "slack", "dm", "email", "reminder", "session"];
+  function cardOrigin(c) {
+    const i = SOURCES.indexOf(c.source);
+    if (i >= 0) return i ? SOURCES[i] : "";
+    return str(c.ticket).trim() || /\b[A-Z][A-Z0-9]*-[0-9]{1,9}\b/.test(str(c.title)) ? "" : "no ticket";
+  }
+  // originSpan: the tag in a card's meta line; null for a ticket's card.
+  function originSpan(c) {
+    const o = cardOrigin(c);
+    return o ? el("span", "origin", o) : null;
+  }
   // envRow: the card's "Affects:" line, always drawn: one chip per
   // environment, or a grey "env: not set". Chip text comes from ENV_ORDER,
   // never from the card.
@@ -2408,7 +2431,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   function foldHead(c, explicit, open, bodyId, warn) {
     const head = cardHead(c), lean = str(c.lean);
     const meta = el("span", "card-meta",
-      el("span", "kind " + (explicit ? "kind-yes" : "kind-needs"), explicit ? "Explicit yes" : "Needs you"), prioSpan(c));
+      el("span", "kind " + (explicit ? "kind-yes" : "kind-needs"), explicit ? "Explicit yes" : "Needs you"), originSpan(c), prioSpan(c));
     if (warn && !open) {
       const w = el("span", "fold-warn", el("span", "dot"), "Unconfirmed");
       w.title = "Delivery of your last answer is not confirmed: open the card";
@@ -2478,7 +2501,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       const title = el("div", "card-title",
         head.ticket ? linkText(el("span", "tk"), head.ticket) : null,
         linkText(el("span", "tt"), head.title));
-      const meta = el("div", "card-meta", prioSpan(c));
+      const meta = el("div", "card-meta", originSpan(c), prioSpan(c));
       if (str(c.session)) { const se = el("span", "sess", str(c.session)); se.title = str(c.session); meta.append(se); }
       const wo = waitSpan(c);
       if (wo) meta.append(wo);
@@ -3404,29 +3427,36 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     const cards = arr(state && state.cards).map(obj).filter(Boolean);
     // Working and waiting cards are no longer shown: the working list comes
     // from the server (renderWork). Unknown kinds are ignored too.
-    const g = {yes: [], needs: [], done: [], sent: []};
+    const g = {inbox: [], yes: [], needs: [], done: [], sent: []};
+    const isYes = c => str(c.kind) === "explicit-yes";
     for (const c of cards) {
       const k = str(c.kind);
       if ((k === "explicit-yes" || k === "needs-you") && inStrip(c)) g.sent.push(c);
+      else if ((k === "explicit-yes" || k === "needs-you") && cardOrigin(c)) g.inbox.push(c);
       else if (k === "explicit-yes") g.yes.push(c);
       else if (k === "needs-you") g.needs.push(c);
       else if (k === "done") { if (isToday(str(c.doneAt) || str(c.updatedAt))) g.done.push(c); }
     }
+    g.inbox = byPrio(g.inbox);
     g.yes = byPrio(g.yes);
     g.needs = byPrio(g.needs);
     const cid = c => str(c.id) ? "card:" + str(c.id) : "";
     // A card a notification asked to show opens before it is drawn.
-    if (openCardID) unfoldCard([...g.yes, ...g.needs].find(c => str(c.id) === openCardID));
+    if (openCardID) unfoldCard([...g.inbox, ...g.yes, ...g.needs].find(c => str(c.id) === openCardID));
+    $("list-inbox").replaceChildren(...g.inbox.map(c => fkey(decisionCard(c, isYes(c), true), cid(c))));
     $("list-yes").replaceChildren(...g.yes.map(c => fkey(decisionCard(c, true, true), cid(c))));
     $("list-needs").replaceChildren(...g.needs.map(c => fkey(decisionCard(c, false, true), cid(c))));
+    $("sec-inbox").hidden = !g.inbox.length;
     $("sec-yes").hidden = !g.yes.length;
     $("sec-needs").hidden = !g.needs.length;
-    $("no-decisions").hidden = !!(g.yes.length || g.needs.length) || !state;
-    renderFleetState(!(g.yes.length || g.needs.length));
+    $("no-decisions").hidden = !!(g.inbox.length || g.yes.length || g.needs.length) || !state;
+    renderFleetState(!(g.inbox.length || g.yes.length || g.needs.length));
     $("list-sent").replaceChildren(...g.sent.map(c => fkey(sentRow(c), cid(c) && "sent:" + cid(c))));
     $("sec-sent").hidden = !g.sent.length;
     $("n-sent").textContent = g.sent.length;
+    const openInbox = g.inbox.filter(c => !answered(c));
     const openYes = g.yes.filter(c => !answered(c)).length, openNeeds = g.needs.filter(c => !answered(c)).length;
+    $("n-inbox").textContent = openInbox.length;
     $("n-yes").textContent = openYes;
     $("n-needs").textContent = openNeeds;
     renderWork();
@@ -3434,13 +3464,13 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     $("n-done").textContent = g.done.length;
     if (!g.done.length) $("list-done").replaceChildren(el("p", "empty", "Nothing done today."));
     else $("list-done").replaceChildren(el("div", "rows", ...g.done.map(c => fkey(compactRow(c), cid(c) && "row:" + cid(c)))));
-    const n = openYes + openNeeds;
+    const n = openInbox.length + openYes + openNeeds;
     decideN = n;
     document.title = n ? "(" + n + ") FLEET" : "FLEET";
     const badge = $("badge-decide");
     badge.hidden = !n;
     badge.textContent = n > 99 ? "99+" : String(n);
-    badge.classList.toggle("red", openYes > 0);
+    badge.classList.toggle("red", openYes > 0 || openInbox.some(isYes));
     badge.parentNode.parentNode.setAttribute("aria-label", n ? "Decide, " + n + " need you" : "Decide");
     markCode();
   }
@@ -3713,7 +3743,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // nextOpenKey: the data-fkey of the first card after this one, in screen
   // order, that still waits for an answer. "" when none is left.
   function nextOpenKey(id) {
-    const nodes = [...document.querySelectorAll("#list-yes > [data-fkey], #list-needs > [data-fkey]")].filter(n => n.getClientRects().length);
+    const nodes = [...document.querySelectorAll("#list-inbox > [data-fkey], #list-yes > [data-fkey], #list-needs > [data-fkey]")].filter(n => n.getClientRects().length);
     const i = nodes.findIndex(n => n.dataset.fkey === "card:" + id);
     if (i < 0) return "";
     const open = nodes.slice(i + 1).find(n => {
@@ -3728,7 +3758,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // is the new one. No key: the view stays where it is.
   function scrollToCard(key) {
     if (!key) return;
-    const node = [...document.querySelectorAll("#list-yes > [data-fkey], #list-needs > [data-fkey]")].find(n => n.dataset.fkey === key);
+    const node = [...document.querySelectorAll("#list-inbox > [data-fkey], #list-yes > [data-fkey], #list-needs > [data-fkey]")].find(n => n.dataset.fkey === key);
     const v = node && scrollViews().find(v => v.root.contains(node));
     if (!v) return;
     const d = node.getBoundingClientRect().top - v.top - 8;

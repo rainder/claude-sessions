@@ -9,6 +9,18 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- FLEET INBOX: a new first list, in the Fleet view (TUI) and on the page, for
+  open cards that did not come from a ClickUp ticket. A card's new optional
+  `source` (`ticket`, `slack`, `dm`, `email`, `reminder`, `session`) decides,
+  and shows as a tag on the row; a card without one lands there as `no ticket`
+  when neither its ticket field nor its title names a ticket. An approval in
+  INBOX keeps its red mark and its confirmation. The main screen's FLEET badge
+  and the page's Decide count include it.
+
+- Fleet view (TUI): the header row shows the live Claude account's 7-day usage
+  bar, from the main screen's own readings, in place of the `N approve · N
+  decide · N sent` counts. No bar while Claude runs on Vertex or Bedrock.
+
 - FLEET holds: `/fleet/state` gains `holds`, the model families Andy put on
   hold with a one-line reason each, cleaned from state.json's `holds` (which
   fleet-state.py stamps from its `HOLDS`; null when none). The FLEET page's

@@ -267,7 +267,7 @@ func TestFleetBadgeTextRemote(t *testing.T) {
 		t.Fatalf("ambiguous = %q", got)
 	}
 	// The hub keeps the host it was given; the source sanitizes it.
-	view := fleetBadgeAliveView(fleetCardView{ID: "a", Kind: "needs-you"})
+	view := fleetBadgeAliveView(fleetCardView{ID: "a", Source: "ticket", Kind: "needs-you"})
 	view.Host = fleetHostName("e\x1b[31mvil")
 	got := fleetBadgeText(fleetBadgeSnapFor(view, nil))
 	if strings.Contains(got, "\x1b[31m") || stripANSI(got) != "FLEET@evil 0 approve · 1 decide" {
