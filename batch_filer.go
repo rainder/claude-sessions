@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,7 +29,7 @@ import (
 const (
 	batchGroupWait    = 3 * time.Minute     // a young trigger file holds the others this long
 	batchBackupWait   = 2 * time.Minute     // an event has this long to come before the poll's ticket counts
-	batchReadRetry    = 15 * time.Minute    // a ticket whose read failed waits this long
+	batchFailedKeep   = 24 * time.Hour      // then a failed read is forgotten
 	batchTextKeep     = 30 * 24 * time.Hour // then a saved text is removed
 	clickupEventsLive = 180 * time.Second   // the reader's heartbeat is younger
 
@@ -64,15 +65,35 @@ var (
 	// parentheses too, so only the last ones count.
 	batchListIDRe = regexp.MustCompile(`\(([0-9]+)\)$`)
 
-	errBatchTaskID    = errors.New("not a ClickUp task id")
-	errBatchReadLater = errors.New("ClickUp is rate limited or not reachable") // stop reading until the next tick
+	errBatchTaskID = errors.New("not a ClickUp task id")
+	// errBatchReadLater: another read would fail too, so read none in this tick.
+	errBatchReadLater = errors.New("no more reads now")
 )
+
+// batchWaits is how long to wait after the first, second and any later failure
+// in a row.
+var batchWaits = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
+
+// batchBackoff counts the failures in a row. The zero value is none.
+type batchBackoff struct {
+	fails int
+	at    time.Time // of the last one
+}
+
+func (b batchBackoff) failed(now time.Time) batchBackoff {
+	return batchBackoff{b.fails + 1, now}
+}
+
+func (b batchBackoff) waits(now time.Time) bool {
+	return b.fails > 0 && now.Sub(b.at) < batchWaits[min(b.fails, len(batchWaits))-1]
+}
 
 // batchFiler is what the server remembers between two looks for tickets.
 type batchFiler struct {
 	mu        sync.Mutex
-	firstSeen map[string]time.Time // task id -> since when the snapshot has it
-	failedAt  map[string]time.Time // task id -> its last failed read
+	firstSeen map[string]time.Time    // task id -> since when the snapshot has it
+	failed    map[string]batchBackoff // task id -> its failed reads
+	stopped   batchBackoff            // the failures that stopped all reading
 }
 
 // batchFetched is a ticket as it was read. Ticket is scrubbed for the ledger.
@@ -219,53 +240,79 @@ func (s *server) batchCandidates(now time.Time) []string {
 		d.logErr("backlog snapshot cannot be read", snapErr) // the trigger files still count
 	}
 
-	filed := l.filedTickets(snap)
+	open, closed := l.ticketTaskIDs(snap)
 	hasTrigger := map[string]bool{}
-	var open []batchTrigger
+	var fresh []batchTrigger
 	for _, t := range triggers {
 		hasTrigger[t.taskID] = true
-		if !filed[t.taskID] {
-			open = append(open, t)
-		} else if err := removeBatchTrigger(t.taskID, t.mod); err != nil {
-			d.logErr("trigger file cannot be removed", err)
+		end, wasDone := closed[t.taskID]
+		switch {
+		case open[t.taskID] || wasDone && !t.mod.After(end):
+			if err := removeBatchTrigger(t.taskID, t.mod); err != nil {
+				d.logErr("trigger file cannot be removed", err)
+			}
+		case wasDone && !snap.At.After(end):
+			// The merge itself makes such an event, when Andy made the ticket.
+			// The next poll tells if the ticket is back in the backlog.
+		default:
+			fresh = append(fresh, t)
 		}
 	}
 
 	f := &d.filer
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	ids := settledTriggers(open, time.Duration(cfg.SettleSeconds)*time.Second, now)
-	if snapErr == nil {
+	// Before the settle time: an old file that is held must not end it.
+	fresh = slices.DeleteFunc(fresh, func(t batchTrigger) bool { return f.failed[t.taskID].waits(now) })
+	ids := settledTriggers(fresh, time.Duration(cfg.SettleSeconds)*time.Second, now)
+	if snapErr == nil && now.Sub(snap.At) <= batchSnapshotFresh {
 		for _, c := range f.waited(snap, now) {
-			if !filed[c.ID] && !hasTrigger[c.ID] && fileFromBacklog(c, snap, policy) {
+			end, wasDone := closed[c.ID]
+			if open[c.ID] || wasDone && !snap.At.After(end) || hasTrigger[c.ID] || f.failed[c.ID].waits(now) {
+				continue
+			}
+			if fileFromBacklog(c, snap, policy) {
 				ids = append(ids, c.ID)
 			}
 		}
 	}
-	return slices.DeleteFunc(ids, func(id string) bool {
-		at, failed := f.failedAt[id]
-		return failed && now.Sub(at) < batchReadRetry
-	})
+	if f.stopped.waits(now) { // only what needs no ClickUp call
+		ids = slices.DeleteFunc(ids, func(id string) bool {
+			_, saved := savedBatchText(id, snap)
+			return !saved
+		})
+	}
+	// A ticket that failed goes last, the latest failure at the end: one that
+	// always stops the reading must not keep the others from being read.
+	slices.SortStableFunc(ids, func(a, b string) int { return f.failed[a].at.Compare(f.failed[b].at) })
+	return ids
 }
 
-// filedTickets holds the ClickUp ids of the tickets in open batches. A ticket
-// can be in the ledger without one; the snapshot may know it.
-func (l *batchLedger) filedTickets(snap batchSnapshot) map[string]bool {
-	filed, byID := map[string]bool{}, map[string]bool{}
-	for _, b := range l.Batches {
-		if b.Stage == batchDone {
-			continue
-		}
-		for _, t := range b.Tickets {
-			filed[t.TaskID], byID[t.ID] = true, true
-		}
-	}
+// ticketTaskIDs holds the ClickUp ids of the tickets in open batches, and those
+// in done ones with the time of the last change. A ticket can be in the ledger
+// without one; the snapshot may know it.
+func (l *batchLedger) ticketTaskIDs(snap batchSnapshot) (open map[string]bool, closed map[string]time.Time) {
+	open, closed = map[string]bool{}, map[string]time.Time{}
+	taskIDs := map[string]string{}
 	for _, c := range snap.Tickets {
-		if byID[strings.ToUpper(c.CustomID)] {
-			filed[c.ID] = true
+		taskIDs[strings.ToUpper(c.CustomID)] = c.ID
+	}
+	for _, b := range l.Batches {
+		for _, t := range b.Tickets {
+			id := t.TaskID
+			if id == "" {
+				id = taskIDs[t.ID]
+			}
+			switch {
+			case id == "":
+			case b.Stage != batchDone:
+				open[id] = true
+			case b.UpdatedAt.After(closed[id]):
+				closed[id] = b.UpdatedAt
+			}
 		}
 	}
-	return filed
+	return open, closed
 }
 
 // settledTriggers returns all tickets or none: tickets that are made together
@@ -321,7 +368,7 @@ func fileFromBacklog(c clickupTicket, snap batchSnapshot, policy batchPolicy) bo
 
 // batchRead returns the ticket: from its saved text, else from ClickUp. Never
 // call it while holding the clickup loop's lock. On errBatchReadLater, read no
-// other ticket until the next tick.
+// other ticket until the next tick. Any other error is about this ticket only.
 func (s *server) batchRead(taskID string) (batchFetched, error) {
 	if !batchTaskIDRe.MatchString(taskID) {
 		return batchFetched{}, errBatchTaskID
@@ -333,15 +380,13 @@ func (s *server) batchRead(taskID string) (batchFetched, error) {
 		return f, nil
 	}
 
-	f, err := s.fetchBatchTicket(taskID)
 	d := &s.batches
-	d.filer.mu.Lock()
-	defer d.filer.mu.Unlock()
-	delete(d.filer.failedAt, taskID)
+	if d.filer.stops(d.store.clock()) {
+		return batchFetched{}, errBatchReadLater
+	}
+	f, err := s.fetchBatchTicket(taskID)
+	d.filer.note(taskID, err, d.store.clock())
 	if err != nil {
-		if !errors.Is(err, errBatchReadLater) {
-			d.filer.fail(taskID, d.store.clock())
-		}
 		return batchFetched{}, err
 	}
 	f.TriggerMod = mod
@@ -349,17 +394,34 @@ func (s *server) batchRead(taskID string) (batchFetched, error) {
 	return f, nil
 }
 
-// fail notes a failed read, and forgets those that no longer count.
-func (f *batchFiler) fail(taskID string, now time.Time) {
-	if f.failedAt == nil {
-		f.failedAt = map[string]time.Time{}
+func (f *batchFiler) stops(now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stopped.waits(now)
+}
+
+// note keeps the result of a ClickUp call. A failure that stops all reading
+// holds its ticket too: a server error can come from that ticket alone.
+func (f *batchFiler) note(taskID string, err error, now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil {
+		delete(f.failed, taskID)
+		f.stopped = batchBackoff{}
+		return
 	}
-	for id, at := range f.failedAt {
-		if now.Sub(at) >= batchReadRetry {
-			delete(f.failedAt, id)
+	if f.failed == nil {
+		f.failed = map[string]batchBackoff{}
+	}
+	for id, b := range f.failed {
+		if now.Sub(b.at) > batchFailedKeep {
+			delete(f.failed, id)
 		}
 	}
-	f.failedAt[taskID] = now
+	f.failed[taskID] = f.failed[taskID].failed(now)
+	if errors.Is(err, errBatchReadLater) {
+		f.stopped = f.stopped.failed(now)
+	}
 }
 
 // fetchBatchTicket is the one ClickUp call of a ticket. An answer that cannot
@@ -372,11 +434,13 @@ func (s *server) fetchBatchTicket(taskID string) (batchFetched, error) {
 	defer cancel()
 	out, err := s.fetchTicketStatusOutput(ctx, cfg, taskID)
 	if err != nil {
+		// cu ends with 4 when ClickUp has no such ticket. 2 is a bad token, 3 a
+		// rate limit or a server error; these and all else can hit any ticket.
 		code := clickupFailCode(err)
-		if code == "exit 3" { // cu: rate limited, or a passing network error
-			return batchFetched{}, errBatchReadLater
+		if code == "exit 4" || errors.Is(err, errClickupBadOutput) {
+			return batchFetched{}, fmt.Errorf("ticket cannot be read: %s", code)
 		}
-		return batchFetched{}, fmt.Errorf("ticket cannot be read: %s", code)
+		return batchFetched{}, fmt.Errorf("%w: cu: %s", errBatchReadLater, code)
 	}
 	text := cutAttachments(plainText(out))
 	f, ok := parseBatchText(taskID, text)
@@ -385,10 +449,10 @@ func (s *server) fetchBatchTicket(taskID string) (batchFetched, error) {
 	}
 	path := batchTextFile(taskID)
 	if path == "" {
-		return batchFetched{}, errors.New("ticket text cannot be saved: no home directory")
+		return batchFetched{}, fmt.Errorf("%w: no home directory", errBatchReadLater)
 	}
 	if err := writeFileAtomic(path, []byte(text), 0o600); err != nil {
-		return batchFetched{}, pathless("ticket text cannot be saved", err)
+		return batchFetched{}, fmt.Errorf("%w: %w", errBatchReadLater, pathless("ticket text cannot be saved", err))
 	}
 	return f, nil
 }
@@ -403,7 +467,9 @@ func batchTextFile(taskID string) string {
 }
 
 // savedBatchText returns the ticket from its saved text. A newer snapshot knows
-// better whether it is in the backlog, and its tags and priority.
+// better whether it is in the backlog, and its title, DR id, tags and priority.
+// It does not know the list: a ticket that moved out of an excluded list is not
+// filed until its text expires, because each ticket is read only once.
 func savedBatchText(taskID string, snap batchSnapshot) (batchFetched, bool) {
 	path := batchTextFile(taskID)
 	st, err := os.Stat(path)
@@ -425,6 +491,8 @@ func savedBatchText(taskID string, snap batchSnapshot) (batchFetched, bool) {
 	}
 	c := scrubTicket(snap.Tickets[i])
 	f.Status, f.Ticket.Tags, f.Ticket.Priority = batchBacklogStatus, c.Tags, c.Priority
+	f.Ticket.Name = cmp.Or(c.Name, f.Ticket.Name)
+	f.Ticket.CustomID = cmp.Or(c.CustomID, f.Ticket.CustomID)
 	return f, true
 }
 

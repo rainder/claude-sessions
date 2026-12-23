@@ -264,8 +264,10 @@ func TestTriggerForFiledTicketIsNotRead(t *testing.T) {
 		ticketBatch{Stage: batchDone, Tickets: []batchTicket{{ID: "DR-2", TaskID: "b2"}}})
 	r.backlog(0, brainTicket("c3", "DR-3"))
 	before := batchTestBytes(t, r.store.path)
+	r.now = r.now.Add(2 * time.Minute)
+	r.backlog(0, brainTicket("c3", "DR-3"), brainTicket("b2", "DR-2"))
 	r.trigger("a1", time.Second) // young, but it does not hold the group
-	r.trigger("b2", time.Minute) // its batch is done
+	r.trigger("b2", time.Minute) // its batch was done before that
 	r.trigger("c3", time.Second) // filed without a task id: the snapshot knows it
 	r.wantCandidates("b2")
 	if exists(r.triggerPath("a1")) || exists(r.triggerPath("c3")) || !exists(r.triggerPath("b2")) {
@@ -275,6 +277,55 @@ func TestTriggerForFiledTicketIsNotRead(t *testing.T) {
 	if string(batchTestBytes(t, r.store.path)) != string(before) {
 		t.Error("the ledger changed")
 	}
+}
+
+// The poll's answer can be older than the end of a batch.
+func TestBatchCandidatesAfterTheBatchIsDone(t *testing.T) {
+	r := newFilerRig(t)
+	r.backlog(0, brainTicket("a1", "DR-1"), brainTicket("b2", "DR-2"))
+	r.wantCandidates()
+	r.now = r.now.Add(3 * time.Minute)
+	r.seed(ticketBatch{Stage: batchDone, Tickets: []batchTicket{{ID: "DR-1", TaskID: "a1"}, {ID: "DR-2"}}})
+	r.wantCandidates()
+	r.now = r.now.Add(time.Minute)
+	r.wantCandidates()
+	r.backlog(0, brainTicket("a1", "DR-1"), brainTicket("b2", "DR-2")) // really back
+	r.wantCandidates("a1", "b2")
+	r.wantReads(0)
+}
+
+func TestBatchCandidatesOldSnapshot(t *testing.T) {
+	r := newFilerRig(t)
+	r.backlog(0, brainTicket("a1", "DR-1"))
+	r.wantCandidates()
+	r.now = r.now.Add(batchSnapshotFresh)
+	r.wantCandidates("a1")
+	r.now = r.now.Add(time.Second)
+	r.wantCandidates()
+	r.trigger("b2", time.Minute) // needs no snapshot
+	r.wantCandidates("b2")
+}
+
+func TestTriggerOfADoneBatch(t *testing.T) {
+	r := newFilerRig(t)
+	r.seed(ticketBatch{Stage: batchDone, Tickets: []batchTicket{{ID: "DR-1", TaskID: "a1"}}})
+	r.trigger("a1", time.Minute) // from before the end
+	r.wantCandidates()
+	if exists(r.triggerPath("a1")) {
+		t.Error("the old event stays")
+	}
+	// After the merge the ticket goes back to its creator, who can be Andy: an
+	// event, but the ticket is not in the backlog. The next poll tells.
+	r.backlog(time.Minute, brainTicket("a1", "DR-1"))
+	r.now = r.now.Add(2 * time.Minute)
+	r.trigger("a1", time.Minute)
+	r.trigger("b2", 31*time.Second)
+	r.wantCandidates("b2")
+	if !exists(r.triggerPath("a1")) {
+		t.Error("the new event is lost")
+	}
+	r.backlog(0, brainTicket("a1", "DR-1"))
+	r.wantCandidates("a1", "b2")
 }
 
 func TestTriggerStaysWithBadLedger(t *testing.T) {
@@ -370,53 +421,193 @@ func TestBatchReadMinimal(t *testing.T) {
 }
 
 func TestBatchReadFailureSavesNothing(t *testing.T) {
-	r := newFilerRig(t)
-	r.trigger("a1", time.Minute)
 	good := cuText("DR-1", "x")
-	fail := func(out string, err error, later bool) {
-		t.Helper()
-		r.cu["a1"], r.cuErr = out, err
-		_, got := r.say.s.batchRead("a1")
-		if got == nil || errors.Is(got, errBatchReadLater) != later || strings.Contains(got.Error(), "a1") {
-			t.Errorf("%q, %v: error %v", out, err, got)
+	for _, c := range []struct {
+		name string
+		out  string
+		err  error
+		stop bool // no other ticket is read now
+	}{
+		{"rate limited", good[:20], exitErr(t, 3), true},
+		{"bad token", good, exitErr(t, 2), true},
+		{"timeout", good, errClickupTimeout, true},
+		{"no cu", "", errClickupNoCu, true},
+		{"cu does not start", "", errors.New("fork a1"), true},
+		{"not found", good, exitErr(t, 4), false},
+		{"empty", "", nil, false},
+		{"cut in the header", good[:60], nil, false},
+		{"status in the description", "DR-1  x\n\nDescription\nStatus: backlog\n", nil, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newFilerRig(t)
+			r.trigger("a1", 2*time.Minute)
+			r.trigger("b2", time.Minute)
+			r.cu["a1"], r.cu["b2"], r.cuErr = c.out, cuText("DR-2", "x"), c.err
+			_, err := r.say.s.batchRead("a1")
+			if err == nil || errors.Is(err, errBatchReadLater) != c.stop || strings.Contains(err.Error(), "a1") {
+				t.Errorf("error %v", err)
+			}
+			if left, _ := os.ReadDir(r.texts); len(left) != 0 || !exists(r.triggerPath("a1")) {
+				t.Errorf("%d texts saved", len(left))
+			}
+			r.cuErr = nil
+			if !c.stop {
+				r.wantCandidates("b2")
+				r.read("b2")
+				return
+			}
+			r.wantCandidates()
+			if _, err := r.say.s.batchRead("b2"); !errors.Is(err, errBatchReadLater) {
+				t.Errorf("a read during the stop: %v", err)
+			}
+			r.wantReads(1)
+		})
+	}
+}
+
+// A saved text that is not one is read again.
+func TestBatchReadBadSavedText(t *testing.T) {
+	r := newFilerRig(t)
+	r.cu["a1"] = cuText("DR-1", "x")
+	batchTestWrite(t, filepath.Join(r.texts, "a1.txt"), "")
+	r.read("a1")
+	r.read("a1")
+	r.wantReads(1)
+}
+
+// fileAll is one tick of the filing run: it reads the candidates until one says
+// stop, and removes the triggers of the read ones.
+func (r *filerRig) fileAll() (read []string) {
+	r.t.Helper()
+	for _, id := range r.say.s.batchCandidates(r.now) {
+		f, err := r.say.s.batchRead(id)
+		if errors.Is(err, errBatchReadLater) {
+			break
 		}
-		if left, _ := os.ReadDir(r.texts); len(left) != 0 || !exists(r.triggerPath("a1")) {
-			t.Errorf("%q, %v: %d texts saved", out, err, len(left))
+		if err == nil {
+			read = append(read, id)
+			if err := removeBatchTrigger(id, f.TriggerMod); err != nil {
+				r.t.Fatal(err)
+			}
 		}
 	}
-	// Rate limited is exit 3: the next tick may try again.
-	fail(good[:20], exitErr(t, 3), true)
-	r.wantCandidates("a1")
-	// Anything else would fail the same way every 15 s: it waits.
-	fail(good, exitErr(t, 4), false)
+	return read
+}
+
+// answer makes cu fail for the tickets in bad.
+func (r *filerRig) answer(bad map[string]error) {
+	r.say.s.clickup.fetchStatus = func(_ context.Context, id string) (string, error) {
+		r.reads = append(r.reads, id)
+		return cuText("DR-1", "x"), bad[id]
+	}
+}
+
+func TestBatchReadPoisonDoesNotStopTheOthers(t *testing.T) {
+	r := newFilerRig(t)
+	r.answer(map[string]error{"poison": exitErr(t, 3), "venom": errClickupTimeout})
+	r.trigger("poison", 10*time.Minute)
+	r.trigger("venom", 9*time.Minute)
+	r.trigger("good", 8*time.Minute)
+	r.trigger("fine", 7*time.Minute)
+	var read []string
+	for range 4 * 10 { // ten minutes
+		read = append(read, r.fileAll()...)
+		r.now = r.now.Add(batchTickEvery)
+	}
+	if !slices.Equal(read, []string{"good", "fine"}) {
+		t.Errorf("read %q, cu ran for %q", read, r.reads)
+	}
+}
+
+func TestBatchReadHoldGrows(t *testing.T) {
+	r := newFilerRig(t)
+	r.trigger("a1", time.Minute)
+	bad := map[string]error{"a1": exitErr(t, 4)}
+	r.answer(bad)
+	calls := func(d time.Duration) (at []time.Duration) {
+		start := r.now
+		for r.now.Sub(start) < d {
+			n := len(r.reads)
+			r.fileAll()
+			if len(r.reads) > n {
+				at = append(at, r.now.Sub(start))
+			}
+			r.now = r.now.Add(batchTickEvery)
+		}
+		return at
+	}
+	want := []time.Duration{0, time.Minute, 6 * time.Minute, 21 * time.Minute, 36 * time.Minute}
+	if got := calls(40 * time.Minute); !slices.Equal(got, want) {
+		t.Errorf("calls at %v, want %v", got, want)
+	}
+	// A good read clears the hold.
+	delete(bad, "a1")
+	r.now = r.now.Add(time.Hour)
+	r.read("a1")
+	_ = os.Remove(filepath.Join(r.texts, "a1.txt"))
+	bad["a1"] = exitErr(t, 4)
+	if got := calls(2 * time.Minute); !slices.Equal(got, want[:2]) {
+		t.Errorf("after a good read: calls at %v, want %v", got, want[:2])
+	}
+}
+
+// A rate limit is not walked through ticket by ticket.
+func TestBatchReadRateLimitWaits(t *testing.T) {
+	r := newFilerRig(t)
+	bad := map[string]error{}
+	ids := strings.Split("a b c d e f g h i j k l m n o p q r s t", " ")
+	for _, id := range ids {
+		r.trigger(id, time.Minute)
+		bad[id] = exitErr(t, 3)
+	}
+	r.answer(bad)
+	// The text of this one is saved already: it needs no call.
+	batchTestWrite(t, filepath.Join(r.texts, "saved.txt"), cuText("DR-9", "x"))
+	start := r.now
+	for r.now.Sub(start) < 40*time.Minute {
+		r.fileAll()
+		r.now = r.now.Add(batchTickEvery)
+	}
+	if len(r.reads) != 5 { // 0, 1, 6, 21 and 36 minutes
+		t.Fatalf("%d calls in 40 minutes: %q", len(r.reads), r.reads)
+	}
+	r.trigger("saved", time.Minute)
+	r.wantCandidates("saved")
+	r.read("saved")
+	if r.wantReads(5); r.fileAll() == nil {
+		t.Error("the saved one was not offered")
+	}
+	// The limit is gone: one good read, and all others follow in the same tick.
+	clear(bad)
+	r.now = r.now.Add(15 * time.Minute)
+	if got := r.fileAll(); len(got) != len(ids) {
+		t.Errorf("read %q after the limit", got)
+	}
+}
+
+func TestBatchCandidatesHeldTicketDoesNotEndTheSettleTime(t *testing.T) {
+	r := newFilerRig(t)
+	r.answer(map[string]error{"gone": exitErr(t, 4)})
+	r.trigger("gone", 10*time.Minute)
+	r.wantCandidates("gone")
+	r.fileAll()
+	r.trigger("new", time.Second)
 	r.wantCandidates()
-	r.now = r.now.Add(batchReadRetry)
-	r.wantCandidates("a1")
-	fail(good, errClickupTimeout, false)
-	fail("", nil, false)
-	fail(good[:60], nil, false) // cut in the header
-	fail("DR-1  x\n\nDescription\nStatus: backlog\n", nil, false)
-
-	r.cu["a1"], r.cuErr = good, nil
-	r.read("a1")
-	r.wantCandidates("a1")
-
-	// A saved text that is not one is read again.
-	batchTestWrite(t, filepath.Join(r.texts, "a1.txt"), "")
-	n := len(r.reads)
-	r.read("a1")
-	r.wantReads(n + 1)
+	r.trigger("new", 30*time.Second)
+	r.wantCandidates("new")
 }
 
 func TestBatchReadCannotSave(t *testing.T) {
 	r := newFilerRig(t)
 	r.trigger("a1", time.Minute)
+	r.trigger("b2", time.Minute)
 	r.cu["a1"] = cuText("DR-1", "x")
 	batchTestWrite(t, r.texts, "a file where the directory should be")
-	if _, err := r.say.s.batchRead("a1"); err == nil || strings.Contains(err.Error(), "a1") || strings.Contains(err.Error(), "/") {
+	// No other text can be saved either, so each read would be a wasted call.
+	if _, err := r.say.s.batchRead("a1"); !errors.Is(err, errBatchReadLater) || strings.Contains(err.Error(), "a1") || strings.Contains(err.Error(), "/") {
 		t.Errorf("error %v", err)
 	}
-	r.wantCandidates() // else it asks ClickUp on every tick
+	r.wantCandidates()
 }
 
 func TestBatchReadSnapshotAge(t *testing.T) {
@@ -445,6 +636,23 @@ func TestBatchReadSnapshotAge(t *testing.T) {
 		t.Errorf("missing from a newer snapshot: %q, status %q", batchSkipReason(f), f.Status)
 	}
 	r.wantReads(1)
+
+	// The title and the DR id can change after the read.
+	r.cu["d4"] = strings.Replace(cuText("FR-2", "x"), "Fix the thing", "BIP: Fix", 1)
+	if f := r.read("d4"); batchSkipReason(f) != "excluded list" {
+		t.Errorf("BIP: %q", batchSkipReason(f))
+	}
+	setAge(t, filepath.Join(r.texts, "d4.txt"), r.now, time.Minute)
+	renamed := brainTicket("d4", "DR-2")
+	renamed.Name = "Fix `it`"
+	r.backlog(0, renamed)
+	if f := r.read("d4"); batchSkipReason(f) != "" || f.Ticket.Name != "Fix it" || f.Ticket.CustomID != "DR-2" || f.Ticket.Creator != "Ada Lovelace" {
+		t.Errorf("renamed: %q, %+v", batchSkipReason(f), f.Ticket)
+	}
+	r.backlog(0, clickupTicket{ID: "d4", Tags: []string{"brain"}}) // nothing better to say
+	if f := r.read("d4"); f.Ticket.CustomID != "FR-2" || f.Ticket.Name != "BIP: Fix" {
+		t.Errorf("a snapshot without title and id gave %+v", f.Ticket)
+	}
 
 	// Read while in development, back in the backlog later.
 	r.cu["c3"] = strings.Replace(cuText("DR-3", "x"), "Status: backlog", "Status: in development", 1)
@@ -597,43 +805,145 @@ func TestBatchSnapshotFailureKeepsTheEvents(t *testing.T) {
 	}
 }
 
+// pollLoop runs the ClickUp loop for n wakes and returns when, in seconds since
+// the start, it asked for the backlog. each runs before every sleep.
+func (rig *clickupRig) pollLoop(t *testing.T, n int, each func(wake int)) (asked []int) {
+	t.Helper()
+	start, stop, wake := rig.now, errors.New("stop"), 0
+	run := rig.s.clickup.run
+	rig.s.clickup.run = func(ctx context.Context) ([]byte, error) {
+		asked = append(asked, int(rig.now.Sub(start).Seconds()))
+		return run(ctx)
+	}
+	rig.s.clickup.sleep = func(d time.Duration) {
+		each(wake)
+		if wake++; wake == n {
+			panic(stop)
+		}
+		rig.now = rig.now.Add(d)
+	}
+	defer func() {
+		rig.s.clickup.run = run
+		if got := recover(); got != stop {
+			t.Fatalf("the loop ended with %v", got)
+		}
+	}()
+	rig.s.runClickupEvents()
+	return asked
+}
+
+func (rig *clickupRig) heartbeat(t *testing.T, age time.Duration) {
+	t.Helper()
+	path := filepath.Join(rig.dir, "clickup-events", "heartbeat")
+	batchTestWrite(t, path, "")
+	setAge(t, path, rig.now, age)
+}
+
 func TestClickupPollSlowsWithHeartbeat(t *testing.T) {
 	for _, c := range []struct {
 		name, cfg string
-		age       time.Duration // < 0 = no heartbeat
-		want      time.Duration
+		age       time.Duration // of the heartbeat at each wake; < 0 = none
+		want      []int
 	}{
-		{"fresh", `{"enabled":true,"eventPollSeconds":300}`, 10 * time.Second, 300 * time.Second},
-		{"old", `{"enabled":true,"eventPollSeconds":300}`, 200 * time.Second, 60 * time.Second},
-		{"at the limit", `{"enabled":true,"eventPollSeconds":300}`, 180 * time.Second, 60 * time.Second},
-		{"none", `{"enabled":true,"eventPollSeconds":300}`, -1, 60 * time.Second},
-		{"off by default", `{"enabled":true,"pollSeconds":90}`, 10 * time.Second, 90 * time.Second},
+		{"fresh", `{"enabled":true,"eventPollSeconds":300}`, 10 * time.Second, []int{0, 300}},
+		{"old", `{"enabled":true,"eventPollSeconds":300}`, 200 * time.Second, []int{0, 60, 120, 180, 240, 300, 360}},
+		{"at the limit", `{"enabled":true,"eventPollSeconds":300}`, 180 * time.Second, []int{0, 60, 120, 180, 240, 300, 360}},
+		{"none", `{"enabled":true,"eventPollSeconds":300}`, -1, []int{0, 60, 120, 180, 240, 300, 360}},
+		{"off by default", `{"enabled":true,"pollSeconds":90}`, 10 * time.Second, []int{0, 90, 180, 270, 360, 450, 540}},
+		{"never faster than pollSeconds", `{"enabled":true,"pollSeconds":90,"eventPollSeconds":60}`, 10 * time.Second, []int{0, 90, 180, 270, 360, 450, 540}},
 	} {
 		rig := newClickupRig(t, c.cfg)
-		if c.age >= 0 {
-			path := filepath.Join(rig.dir, "clickup-events", "heartbeat")
-			batchTestWrite(t, path, "")
-			setAge(t, path, rig.now, c.age)
-		}
-		stop, slept := errors.New("stop"), time.Duration(0)
-		rig.s.clickup.sleep = func(d time.Duration) { slept = d; panic(stop) }
-		func() {
-			defer func() {
-				if got := recover(); got != stop {
-					t.Fatalf("%s: %v", c.name, got)
-				}
-			}()
-			rig.s.runClickupEvents()
-		}()
-		if slept != c.want {
-			t.Errorf("%s: slept %v, want %v", c.name, slept, c.want)
+		rig.out = cuJSON(cuTask{id: "a1"})
+		got := rig.pollLoop(t, 7, func(int) {
+			if c.age >= 0 { // as old at the next wake
+				rig.heartbeat(t, c.age-time.Duration(rig.s.clickup.cfg.PollSeconds)*time.Second)
+			}
+		})
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: asked at %v, want %v", c.name, got, c.want)
 		}
 	}
-	for _, bad := range []string{"59", "3601", "-1"} {
-		if _, err := parseClickupConfig([]byte(`{"eventPollSeconds":` + bad + `}`)); err == nil {
-			t.Errorf("eventPollSeconds %s was accepted", bad)
+	for v, ok := range map[string]bool{"59": false, "601": false, "-1": false, "0": true, "60": true, "600": true} {
+		if _, err := parseClickupConfig([]byte(`{"eventPollSeconds":` + v + `}`)); (err == nil) != ok {
+			t.Errorf("eventPollSeconds %s: %v", v, err)
 		}
 	}
+}
+
+// The wakes between two backlog calls still do the rest of the loop's work.
+func TestClickupSlowPollKeepsTheOtherWork(t *testing.T) {
+	rig := newClickupRig(t, `{"enabled":true,"eventPollSeconds":300}`)
+	passes := 0
+	rig.s.collect = func() ([]Session, error) { passes++; return nil, nil }
+	rig.s.sessionCache.now = func() time.Time { return rig.now }
+	rig.out = cuJSON(cuTask{id: "a1"})
+	rig.heartbeat(t, 0)
+	rig.tick(0) // the baseline
+	rig.now = rig.now.Add(300 * time.Second)
+	rig.out, rig.code = cuJSON(cuTask{id: "a1"}, cuTask{id: "b2"}), "busy"
+
+	asked := rig.pollLoop(t, 5, func(wake int) {
+		rig.heartbeat(t, 0)
+		if passes != wake+1 {
+			t.Errorf("wake %d: %d status passes", wake, passes)
+		}
+		if len(rig.texts) != min(wake+1, 3) {
+			t.Errorf("wake %d: %d tries to send", wake, len(rig.texts))
+		}
+		if wake == 1 {
+			rig.code = "" // FLEET is free again
+		}
+	})
+	if !slices.Equal(asked, []int{0}) {
+		t.Errorf("asked at %v", asked)
+	}
+	if n := len(rig.state(t).Pending); n != 0 {
+		t.Errorf("%d events still pending", n)
+	}
+
+	// The reader died: the next wake asks at once.
+	rig.heartbeat(t, 200*time.Second)
+	n := rig.runs
+	rig.tick(60 * time.Second)
+	if rig.runs != n+1 {
+		t.Error("no call with an old heartbeat")
+	}
+}
+
+// A call that failed, or whose events could not be stored, is made again at the
+// next wake, as without the slow poll.
+func TestClickupSlowPollRetriesAFailure(t *testing.T) {
+	rig := newClickupRig(t, `{"enabled":true,"eventPollSeconds":300}`)
+	rig.out = cuJSON(cuTask{id: "a1"})
+	tick := func(runs int, ok bool) {
+		t.Helper()
+		rig.now = rig.now.Add(time.Minute)
+		rig.heartbeat(t, 0)
+		if got := rig.s.clickupTick(); got != ok || rig.runs != runs {
+			t.Fatalf("tick %v with %d calls, want %v with %d", got, rig.runs, ok, runs)
+		}
+	}
+	rig.runErr = errors.New("x")
+	tick(1, false)
+	rig.runErr = nil
+	tick(2, true)
+	tick(2, true)
+	// A state file that cannot be read needs a new baseline now.
+	batchTestWrite(t, rig.statePath(), "{oops")
+	tick(3, true)
+	tick(3, true)
+	// The state cannot be saved: the events are found again next time.
+	rig.now = rig.now.Add(5 * time.Minute)
+	statePath := rig.s.clickup.statePath
+	batchTestWrite(t, filepath.Join(rig.dir, "file"), "")
+	rig.s.clickup.run = func(ctx context.Context) ([]byte, error) {
+		rig.runs++
+		rig.s.clickup.statePath = filepath.Join(rig.dir, "file", "state.json")
+		return []byte(rig.out), nil
+	}
+	tick(4, true)
+	rig.s.clickup.statePath = statePath
+	tick(5, true)
 }
 
 func TestBatchFilerDefaultPaths(t *testing.T) {
