@@ -20,6 +20,7 @@ type workerRig struct {
 	*launchRig
 	say     *sayRig
 	targets []string // panes typed into
+	cfgErr  error
 }
 
 func newWorkerRig(t *testing.T) *workerRig {
@@ -34,6 +35,7 @@ func (r *workerRig) restart() {
 	r.say = newSayRig(r.t, nil)
 	r.say.s.collect = r.sessions
 	r.say.s.batches.store = *r.store
+	r.say.s.batches.config = func() (batchConfig, error) { return r.cfg, r.cfgErr }
 	r.say.s.fleet.sleep = func(d time.Duration) { r.say.now = r.say.now.Add(d) }
 	r.say.s.fleet.typeText = func(pane, text string) error {
 		r.targets = append(r.targets, pane)
@@ -296,6 +298,55 @@ func TestBatchTickWritesOnlyChanges(t *testing.T) {
 	}
 }
 
+// The change that the tick wants to write was made by another process already.
+func TestBatchTickChangeGoneUnderTheLock(t *testing.T) {
+	r := newWorkerRig(t)
+	r.seed(ticketBatch{Stage: batchDone})
+	r.queue("b1", "hello")
+	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	r.say.s.collect = func() ([]Session, error) {
+		batchTestUpdate(t, r.store, func(l *batchLedger) error { l.Outbox = nil; return nil })
+		return nil, os.Chtimes(r.store.path, past, past)
+	}
+	r.tick()
+	if st, err := os.Stat(r.store.path); err != nil || !st.ModTime().Equal(past) {
+		t.Errorf("the tick wrote the ledger: %v %v", st, err)
+	}
+	if r.log() != "" {
+		t.Errorf("log %q", r.log())
+	}
+}
+
+// Routing is the kill switch.
+func TestBatchTickRoutingOff(t *testing.T) {
+	r := newWorkerRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", Tickets: []batchTicket{joined("DR-1")}})
+	r.queue("b1", "hello")
+	r.live = []Session{liveSession("s1", "a")}
+	before := string(batchTestBytes(t, r.store.path))
+	check := func(name, log string) {
+		t.Helper()
+		r.tick()
+		r.tick()
+		r.wantTyped()
+		if after := string(batchTestBytes(t, r.store.path)); after != before {
+			t.Errorf("%s: ledger changed:\n%s", name, after)
+		}
+		if got := r.log(); strings.Count(got, "\n") != strings.Count(log, "\n") || !strings.HasSuffix(got, log) {
+			t.Errorf("%s: log %q", name, got)
+		}
+	}
+	r.cfg.Routing = false
+	check("off", "")
+	r.say.s.batches.config = nil // the real one, with no file
+	check("no file", "")
+	batchTestWrite(t, batchConfigPath(), `{"DR-1 secret":1}`)
+	check("bad file", " config cannot be read\n")
+	batchTestWrite(t, batchConfigPath(), `{"routing":true}`)
+	r.tick()
+	r.wantTyped("hello")
+}
+
 func TestBatchTickLogsErrorsOnce(t *testing.T) {
 	r := newWorkerRig(t)
 	r.seed(ticketBatch{Stage: batchWorking, Tmux: "DR-1-x", Tickets: []batchTicket{joined("DR-1")}})
@@ -303,11 +354,11 @@ func TestBatchTickLogsErrorsOnce(t *testing.T) {
 	r.liveErr = errors.New("no list for DR-1")
 	r.tick()
 	r.tick()
-	batchTestWrite(t, r.store.path, "{torn DR-1")
+	batchTestWrite(t, r.store.path, `{"version":1,"nextId":1,"DR-1 secret":1}`)
 	r.tick()
 	r.tick()
 	log := r.log()
-	if strings.Count(log, "\n") != 2 || strings.Contains(log, "DR-1") || !strings.Contains(log, "session list failed") || !strings.Contains(log, "not valid JSON") {
+	if strings.Count(log, "\n") != 2 || strings.Contains(log, "DR-1") || !strings.Contains(log, "session list failed") || strings.Contains(log, "secret") || !strings.Contains(log, "ledger cannot be decoded") {
 		t.Fatalf("log %q", log)
 	}
 	// The loop goes on when the files are good again.
@@ -322,11 +373,16 @@ func TestBatchTickLogsErrorsOnce(t *testing.T) {
 func TestBatchTickPanicKeepsTheLoop(t *testing.T) {
 	r := newWorkerRig(t)
 	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", Tickets: []batchTicket{joined("DR-1")}})
-	calls, stop := 0, errors.New("stop")
+	calls, sleeps, stop := 0, 0, errors.New("stop")
 	r.say.s.collect = func() ([]Session, error) { calls++; panic("boom") }
 	r.say.s.batches.sleep = func(d time.Duration) {
 		if d != batchTickEvery {
 			t.Errorf("sleep %v", d)
+		}
+		// Sleep first: a second server that cannot get the port ends before it
+		// types anything.
+		if sleeps++; sleeps == 1 && calls != 0 {
+			t.Errorf("%d ticks before the first sleep", calls)
 		}
 		if calls == 2 {
 			panic(stop)
@@ -335,6 +391,9 @@ func TestBatchTickPanicKeepsTheLoop(t *testing.T) {
 	defer func() {
 		if got := recover(); got != stop {
 			t.Errorf("the loop ended with %v after %d ticks", got, calls)
+		}
+		if log := r.log(); strings.Count(log, "tick panicked\n") != 1 || strings.Contains(log, "boom") {
+			t.Errorf("log %q", log)
 		}
 	}()
 	r.say.s.runBatches()
@@ -394,6 +453,32 @@ func TestBatchOutboxSurvivesRestart(t *testing.T) {
 	r.tick()
 	r.wantTyped("hello")
 	r.wantOutbox()
+}
+
+// A handover while the session list is read: the message goes to the batch that
+// has it now.
+func TestBatchOutboxHandoverDuringTheList(t *testing.T) {
+	r := newWorkerRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}},
+		ticketBatch{Stage: batchWorking, Tmux: "b", SessionID: "s22", CWD: "/x", Tickets: []batchTicket{joined("DR-2")}},
+	)
+	r.queue("b1", batchJoinText("b1", "DR-1"))
+	r.live = []Session{liveSession("s1", "a"), liveSession("s22", "b")}
+	handed := false
+	r.say.s.collect = func() ([]Session, error) {
+		if !handed {
+			handed = true
+			r.ok("handover", "b1", "--to", "b2", "--note", "found it")
+		}
+		return r.live, nil
+	}
+	r.tick()
+	r.wantTyped(batchJoinText("b2", "DR-1"))
+	if !reflect.DeepEqual(r.targets, []string{"=b:0.0"}) {
+		t.Errorf("targets %q", r.targets)
+	}
+	r.wantOutbox("b2|" + batchJoinText("b2", "DR-1") + ". Note: found it")
 }
 
 // Only a done or a missing batch drops its message. One that waits, or whose
@@ -505,7 +590,7 @@ func TestBatchOutboxFailedRemovalDoesNotResend(t *testing.T) {
 	r.tick()
 	r.wantTyped("one", "two")
 	r.wantOutbox()
-	if !strings.Contains(r.log(), "lock") {
+	if !strings.Contains(r.log(), "ledger cannot be written") {
 		t.Errorf("log %q", r.log())
 	}
 }

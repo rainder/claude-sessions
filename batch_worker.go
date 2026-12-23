@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 )
 
@@ -46,37 +48,70 @@ func (d *batchDeps) logOnce(key, format string, args ...any) {
 	d.logf(format, args...)
 }
 
+// logErr logs a failed read or write in fixed words: the error of a file that
+// cannot be decoded quotes it, and a ledger error can name a ticket.
+func (d *batchDeps) logErr(what string, err error) {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		what += ": " + errno.Error()
+	}
+	d.logOnce(what, "%s", what)
+}
+
+// loadLedger reads the ledger and logs why it cannot.
+func (d *batchDeps) loadLedger() (batchLedger, bool) {
+	l, err := d.store.Load()
+	var file *fs.PathError
+	switch {
+	case errors.As(err, &file):
+		d.logErr("ledger cannot be read", err)
+	case err != nil:
+		d.logErr("ledger cannot be decoded", err)
+	}
+	return l, err == nil
+}
+
 // runBatches ticks forever; started by cmdServer. A panic in one tick is
-// logged and the loop goes on: it must never take the server down.
+// logged and the loop goes on: it must never take the server down. It sleeps
+// first: a second server fails on the port before it types anything.
 func (s *server) runBatches() {
 	sleep := s.batches.sleep
 	if sleep == nil {
 		sleep = time.Sleep
 	}
 	for {
+		sleep(batchTickEvery)
 		func() {
 			defer func() {
-				if r := recover(); r != nil {
-					fmt.Fprintf(os.Stderr, "ticket batches: tick failed: %v\n", r)
+				if recover() != nil {
+					s.batches.logOnce("panic", "tick panicked")
 				}
 			}()
 			s.batchTick()
 		}()
-		sleep(batchTickEvery)
 	}
 }
 
-// batchTick is one pass. Only runBatches calls it, one at a time. Without a
-// started batch or a message it costs one read of the ledger, and a tick that
-// changes nothing writes nothing.
+// errNoBatchChange ends an Update that has nothing to write.
+var errNoBatchChange = errors.New("no change")
+
+// batchTick is one pass. Only runBatches calls it, one at a time. With routing
+// off it does nothing. Without a started batch or a message it costs one read
+// of the ledger, and a tick that changes nothing writes nothing.
 func (s *server) batchTick() {
 	d := &s.batches
 	lost := d.lost
 	d.lost = nil // only two ticks in a row count
-	// Read before the session list: see followSessions.
-	seen, err := d.store.Load()
+	cfg, err := d.loadConfig()
 	if err != nil {
-		d.logOnce("ledger", "ledger: %v", oneLine(err))
+		d.logErr("config cannot be read", err)
+	}
+	if err != nil || !cfg.Routing {
+		return
+	}
+	// Read before the session list: see followSessions.
+	seen, ok := d.loadLedger()
+	if !ok {
 		return
 	}
 	if len(seen.Outbox) == 0 && !slices.ContainsFunc(seen.Batches, func(b ticketBatch) bool { return b.started() }) {
@@ -98,30 +133,36 @@ func (s *server) batchTick() {
 		}
 	}
 
-	now := seen
-	// update runs change under the lock and leaves the new ledger in now.
+	// update runs change under the lock. Another process may have made it by now.
 	update := func(change func(l *batchLedger) bool) bool {
 		err := d.store.Update(func(l *batchLedger) error {
-			change(l)
-			now = *l
+			if !change(l) {
+				return errNoBatchChange
+			}
 			return nil
 		})
-		if err != nil {
-			d.logOnce("ledger", "ledger: %v", oneLine(err))
+		if err == nil || errors.Is(err, errNoBatchChange) {
+			return true
 		}
-		return err == nil
+		d.logErr("ledger cannot be written", err)
+		return false
 	}
 	settle := func(l *batchLedger) bool {
 		followed := l.followSessions(seen, sessions, gone)
 		return l.dropMessages(d.sent) || followed
 	}
-	if settle(&now) && !update(settle) {
+	if settle(&seen) && !update(settle) {
 		return // nothing is sent while the ledger cannot be written
 	}
 	d.sent = nil
 
 	told := map[string]bool{}
 	for {
+		// Read again before each send: a handover may have moved the message.
+		now, ok := d.loadLedger()
+		if !ok {
+			return
+		}
 		m, target, ok := now.nextMessage(sessions, told)
 		if !ok {
 			return

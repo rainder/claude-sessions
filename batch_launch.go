@@ -68,17 +68,21 @@ type batchDeps struct {
 	lost  map[string]string    // batch id -> its session id that the last tick's list did not have
 }
 
-// decide is decideLaunch with the host's config. Only a pickup reads it.
+func (d *batchDeps) loadConfig() (batchConfig, error) {
+	if d.config != nil {
+		return d.config()
+	}
+	return loadBatchConfig()
+}
+
+// decide is decideLaunch with the host's config. Only a pickup
+// reads it.
 func (d *batchDeps) decide(live func() ([]Session, error), req batchLaunchRequest) batchLaunch {
 	asis := batchLaunch{Action: launchAsIs, Request: req, Suffix: req.Suffix}
 	if _, _, ok := pickupTickets(req.Prompt); !ok {
 		return asis
 	}
-	load := d.config
-	if load == nil {
-		load = loadBatchConfig
-	}
-	cfg, err := load()
+	cfg, err := d.loadConfig()
 	if err != nil {
 		asis.Err = err
 		return asis
