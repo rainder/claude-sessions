@@ -2,7 +2,7 @@
 
 Status: approved by Andy, 2026-12-23.
 Marks: **[Andy]** = Andy decided it. **[proposed]** = the author's call, open to correction.
-**[relayed]** = Andy approved it in another session (terraform-plan-task-3, 2026-12-23), to be confirmed here.
+**[relayed]** = Andy approved it in another session (terraform-plan-task-3) and confirmed it here, 2026-12-23.
 
 ## Why
 
