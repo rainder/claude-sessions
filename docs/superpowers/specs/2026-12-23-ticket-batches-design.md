@@ -2,6 +2,7 @@
 
 Status: approved by Andy, 2026-12-23.
 Marks: **[Andy]** = Andy decided it. **[proposed]** = the author's call, open to correction.
+**[relayed]** = Andy approved it in another session (terraform-plan-task-3, 2026-12-23), to be confirmed here.
 
 ## Why
 
@@ -30,14 +31,14 @@ Measure: merged tickets per merged PR in trecs-brain, two weeks before and after
 
 - A ticket is lost, or two sessions work on it, because the ledger was wrong.
 - One stuck ticket holds back the finished ones.
-- `Ctrl+R` waits for FLEET.
+- `Ctrl+R` waits for FLEET or for a filing run.
 - Grouping only because tickets name the same engine or the same large file.
 
 ## Approaches
 
 | | How | Trade-off |
 |---|---|---|
-| **A. FLEET ledger, checked at launch (picked by Andy)** | FLEET files each ticket into a batch ahead of time. The launch code reads that decision. | New state to keep correct. |
+| **A. Ledger, checked at launch (picked by Andy)** | Each ticket is filed into a batch ahead of time: first by FLEET, now by a short separate run **[relayed]**. The launch code reads that decision. | New state to keep correct. |
 | B. FLEET without a ledger | FLEET compares each ticket with the backlog and sessions every time. | Least to build. Repeats the reading, can decide differently each time, does not cover `cu`. |
 | C. `cu` writes `grp:` tags | The classifier also picks the group. | Visible to all, but `cu` sees one ticket at a time and no session state. |
 
@@ -90,7 +91,7 @@ A ticket is in at most one open batch. A batch of one is normal.
 - It applies only when the prompt is a pickup: a bare `DR-n`, or `/pickup-next-ticket` followed by one
   or more `DR-n` and any further text. Any other prompt starts as today. `cu` sends a bare `DR-n`.
   `spawn.sh` puts "New worktree." before every prompt, so the match must allow that line.
-- **Eligibility is checked again at launch and at join**, not only when FLEET files the ticket. A member
+- **Eligibility is checked again at launch and at join**, not only when the ticket is filed. A member
   that is no longer in `backlog`, no longer Andy's, blocked, parked, or by a paused creator stays behind
   in a waiting batch. The ticket that the caller named follows today's rules for a named ticket.
 - The HTTP path and the local path call the same function. They are separate today
@@ -119,10 +120,41 @@ A ticket is in at most one open batch. A batch of one is normal.
    restart, and a local launch hands the message to the server.
 3. The session reads its batch again right before it opens the PR, so a late message loses nothing.
 
-### FLEET files tickets
+### A short run files tickets
 
-- On each `ticket new` event, FLEET reads the ticket, compares it with the open batches, and files it.
-  It adds the ticket to a batch, or makes a new one. It does not spawn first.
+**[relayed]** A separate headless Claude run files new tickets, not FLEET. No long-lived session: the
+ledger is the memory.
+
+1. **Trigger.** The webhook reader touches an empty file `~/.cache/clickup-events/assigned/<ClickUp task id>`
+   when a ticket is assigned to Andy, at creation or later. Its mtime is the time of the event. The
+   reader and its Terraform belong to the other session (`clickup-tui` `webhook/`), and are not live yet.
+2. **Wait.** The server waits about 30 s, because new tickets are still edited in the first seconds.
+   Tickets that arrive close together go into one run.
+3. **Read once.** Each ticket is read from ClickUp one time (`cu fetch <task id>`). That read gives the DR
+   number, title, tags, status and description. No other ClickUp call is made for filing (429 risk). A
+   ticket that is not in `backlog` is skipped.
+4. **Decide.** The run compares the tickets with the open batches (fix area, files) and gives a batch and
+   a one-line reason for each. Older tickets are not read again. When unsure, the ticket gets its own
+   batch and a flag.
+5. **Record.** The ledger is written, the trigger file is deleted, and FLEET gets one line: ticket, batch,
+   reason, flag. **FLEET still decides what starts and when.**
+
+- One run at a time, so two related tickets created together see each other.
+- **Backup.** The backlog poll finds tickets that no event brought or whose run failed, and skips filed
+  ones. It may slow from 60 s to 5 min while `~/.cache/clickup-events/heartbeat` is younger than 180 s.
+  The same poll sends FLEET its "turned urgent" events, so those can then come up to 5 min late.
+- **[proposed]** The server does the read and the ledger write. The run gets the text on stdin with no
+  tools and answers in JSON, which the server checks. Ticket text is untrusted, and `cu` locks down its
+  classifier the same way.
+- **[proposed]** The trigger file is deleted only if its mtime has not changed since the read, so an event
+  during a run is not lost. Skipped tickets are deleted too. The reader removes files after 24 h.
+- **[proposed]** The `cx:` tag can still be missing at the read. The tier then stays unknown, and the launch
+  takes it from the latest backlog poll, with no extra call.
+- **Model.** Opus first, tried on about 20 existing tickets, so that Andy can check the groups and see the
+  cost. If Sonnet groups them as well, use Sonnet.
+
+What the run and FLEET follow:
+
 - Tickets belong together when they share a rule, a file region or an invariant, or when one depends on
   another in the same area. The same engine is a tie-breaker (it saves a re-read), not a reason.
 - **[Andy]** No limit on the number of tickets. Tiers can be mixed. This replaces "up to 3 tickets",
@@ -172,18 +204,20 @@ command, so the rule still holds.
 | Case | Result |
 |---|---|
 | `Ctrl+R` on three filed, related tickets | First press starts all three. The next two say "already in the DR-10346 session". |
-| `Ctrl+R` on related tickets that FLEET has not filed | Each starts alone. The later session finds the earlier one before code and hands over. |
+| `Ctrl+R` on related tickets that are not filed yet | Each starts alone. The later session finds the earlier one before code and hands over. |
 | `Ctrl+R` on a ticket whose own PR is in review | Nothing starts. The answer names the session. A dead session is resumed. |
 | `Ctrl+R` on a new ticket for an area whose PR is in review | A new session starts with the next batch. |
 | One member is blocked or stale at launch | It stays behind. The rest start. |
-| FLEET is down | Filed tickets still group. New ones start alone. |
+| FLEET is down | Tickets are still filed and still group. Nothing starts by itself. |
+| A filing run fails | The poll files the ticket later. Until then it starts alone. |
 | The workstation is down | The launch fails, as today. |
 
 ## Rollout
 
 1. Ledger, commands and launch check in `claude-sessions`, switched off.
 2. `/pickup-next-ticket`, FLEET and `/spawn` changes.
-3. FLEET files the current backlog. Andy looks over the batches once.
+3. Trial of the filing run on about 20 tickets. Andy checks the groups and the cost, and the model is set.
+   Then the run files the rest of the backlog, and Andy looks over the batches once.
 4. Switch on. Turning the switch off restores today's launches.
 
 The skills live in `~/.claude/skills` on the workstation. The Mac needs new builds of `cu` and
