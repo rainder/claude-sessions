@@ -500,6 +500,117 @@ func TestConversationGone(t *testing.T) {
 	}
 }
 
+// Only a conversation that is known not to exist is gone. A symlink to itself
+// cannot be read by anyone, root included.
+func TestConversationUnreadable(t *testing.T) {
+	loop := func(path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Base(path), path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, tool := range map[string]string{
+		".claude/projects":                       "",
+		".claude/projects/p":                     "",
+		".claude/projects/p/s1.jsonl":            "",
+		".grok/sessions":                         toolGrok,
+		".grok/sessions/%2Frepo":                 toolGrok,
+		".grok/sessions/%2Frepo/s1/summary.json": toolGrok,
+	} {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		if !conversationGone(tool, "s1", "/repo") {
+			t.Errorf("%s: an empty home has the conversation", path)
+		}
+		loop(filepath.Join(home, path))
+		if conversationGone(tool, "s1", "/repo") {
+			t.Errorf("%s: unreadable counts as gone", path)
+		}
+	}
+	// A plain file beside the project directories says nothing.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	batchTestWrite(t, filepath.Join(home, ".claude", "projects", "notes"), "x")
+	if !conversationGone("", "s1", "/repo") {
+		t.Error("a plain file hides that the conversation is gone")
+	}
+}
+
+func TestTmuxHasSessionIsExact(t *testing.T) {
+	log := installFakeTmux(t)
+	if !tmuxHasSession("repo-s1") {
+		t.Error("no session")
+	}
+	data, err := os.ReadFile(log)
+	if want := "<has-session><-t><=repo-s1>\n"; err != nil || string(data) != want {
+		t.Errorf("tmux argv = %q, %v, want %q", data, err, want)
+	}
+}
+
+// A ticket that leaves while the start is on its way stays where it went.
+func TestFailedRestartAfterLeave(t *testing.T) {
+	r := newLaunchRig(t)
+	r.seed(ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "gone", Tickets: []batchTicket{joined("DR-1"), joined("DR-2"), filed("DR-3")}})
+	l := r.launch("DR-1")
+	r.check(l, "start", "started 3 tickets")
+	r.ok("leave", "DR-2", "--reason", "unrelated")
+	if err := finishLaunch(r.store, l, "", errors.New("tmux")); err != nil {
+		t.Fatal(err)
+	}
+	if b := r.want("b1", batchReview, "DR-1+ DR-3"); b.Tmux != "a" || b.SessionID != "gone" || !b.ClaimedAt.IsZero() {
+		t.Errorf("batch = %+v", b)
+	}
+	r.want("b2", batchWaiting, "DR-2")
+}
+
+// The findings in a handover note exist nowhere else.
+func TestFailedStartKeepsHandoverNote(t *testing.T) {
+	r := newLaunchRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1")}},
+		ticketBatch{Stage: batchWorking, Tmux: "o", Tickets: []batchTicket{joined("DR-2")}},
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{{ID: "DR-3", Tags: []string{"parked"}}}},
+	)
+	l := r.launch("DR-1")
+	r.ok("handover", "b2", "--to", "b1", "--note", "see batch show b1")
+	r.ok("move", "DR-3", "--to", "b1")
+	if len(r.outbox()) != 2 {
+		t.Fatalf("outbox = %+v", r.outbox())
+	}
+	if err := finishLaunch(r.store, l, "", errors.New("tmux")); err != nil {
+		t.Fatal(err)
+	}
+	if out := r.outbox(); len(out) != 1 || !strings.HasSuffix(out[0].Text, "Note: see batch show b1") {
+		t.Errorf("outbox = %+v", out)
+	}
+}
+
+// begin takes over a dead batch under the same rule as a launch.
+func TestBatchBeginDeadBatchWithNamesake(t *testing.T) {
+	r := newLaunchRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", Tickets: []batchTicket{joined("DR-1"), joined("DR-2"), joined("DR-3"), filed("DR-4")}})
+	r.live = []Session{{SessionID: "s9", Tmux: "DR-3-look:0.0"}}
+	r.refused(1, "DR-2 is in b1 (working), held by the live session DR-3-look", "begin", "DR-2", "--tmux", "c")
+	if b := r.batch("b1"); b.Tmux != "a" || b.SessionID != "s1" {
+		t.Errorf("batch = %+v", b)
+	}
+	// Its own session and a ticket that never joined do not count.
+	r.live = []Session{{SessionID: "s9", Tmux: "DR-3-look:0.0"}, {SessionID: "s8", Tmux: "DR-4-look:0.0"}}
+	r.ok("begin", "DR-2", "--tmux", "DR-3-look")
+}
+
+func TestBatchStageKeepsModelOfLeftTickets(t *testing.T) {
+	r := newLaunchRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", Model: "Opus", Tickets: []batchTicket{joined("DR-1"), filed("DR-2")}})
+	r.ok("stage", "b1", "review")
+	if b := r.want("b2", batchWaiting, "DR-2"); b.Model != "Opus" {
+		t.Errorf("left = %+v", b)
+	}
+}
+
 // A waiting batch that is recorded to a session named after one of its tickets.
 func TestLaunchRecordsNamesake(t *testing.T) {
 	r := newLaunchRig(t)

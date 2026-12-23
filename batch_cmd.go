@@ -464,10 +464,7 @@ func (l *batchLedger) checkFree(ticketID string, b *ticketBatch, caller batchCal
 	if !held && !b.claimIsFresh(now) {
 		// An orphan. A session that never registered may still work on it.
 		others := caller.others()
-		s, ok := l.namedSession(ticketID, b.ID, others)
-		if !ok {
-			s, ok = l.batchSession(b, others)
-		}
+		_, s, ok := l.namesake(b, []string{ticketID}, others)
 		if !ok {
 			return nil
 		}
@@ -882,6 +879,7 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 			return nil
 		}
 		var left []batchTicket
+		model := b.Model
 		if stage != batchWorking && b.Stage != batchDone {
 			var joined []batchTicket
 			for _, t := range b.Tickets {
@@ -901,6 +899,7 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 		if len(left) > 0 {
 			// No PR holds these: the next session takes them.
 			next := l.newBatch(b.Area, slices.Clone(b.Files), left...)
+			next.Model = model
 			lines = append(lines, fmt.Sprintf("not joined, moved to %s: %s", next.ID, strings.Join(batchTicketIDs(next), " ")))
 		}
 		return nil

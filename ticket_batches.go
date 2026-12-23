@@ -210,6 +210,19 @@ func (l *batchLedger) namedSession(ticketID, batchID string, sessions []Session)
 	return Session{}, false
 }
 
+// namesake finds a live session named after a ticket that a next session of b
+// would work on: a joined one, or one of named.
+func (l *batchLedger) namesake(b *ticketBatch, named []string, sessions []Session) (ticketID string, s Session, ok bool) {
+	for _, t := range b.Tickets {
+		if t.Joined || slices.Contains(named, t.ID) {
+			if s, ok := l.namedSession(t.ID, b.ID, sessions); ok {
+				return t.ID, s, true
+			}
+		}
+	}
+	return "", Session{}, false
+}
+
 // moveTicket moves the ticket from its open batch to the end of batch toID and
 // returns it there, or nil when one of the two does not exist. A batch that
 // loses its last ticket is done, and its waiting messages follow that ticket.
@@ -235,6 +248,9 @@ func batchJoinText(batchID string, ticketIDs ...string) string {
 	return fmt.Sprintf("Batch %s: %s joined this session. Run: claude-sessions batch show %s",
 		batchID, strings.Join(ticketIDs, ", "), batchID)
 }
+
+// batchJoinTextRe matches what batchJoinText writes, and nothing with a note.
+var batchJoinTextRe = regexp.MustCompile(`^Batch b\d+: DR-\d+(, DR-\d+)* joined this session\. Run: claude-sessions batch show b\d+$`)
 
 func (l *batchLedger) queueMessage(batchID, text string, at time.Time) {
 	l.Outbox = append(l.Outbox, batchMessage{BatchID: batchID, Text: text, At: at})

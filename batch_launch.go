@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -226,9 +227,12 @@ func sameDir(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(sa, sb)
 }
 
-// batchTmuxExists reports whether tmux has a session of that name. A seam.
-var batchTmuxExists = func(name string) bool {
-	return exec.Command("tmux", "has-session", "-t", name).Run() == nil
+// batchTmuxExists is a seam: tests must not ask the real tmux.
+var batchTmuxExists = tmuxHasSession
+
+// tmuxHasSession reports whether tmux has a session of exactly that name.
+func tmuxHasSession(name string) bool {
+	return exec.Command("tmux", "has-session", "-t", tmuxExactTarget(name)).Run() == nil
 }
 
 // resumePlan is what a resume of one session id would do now.
@@ -275,12 +279,27 @@ func conversationGone(tool, sessionID, cwd string) bool {
 	}
 	switch tool {
 	case "":
-		return findTranscript(home, sessionID) == ""
+		return findTranscript(home, sessionID) == "" &&
+			!unreadableIn(filepath.Join(home, ".claude", "projects"), sessionID+".jsonl")
 	case toolGrok:
 		_, ok := grokSummaryPath(home, cwd, sessionID)
-		return !ok
+		return !ok && !unreadableIn(filepath.Join(home, grokDir, "sessions"), filepath.Join(sessionID, "summary.json"))
 	}
 	return false
+}
+
+// unreadableIn: root, or the file name in one of its directories, cannot be
+// read. The finders report such a file as missing.
+func unreadableIn(root, name string) bool {
+	unreadable := func(err error) bool {
+		// A plain file in root is no directory to look in.
+		return err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
+	}
+	dirs, err := os.ReadDir(root)
+	return unreadable(err) || slices.ContainsFunc(dirs, func(d os.DirEntry) bool {
+		_, err := os.Stat(filepath.Join(root, d.Name(), name))
+		return unreadable(err)
+	})
 }
 
 // launchQuery is one launch, with everything that was read before the lock.
@@ -333,13 +352,8 @@ func (l *batchLedger) launch(q launchQuery) (batchLaunch, error) {
 	if b.Stage != batchWaiting {
 		// Its session is dead. One that has a ticket's name works on that
 		// ticket, but knows nothing of the batch: it does not take over.
-		for _, t := range b.Tickets {
-			if !t.Joined && !slices.Contains(q.ids, t.ID) {
-				continue
-			}
-			if o, ok := l.namedSession(t.ID, b.ID, q.sessions); ok {
-				return batchLaunch{}, alreadyIn(t.ID, o)
-			}
+		if id, o, ok := l.namesake(b, q.ids, q.sessions); ok {
+			return batchLaunch{}, alreadyIn(id, o)
 		}
 		plan, ok := q.resumes[b.SessionID]
 		if !ok { // recorded after the plan was made
@@ -519,8 +533,8 @@ func (b *ticketBatch) claim(action, tmux, notice string, now time.Time) batchLau
 // finishLaunch records how a claimed launch ended: the batch works, a failed
 // start waits again, and a failed resume, or a failed start of a batch in
 // review, is as before the claim. A failed start also drops the batch's
-// messages: the next one has all tickets in its prompt. A claim that is not
-// this launch's any more is left alone.
+// plain join messages: the next one has all tickets in its prompt. A message
+// with a note stays. A claim that is not this launch's any more is left alone.
 func finishLaunch(store *batchStore, l batchLaunch, tmux string, err error) error {
 	if l.Action != launchStart && l.Action != launchResume {
 		return nil
@@ -538,15 +552,19 @@ func finishLaunch(store *batchStore, l batchLaunch, tmux string, err error) erro
 			b.Tmux, b.ClaimedAt = l.old.Tmux, l.old.ClaimedAt
 		default:
 			if b.Stage == batchReview {
-				b.Tickets, b.Tmux, b.ClaimedAt = l.old.Tickets, l.old.Tmux, l.old.ClaimedAt
+				b.Tmux, b.ClaimedAt = l.old.Tmux, l.old.ClaimedAt
 				b.SessionID, b.Tool, b.CWD = l.old.SessionID, l.old.Tool, l.old.CWD
+				for i := range b.Tickets { // one may have left since
+					t := &b.Tickets[i]
+					t.Joined = slices.ContainsFunc(l.old.Tickets, func(o batchTicket) bool { return o.ID == t.ID && o.Joined })
+				}
 			} else {
 				b.Stage, b.Tmux, b.ClaimedAt = batchWaiting, "", time.Time{}
 				for i := range b.Tickets {
 					b.Tickets[i].Joined = false
 				}
 			}
-			ledger.Outbox = slices.DeleteFunc(ledger.Outbox, func(m batchMessage) bool { return m.BatchID == b.ID })
+			ledger.Outbox = slices.DeleteFunc(ledger.Outbox, func(m batchMessage) bool { return m.BatchID == b.ID && batchJoinTextRe.MatchString(m.Text) })
 		}
 		return nil
 	})
