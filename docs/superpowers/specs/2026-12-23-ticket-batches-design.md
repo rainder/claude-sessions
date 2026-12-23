@@ -137,7 +137,8 @@ ledger is the memory.
    a one-line reason for each. Older tickets are not read again. When unsure, the ticket gets its own
    batch and a flag.
 5. **Record.** The ledger is written, the trigger file is deleted, and FLEET gets one line: ticket, batch,
-   reason, flag. **FLEET still decides what starts and when.**
+   stage, flag. The reason stays in the ledger (`batch show`), because a ticket's text can steer its words
+   and FLEET reads the line as input. **FLEET still decides what starts and when.**
 
 - One run at a time, so two related tickets created together see each other.
 - **Backup.** The backlog poll finds tickets that no event brought or whose run failed, and skips filed

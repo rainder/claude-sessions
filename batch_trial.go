@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -100,15 +103,19 @@ func (c *batchCmd) trial(pos []string, opts map[string]string) error {
 	defer report.Close()
 
 	t := &batchTrial{model: cfg.Model, effort: cfg.Effort, ledger: l, placed: map[string]bool{}, backlogAt: snap.At}
-	tickets := t.read(batchTrialServer(c.store), trialCandidates(&l, snap, policy), limit)
-	failed := t.place(c.store.clock, tickets)
+	// A stop ends the running claude too, and the report still says what was
+	// grouped and paid before it.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	tickets := t.read(ctx, batchTrialServer(c.store), trialCandidates(&l, snap, policy), limit)
+	failed := t.place(ctx, c.store.clock, tickets)
 	if err := writeTrialReport(report, t.report()); err != nil {
 		fmt.Fprint(c.out, t.report()) // it was paid for
 		return err
 	}
 	cost, took := t.total()
-	fmt.Fprintf(c.out, "tickets grouped: %d, runs: %d, $%.4f, %.0f s: %s\n", len(t.placed), len(t.runs), cost, took.Seconds(), path)
-	if failed {
+	fmt.Fprintf(c.out, "tickets grouped: %d, runs: %d, %s, %.0f s: %s\n", len(t.placed), len(t.runs), cost, took.Seconds(), path)
+	if failed || ctx.Err() != nil {
 		return errors.New("not every ticket was grouped: see the report")
 	}
 	return nil
@@ -165,10 +172,14 @@ func trialCandidates(l *batchLedger, snap batchSnapshot, policy batchPolicy) []s
 
 // read reads up to limit tickets. A failed read counts too, so a ClickUp that
 // answers nonsense is not asked for the whole backlog.
-func (t *batchTrial) read(s *server, ids []string, limit int) (tickets []batchFetched) {
+func (t *batchTrial) read(ctx context.Context, s *server, ids []string, limit int) (tickets []batchFetched) {
 	failed, skipped := 0, 0
 	for _, id := range ids {
 		if len(tickets)+failed == limit {
+			break
+		}
+		if ctx.Err() != nil {
+			t.note("Stopped by a signal during the reading.")
 			break
 		}
 		f, err := s.batchRead(id)
@@ -202,10 +213,14 @@ func (t *batchTrial) note(format string, a ...any) {
 // place makes the runs. Each one sees the groups of those before it. An answer
 // that cannot be used costs its tickets only; any other failure ends the trial,
 // because the next run would fail too.
-func (t *batchTrial) place(clock func() time.Time, tickets []batchFetched) (failed bool) {
+func (t *batchTrial) place(ctx context.Context, clock func() time.Time, tickets []batchFetched) (failed bool) {
 	for len(tickets) > 0 {
+		if ctx.Err() != nil {
+			t.note("Stopped by a signal, not tried: %s.", trialIDs(tickets))
+			return true
+		}
 		n := batchRunFits(t.ledger.Batches, tickets)
-		ps, spent, err := placeTickets(clock, t.model, t.effort, t.ledger.Batches, tickets[:n])
+		ps, spent, err := placeTickets(ctx, clock, t.model, t.effort, t.ledger.Batches, tickets[:n])
 		run := batchTrialRun{n, spent, "ok"}
 		if err != nil {
 			run.result, failed = batchRunCode(err), true
@@ -235,10 +250,19 @@ func trialIDs(tickets []batchFetched) string {
 	return strings.Join(ids, ", ")
 }
 
-func (t *batchTrial) total() (cost float64, took time.Duration) {
+func (t *batchTrial) total() (cost string, took time.Duration) {
+	known, unknown := 0.0, 0
 	for _, r := range t.runs {
-		cost += r.spent.cost
 		took += r.spent.took
+		if r.spent.cost < 0 {
+			unknown++
+		} else {
+			known += r.spent.cost
+		}
+	}
+	cost = batchCostText(known)
+	if unknown > 0 {
+		cost += fmt.Sprintf(" and %d unknown", unknown)
 	}
 	return cost, took
 }
@@ -248,7 +272,7 @@ func (t *batchTrial) total() (cost float64, took time.Duration) {
 func (t *batchTrial) report() string {
 	var b, unsure strings.Builder
 	cost, took := t.total()
-	fmt.Fprintf(&b, "# Ticket batches: trial\n\nModel %s, effort %s. Backlog of %s.\nTickets grouped: %d. Runs: %d, $%.4f, %.0f seconds.\n",
+	fmt.Fprintf(&b, "# Ticket batches: trial\n\nModel %s, effort %s. Backlog of %s.\nTickets grouped: %d. Runs: %d, %s, %.0f seconds.\n",
 		t.model, t.effort, t.backlogAt.UTC().Format("2006-01-02 15:04 UTC"), len(t.placed), len(t.runs), cost, took.Seconds())
 	for _, note := range t.notes {
 		fmt.Fprintf(&b, "\n**%s**\n", note)
@@ -277,8 +301,8 @@ func (t *batchTrial) report() string {
 	asked := 0
 	for i, r := range t.runs {
 		asked += r.tickets
-		fmt.Fprintf(&b, "| %d | %d | $%.4f | %.0f | %s |\n", i+1, r.tickets, r.spent.cost, r.spent.took.Seconds(), r.result)
+		fmt.Fprintf(&b, "| %d | %d | %s | %.0f | %s |\n", i+1, r.tickets, batchCostText(r.spent.cost), r.spent.took.Seconds(), r.result)
 	}
-	fmt.Fprintf(&b, "| Total | %d | $%.4f | %.0f | |\n", asked, cost, took.Seconds())
+	fmt.Fprintf(&b, "| Total | %d | %s | %.0f | |\n", asked, cost, took.Seconds())
 	return b.String()
 }

@@ -459,7 +459,8 @@ One session, one worktree and one PR for tickets that belong together. Design:
 - **Files:** `ticket_batches.go` ledger, config, snapshot; `batch_cmd.go`
   the `batch` commands; `batch_launch.go` the launch check; `batch_worker.go`
   the 15 s tick; `batch_filer.go` finds and reads new tickets; `batch_run.go`
-  the headless run that files them; `batch_trial.go` `batch trial`.
+  the headless run that files them; `batch_retry.go` what a failed run means
+  for the next; `batch_trial.go` `batch trial`.
 - **Switches** in `~/.config/claude-sessions/ticket-batches.json`, both off by
   default: `filing` (the run) and `routing` (launch check, messages, prune).
   Filing works without routing, but then tells FLEET nothing.
@@ -469,9 +470,12 @@ One session, one worktree and one PR for tickets that belong together. Design:
   launch.
 - **Messages come from the ledger's outbox.** Queue one with `queueMessage` in
   the Update that changes the batch; the tick types it. Never type directly.
+  A message holds ids and stages only, no title, area or reason: a ticket's
+  text can steer those, and a session reads a message as input.
 - **Each filing run costs money.** A failure holds filing for 1, 5, then 15
-  minutes. The answer is untrusted: it is checked, scrubbed and stored, never
-  used as a path or a command.
+  minutes and halves the group; 12 failures in 24 h pause it. The answer is
+  untrusted: it is checked, scrubbed and stored, never used as a path or a
+  command.
 
 ### Usage polling (usage*.go, known_accounts.go, account_cache.go)
 

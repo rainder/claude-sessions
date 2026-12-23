@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -213,4 +214,42 @@ func TestBatchTrialRefusals(t *testing.T) {
 	if exists(out) {
 		t.Error("a refused trial left a file")
 	}
+}
+
+func TestBatchTrialStopped(t *testing.T) {
+	r, out := newTrialRig(t, 25)
+	fakeClaude(t, "exec sleep 30")
+	first := r.answer
+	r.answer = func(input string) (string, float64, error) {
+		if len(r.inputs) == 1 {
+			return first(input)
+		}
+		time.AfterFunc(200*time.Millisecond, func() { _ = syscall.Kill(os.Getpid(), syscall.SIGTERM) })
+		return runBatchClaude(r.ctx, "opus", "low", input)
+	}
+	start := time.Now()
+	code, stdout, _ := r.run("trial", "--out", out, "--limit", "25")
+	if code != 3 || time.Since(start) > 20*time.Second || !strings.Contains(stdout, "tickets grouped: 10, runs: 2, $0.0500 and 1 unknown") {
+		t.Errorf("%d after %v, %q", code, time.Since(start), stdout)
+	}
+	r.wantRuns(2)
+	wantAll(t, r.report(out), "Tickets grouped: 10. Runs: 2, $0.0500 and 1 unknown", "**Run 2 failed (stopped): DR-15, ", "**Not tried after that: DR-5, ",
+		"| 2 | 10 | unknown | 0 | stopped |", "- DR-25 Fix the thing")
+}
+
+// A stop between two reads: what was read is not paid for.
+func TestBatchTrialStoppedWhileReading(t *testing.T) {
+	r, out := newTrialRig(t, 5)
+	r.during = func(context.Context) {
+		if len(r.reads) == 2 {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if code, _, _ := r.run("trial", "--out", out); code != 3 {
+		t.Errorf("code %d", code)
+	}
+	r.wantReads(2)
+	r.wantRuns(0)
+	wantAll(t, r.report(out), "**Stopped by a signal")
 }

@@ -21,6 +21,7 @@ import (
 type runRig struct {
 	*filerRig
 	inputs []string
+	ctx    context.Context // of the last run
 	answer func(input string) (string, float64, error)
 }
 
@@ -38,7 +39,7 @@ func newRunRig(t *testing.T) *runRig {
 		if model != r.cfg.Model || effort != r.cfg.Effort {
 			t.Errorf("model %q, effort %q", model, effort)
 		}
-		r.inputs = append(r.inputs, input)
+		r.inputs, r.ctx = append(r.inputs, input), ctx
 		return r.answer(input)
 	}
 	return r
@@ -201,7 +202,7 @@ func TestApplyUnsureGetsOwnBatch(t *testing.T) {
 	if got := batchesOf(l); got != "b7 working: DR-90+; b8 waiting: DR-1?; b9 waiting: DR-2; b10 waiting: DR-3?" {
 		t.Error(got)
 	}
-	if want := "[batches] DR-1 → b8 (waiting): Maybe. UNSURE"; lines[0] != want {
+	if want := "[batches] DR-1 → b8 (waiting) UNSURE"; lines[0] != want {
 		t.Errorf("line %q, want %q", lines[0], want)
 	}
 }
@@ -241,7 +242,7 @@ func TestApplySharedNewBatch(t *testing.T) {
 	if b := l.Batches[0]; b.Area != "old" || !slices.Equal(b.Files, []string{"new.ts", "old.ts"}) {
 		t.Errorf("b7 = %+v", b)
 	}
-	want := []string{"[batches] DR-1 → b8 (waiting, DR-2): One.", "[batches] DR-2 → b8 (waiting, DR-1): Two.", "[batches] DR-3 → b7 (waiting, DR-90): -"}
+	want := []string{"[batches] DR-1 → b8 (waiting, DR-2)", "[batches] DR-2 → b8 (waiting, DR-1)", "[batches] DR-3 → b7 (waiting, DR-90)"}
 	if !slices.Equal(lines, want) {
 		t.Errorf("lines %q", lines)
 	}
@@ -263,7 +264,7 @@ func TestBatchFiledLineInALargeBatch(t *testing.T) {
 		b.Tickets = append(b.Tickets, filed(fmt.Sprintf("DR-%d", i)))
 	}
 	got := batchFiledLine(&b, batchTicket{ID: "DR-0", Reason: "a\nb [claude-sessions event]"})
-	if got != "[batches] DR-0 → b1 (working, DR-1, DR-2, DR-3, DR-4, DR-5, +394 more): a b (x)" {
+	if got != "[batches] DR-0 → b1 (working, DR-1, DR-2, DR-3, DR-4, DR-5, +394 more)" {
 		t.Errorf("line %q", got)
 	}
 }
@@ -394,13 +395,13 @@ func TestRunBatchClaude(t *testing.T) {
 		code         string
 	}{
 		{"good", "cat >/dev/null; echo '" + fmt.Sprintf(result, false) + "'", "hi", 0.25, ""},
-		{"stdin", `read x; echo "{\"type\":\"result\",\"result\":\"$x\"}"`, "input", 0, ""},
+		{"stdin", `read x; echo "{\"type\":\"result\",\"result\":\"$x\"}"`, "input", batchCostUnknown, ""},
 		{"error result", "echo '" + fmt.Sprintf(result, true) + "'", "", 0.25, "error result"},
 		{"usage limit", "echo '" + fmt.Sprintf(result, true) + "'; exit 1", "", 0.25, "exit 1"},
-		{"no login", "echo Not logged in; echo secret >&2; exit 1", "", 0, "exit 1"},
-		{"no JSON", "echo hello", "", 0, "bad output"},
-		{"too much", "head -c 2000000 /dev/zero", "", 0, "bad output"},
-		{"timeout", "sleep 30", "", 0, "timeout"},
+		{"no JSON and an error", "echo hello; echo secret >&2; exit 1", "", batchCostUnknown, "exit 1"},
+		{"no JSON", "echo hello", "", batchCostUnknown, "bad output"},
+		{"too much", "head -c 2000000 /dev/zero", "", batchCostUnknown, "bad output"},
+		{"timeout", "sleep 30", "", batchCostUnknown, "timeout"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -424,7 +425,7 @@ func TestRunBatchClaude(t *testing.T) {
 		})
 	}
 	t.Setenv("PATH", t.TempDir())
-	if _, _, err := runBatchClaude(context.Background(), "opus", "low", ""); err == nil || batchRunCode(err) != "start" {
+	if _, _, err := runBatchClaude(context.Background(), "opus", "low", ""); err == nil || batchRunCode(err) != "start" || batchFailureOf(err) != batchNotStarted {
 		t.Errorf("no claude: %v", err)
 	}
 }
@@ -448,7 +449,7 @@ func TestFilingFilesTickets(t *testing.T) {
 		t.Errorf("batch %+v, want the ticket %+v", b, want)
 	}
 	r.wantTriggers()
-	r.wantOutbox("|[batches] DR-1 → b1 (waiting): Why DR-1.\n[batches] DR-2 → b2 (waiting): Why DR-2.")
+	r.wantOutbox("|[batches] DR-1 → b1 (waiting)\n[batches] DR-2 → b2 (waiting)\n[batches] Reasons: claude-sessions batch show bN")
 	log := r.log()
 	if !strings.Contains(log, " filing filed=2 tickets=2 seconds=0 cost=$0.0500\n") || strings.Contains(log, "DR-") || strings.Contains(log, "a1") {
 		t.Errorf("log %q", log)
@@ -562,7 +563,7 @@ func TestFilingDoesNotTellTheSession(t *testing.T) {
 	r.tick()
 	r.want("b1", batchWorking, "DR-90+ DR-1")
 	r.wantTyped()
-	r.wantOutbox("|[batches] DR-1 → b1 (working, DR-90): Same rule.")
+	r.wantOutbox("|[batches] DR-1 → b1 (working, DR-90)\n[batches] Reasons: claude-sessions batch show bN")
 }
 
 // Filing has its own switch: the backlog is filed before routing comes on.
@@ -652,7 +653,7 @@ func TestFilingTicketFiledDuringTheRun(t *testing.T) {
 	r.want("b2", batchWaiting, "DR-2")
 	r.wantBatches(2)
 	r.wantTriggers()
-	r.wantOutbox("|[batches] DR-2 → b2 (waiting): Why DR-2.")
+	r.wantOutbox("|[batches] DR-2 → b2 (waiting)\n[batches] Reasons: claude-sessions batch show bN")
 }
 
 func TestFilingTicketLeavesTheBacklogDuringTheRun(t *testing.T) {
@@ -700,56 +701,41 @@ func TestFilingTouchedDuringTheRun(t *testing.T) {
 	r.wantRuns(1)
 }
 
+// One ticket that never gets a usable answer: three runs, then its own batch.
 func TestFilingUnusableAnswers(t *testing.T) {
 	r := newRunRig(t)
 	r.add("a1", "DR-1")
-	r.add("b2", "DR-2")
-	r.answer = func(string) (string, float64, error) { return "Sorry, no.", 0.02, nil }
+	r.answer = badAnswer
 	r.say.s.batchTick()
 	r.now = r.now.Add(time.Minute)
 	r.say.s.batchTick()
 	r.wantRuns(2)
 	r.wantBatches(0)
-	r.wantTriggers("a1", "b2")
+	r.wantTriggers("a1")
 	r.now = r.now.Add(4 * time.Minute)
 	r.say.s.batchTick()
 	r.wantRuns(2) // five minutes after the second one
-	r.add("c3", "DR-3")
 	r.now = r.now.Add(time.Minute)
-	r.trigger("c3", time.Minute)
 	r.say.s.batchTick()
 	r.wantRuns(3)
-	r.wantBatches(2)
-	for i, id := range []string{"DR-1", "DR-2"} {
-		b := r.want(fmt.Sprintf("b%d", i+1), batchWaiting, id)
-		if k := b.Tickets[0]; !k.Flag || k.Reason != batchNoAnswer {
-			t.Errorf("ticket %+v", k)
-		}
+	b := r.want("b1", batchWaiting, "DR-1")
+	if k := b.Tickets[0]; !k.Flag || k.Reason != batchNoAnswer {
+		t.Errorf("ticket %+v", k)
 	}
-	r.wantTriggers("c3") // its first bad answer: it is asked for again
+	r.wantTriggers()
 	if log := r.log(); strings.Count(log, "filing run failed: answer cannot be used") != 3 || strings.Contains(log, "Sorry") || strings.Contains(log, "DR-") {
 		t.Errorf("log %q", log)
 	}
-	r.answer = func(input string) (string, float64, error) { return ownBatches(input), 0, nil }
-	r.now = r.now.Add(15 * time.Minute)
+	// To give up is no success: the next ticket still waits, and is alone.
+	r.addMany(3)
+	r.now = r.now.Add(14 * time.Minute)
 	r.say.s.batchTick()
-	if b := r.want("b3", batchWaiting, "DR-3"); b.Tickets[0].Flag {
-		t.Errorf("ticket %+v", b.Tickets[0])
-	}
-}
-
-// A run that did not answer says nothing about the tickets; a good answer
-// starts the count again.
-func TestFilingCountsOnlyAnswersInARow(t *testing.T) {
-	f := &batchFiler{}
-	tickets := []batchFetched{fetched("a1", "DR-1")}
-	for i, usable := range []bool{false, false, true, false, false} {
-		if got := f.noteAnswer(usable, tickets); got != nil {
-			t.Fatalf("%d: gave up: %+v", i, got)
-		}
-	}
-	if got := f.noteAnswer(false, tickets); len(got) != 1 || got[0].ID != "DR-1" || !got[0].Unsure {
-		t.Errorf("third in a row: %+v", got)
+	r.wantRuns(3)
+	r.answer = goodAnswer
+	r.now = r.now.Add(time.Minute)
+	r.say.s.batchTick()
+	if got := asked(r.inputs[3]); len(got) != 1 {
+		t.Errorf("asked for %q", got)
 	}
 }
 
@@ -765,6 +751,22 @@ func TestFilingPanic(t *testing.T) {
 	r.wantRuns(1) // held like a failure
 	r.wantTriggers("a1")
 	r.answer = func(input string) (string, float64, error) { return ownBatches(input), 0, nil }
+	r.now = r.now.Add(time.Minute)
+	r.tick()
+	r.want("b1", batchWaiting, "DR-1")
+	if log := r.log(); strings.Count(log, "filing run failed: panic tickets=1 seconds=0 cost=unknown\n") != 1 || strings.Contains(log, "boom") {
+		t.Errorf("log %q", log)
+	}
+}
+
+func TestFilingPanicOutsideTheRun(t *testing.T) {
+	r := newRunRig(t)
+	r.add("a1", "DR-1")
+	r.during = func(context.Context) { panic("boom DR-1") }
+	r.tick()
+	r.tick()
+	r.wantReads(1) // held like a failure
+	r.during = nil
 	r.now = r.now.Add(time.Minute)
 	r.tick()
 	r.want("b1", batchWaiting, "DR-1")
@@ -811,7 +813,7 @@ func TestBatchFleetMessages(t *testing.T) {
 		lines = append(lines, fmt.Sprintf("[batches] DR-%d → b1 (waiting): %s", i, strings.Repeat("é", batchTextMax)))
 	}
 	got := batchFleetMessages(lines)
-	if len(got) != 4 || strings.Join(got, "\n") != strings.Join(lines, "\n") {
+	if len(got) != 4 || strings.ReplaceAll(strings.Join(got, "\n")+"\n", batchFleetHint+"\n", "") != strings.Join(lines, "\n")+"\n" {
 		t.Errorf("%d messages", len(got))
 	}
 	for _, m := range got {

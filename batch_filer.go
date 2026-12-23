@@ -96,10 +96,9 @@ type batchFiler struct {
 	stopped   batchBackoff            // the failures that stopped all reading
 
 	// The filing run (batch_run.go).
-	running  bool
-	hold     batchBackoff         // the runs that filed nothing
-	tried    map[string]time.Time // task id -> its trigger's mtime when a run had it
-	unusable map[string]int       // task id -> answers in a row that could not be used
+	running bool
+	tried   map[string]time.Time // task id -> its trigger's mtime when a run had it
+	retry   batchRetry           // batch_retry.go
 }
 
 // batchFetched is a ticket as it was read. Ticket is scrubbed for the ledger.
@@ -304,8 +303,11 @@ func (s *server) batchCandidates(now time.Time) []string {
 		})
 	}
 	// A ticket that failed goes last, the latest failure at the end: one that
-	// always stops the reading must not keep the others from being read.
-	slices.SortStableFunc(ids, func(a, b string) int { return f.failed[a].at.Compare(f.failed[b].at) })
+	// always stops the reading must not keep the others from being read. Behind
+	// those come the tickets whose run failed with no other ticket in it.
+	slices.SortStableFunc(ids, func(a, b string) int {
+		return cmp.Or(f.retry.alone[a].last.Compare(f.retry.alone[b].last), f.failed[a].at.Compare(f.failed[b].at))
+	})
 	return ids
 }
 
