@@ -75,8 +75,7 @@ func (d *batchDeps) loadConfig() (batchConfig, error) {
 	return loadBatchConfig()
 }
 
-// decide is decideLaunch with the host's config. Only a pickup
-// reads it.
+// decide is decideLaunch with the host's config. Only a pickup reads it.
 func (d *batchDeps) decide(live func() ([]Session, error), req batchLaunchRequest) batchLaunch {
 	asis := batchLaunch{Action: launchAsIs, Request: req, Suffix: req.Suffix}
 	if _, _, ok := pickupTickets(req.Prompt); !ok {

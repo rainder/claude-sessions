@@ -481,6 +481,31 @@ func TestBatchOutboxHandoverDuringTheList(t *testing.T) {
 	r.wantOutbox("b2|" + batchJoinText("b2", "DR-1") + ". Note: found it")
 }
 
+// Enter failed: the text is in the box. The next tick submits it, and types
+// nothing again.
+func TestBatchOutboxEnterFailed(t *testing.T) {
+	r := newWorkerRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}})
+	r.live = []Session{liveSession("s1", "a")}
+	r.queue("b1", "one")
+	r.queue("b1", "two")
+	press := r.say.s.fleet.pressEnter
+	r.say.s.fleet.pressEnter = func(string) error { return errors.New("tmux") }
+	r.tick()
+	r.wantTyped("one")
+	r.wantOutbox("b1|one", "b1|two")
+	r.say.s.fleet.pressEnter = press
+	r.tick()
+	r.wantTyped("one")
+	r.wantOutbox("b1|two")
+	r.tick()
+	r.wantTyped("one", "two")
+	r.wantOutbox()
+	if r.say.enters != 2 {
+		t.Errorf("enters %d", r.say.enters)
+	}
+}
+
 // Only a done or a missing batch drops its message. One that waits, or whose
 // session is dead, keeps it, and FLEET is never the target of either.
 func TestBatchOutboxDropsForDoneBatch(t *testing.T) {

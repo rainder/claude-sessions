@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -95,6 +96,28 @@ func TestFleetSayEnterNotTakenRetriesThenNotSubmitted(t *testing.T) {
 	}
 	if len(rig.s.fleet.leftover) != 0 {
 		t.Fatalf("leftover = %+v", rig.s.fleet.leftover)
+	}
+}
+
+// An Enter that tmux refuses, the first one or a retry, leaves the text in the
+// box: it is remembered like one that did not take.
+func TestFleetSayEnterErrorKeepsLeftover(t *testing.T) {
+	for _, fails := range []int{1, 2} {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		p.stuck = true
+		press := rig.s.fleet.pressEnter
+		rig.s.fleet.pressEnter = func(pane string) error {
+			if p.enters+1 == fails {
+				return errors.New("tmux")
+			}
+			return press(pane)
+		}
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "send_failed" {
+			t.Fatalf("Enter %d: %+v", fails, res)
+		}
+		if lo := rig.s.fleet.leftover["fleet"]; lo.text != longSay {
+			t.Errorf("Enter %d: leftover = %+v", fails, rig.s.fleet.leftover)
+		}
 	}
 }
 
