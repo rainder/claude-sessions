@@ -42,23 +42,25 @@ question.
 - Order: APPROVE, DECIDE, INBOX, SENT. Inside INBOX: priority, then oldest
   first, as in the other lists. An answered card goes to SENT.
 - An `explicit-yes` row in INBOX has a red `!`.
-- Counts: each open card counts once, in its list. The `F` header and the main
-  screen's FLEET badge get an inbox count; the badge shows when only INBOX has
+- Counts: each open card counts once, in its list. The main screen's FLEET
+  badge gets an inbox count; the badge shows when only INBOX has
   cards. The badge's inbox count is red when INBOX holds an approval.
 - Phone page: the same list, rule and source tag. The Decide tab count
   includes INBOX and is red when any open card is an approval.
 
 ## Usage bar
 
-In the existing header row, between the state age and the counts:
+In the existing header row, on the right. It replaces the
+"3 approve · 1 decide · 11 sent" counts, which Andy dropped (the lists
+themselves show the cards):
 
-    FLEET ● idle  state 2m ago   work 7d █████░░░░░ 48% 3d   2 approve · 1 decide · 3 inbox · 0 sent
+    FLEET ● idle  state 2m ago                     work 7d ██████████░░░░░░░░░░ 48% 3d
 
 - The live Claude account of the machine that runs the TUI, from the numbers
   the main screen already holds. Same colors and stale marker as there.
 - No numbers, or Claude runs on Vertex or Bedrock: no bar.
 - Narrow terminal: drop the reset time, then the account name, then shrink the
-  bar, then drop the usage. The counts are never dropped for it.
+  bar, then drop the usage. FLEET's status and state age always stay.
 
 ## FLEET side (`~/.claude/skills`, not in this repo)
 
