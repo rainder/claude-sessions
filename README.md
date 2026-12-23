@@ -327,8 +327,15 @@ belong together. The ledger is `~/.claude/fleet/batches.json`.
 claude-sessions batch list --open          # the open batches
 claude-sessions batch show DR-1            # the batch of a ticket (or b7)
 claude-sessions batch move DR-1 --to new   # put a ticket in another batch
+claude-sessions batch stage b7 review --tickets DR-1,DR-2   # before the PR
 claude-sessions batch                      # all commands and the exit codes
 ```
+
+`stage bN review` and `stage bN done` need `--tickets`: the tickets that the
+session worked on. The others, for example one that joined a minute ago, go to a
+new waiting batch. From `review` to `done` it is optional. `move` does not take a
+ticket from a live session that works on it: that session gives it back with
+`batch leave`.
 
 Both parts are off until `~/.config/claude-sessions/ticket-batches.json` turns
 them on:

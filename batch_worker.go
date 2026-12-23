@@ -172,7 +172,7 @@ func (s *server) batchTick() {
 		moves[from] = to
 	}
 
-	s.submitStuck()
+	s.submitStuck(sessions)
 	told := map[string]bool{}
 	for {
 		// Read again before each send: a handover may have moved the message.
@@ -195,9 +195,9 @@ func (s *server) batchTick() {
 		d.logf("%s batch=%s", code, orDash(m.BatchID))
 		if code == "not_submitted" {
 			if d.stuck == nil {
-				d.stuck = map[string]fleetLeftover{}
+				d.stuck = map[string]batchStuck{}
 			}
-			d.stuck[target] = fleetLeftover{text: m.Text, at: s.fleetNow()}
+			d.stuck[target] = batchStuck{batchID: m.BatchID, text: m.Text, at: s.fleetNow()}
 		}
 		d.sent = []batchMessage{m}
 		if !update(func(l *batchLedger) bool { return l.dropMessages(d.sent) }) {
@@ -208,11 +208,39 @@ func (s *server) batchTick() {
 	}
 }
 
+// batchStuck is a typed message whose Enter did not take.
+type batchStuck struct {
+	batchID string // "" = FLEET
+	text    string
+	at      time.Time
+}
+
 // submitStuck presses Enter on the messages that are still in the box of their
-// session: no other send may come to do it. It types nothing.
-func (s *server) submitStuck() {
+// session: no other send may come to do it. It types nothing. One whose batch is
+// closed, or has another session now, says what is not true any more: it is
+// forgotten.
+func (s *server) submitStuck(sessions []Session) {
 	d := &s.batches
+	if len(d.stuck) == 0 {
+		return
+	}
+	now, ok := d.loadLedger()
+	if !ok {
+		return
+	}
 	for target, lo := range d.stuck {
+		if lo.batchID != "" {
+			b := now.batchByID(lo.batchID)
+			if b == nil || !b.started() {
+				delete(d.stuck, target)
+				continue
+			}
+			// A session can be missing from one list.
+			if at := now.ownRow(b, sessions); at >= 0 && sessions[at].SessionID != target && tmuxSessionPart(sessions[at].Tmux) != target {
+				delete(d.stuck, target)
+				continue
+			}
+		}
 		who := fleetSayIdle
 		who.leftoverOnly = true
 		code, _ := s.idleDeliverAs(target, lo.text, who)
@@ -295,11 +323,11 @@ func (l *batchLedger) followSessions(seen batchLedger, sessions []Session, pids 
 }
 
 // dropMessages removes the sent messages, once each, and those for a batch that
-// is done or missing.
+// is done or missing. One that went to another batch while it was typed stays:
+// that batch's session has not seen it.
 func (l *batchLedger) dropMessages(sent []batchMessage) (changed bool) {
 	for _, m := range sent {
-		// A handover may have given it to another batch since.
-		if i := slices.IndexFunc(l.Outbox, func(o batchMessage) bool { return o.At.Equal(m.At) && o.Text == m.redirected(o.BatchID).Text }); i >= 0 {
+		if i := slices.IndexFunc(l.Outbox, func(o batchMessage) bool { return o.BatchID == m.BatchID && o.At.Equal(m.At) && o.Text == m.Text }); i >= 0 {
 			l.Outbox = slices.Delete(l.Outbox, i, i+1)
 			changed = true
 		}

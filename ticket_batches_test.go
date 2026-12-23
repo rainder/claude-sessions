@@ -101,6 +101,7 @@ func TestBatchStoreRoundTrip(t *testing.T) {
 	batchTestUpdate(t, s, func(l *batchLedger) error {
 		b := l.newBatch("reader: dates", []string{"a.ts"}, batchTicket{ID: "DR-1", TaskID: "x1", Tags: []string{"brain"}, Cx: "cx:high"})
 		b.PR, b.ClaimedAt = 7, at
+		b.addNotes(batchNote{From: "b9", At: at, Text: "found"})
 		l.Outbox = append(l.Outbox, batchMessage{BatchID: b.ID, Text: "hi", At: at})
 		return nil
 	})
@@ -109,6 +110,7 @@ func TestBatchStoreRoundTrip(t *testing.T) {
 		Batches: []ticketBatch{{
 			ID: "b1", Stage: "waiting", Area: "reader: dates", Files: []string{"a.ts"},
 			Tickets: []batchTicket{{ID: "DR-1", TaskID: "x1", Tags: []string{"brain"}, Cx: "cx:high"}},
+			Notes:   []batchNote{{From: "b9", At: at, Text: "found"}},
 			PR:      7, ClaimedAt: at, UpdatedAt: at,
 		}},
 		Outbox: []batchMessage{{BatchID: "b1", Text: "hi", At: at}},
@@ -542,5 +544,16 @@ func TestBatchFileErrorsQuoteNothing(t *testing.T) {
 				t.Errorf("%s with %q: %v, want %q", name, text, err, want)
 			}
 		}
+	}
+}
+
+// A ledger from before the notes is read, and reading it changes no batch.
+func TestBatchLedgerWithoutNotes(t *testing.T) {
+	s := batchTestStore(t)
+	batchTestWrite(t, s.path, `{"version":1,"nextId":2,"batches":[{"id":"b1","stage":"working","tickets":[{"id":"DR-1","joined":true}],"updatedAt":"2026-12-01T10:00:00Z"}]}`)
+	batchTestUpdate(t, s, func(l *batchLedger) error { return nil })
+	b := batchTestLoad(t, s).Batches[0]
+	if b.UpdatedAt.Day() != 1 || b.Notes == nil || len(b.Notes) != 0 {
+		t.Errorf("batch = %+v", b)
 	}
 }

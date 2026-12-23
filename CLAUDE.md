@@ -473,8 +473,15 @@ One session, one worktree and one PR for tickets that belong together. Design:
   launch, and its text never quotes the file: it reaches stderr and logs.
 - **Messages come from the ledger's outbox.** Queue one with `queueMessage` in
   the Update that changes the batch; the tick types it. Never type directly.
-  A message holds ids and stages only, no title, area or reason: a ticket's
-  text can steer those, and a session reads a message as input.
+  A message holds ids and stages only, no title, area, reason or note: a
+  ticket's text can steer those, and a session reads a message as input. The
+  note of a `handover` is stored on the batch (`notes`), and `batch show`
+  prints it as data.
+- **`stage review|done` needs `--tickets`** from starting or working: a ticket
+  can join while the session does its last steps. What it does not name goes to
+  a new waiting batch.
+- **A claim is good for 3 minutes**, and a launch must begin its start within
+  the first one: `batchDeps.run` reads the ledger again right before it.
 - **Each filing run costs money.** A failure holds filing for 1, 5, then 15
   minutes and halves the group; 12 paid failures in 24 h pause it. The answer is
   untrusted: it is checked, scrubbed and stored, never used as a path or a

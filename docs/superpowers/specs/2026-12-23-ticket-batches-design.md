@@ -79,7 +79,11 @@ A ticket is in at most one open batch. A batch of one is normal.
 | `done` | PR merged, or batch dropped | no |
 
 - The claim (`waiting` to `starting`) is written before the session starts. A failed start puts the
-  batch back to `waiting`.
+  batch back to `waiting`. Right before it starts anything, a launch reads the ledger again: when the
+  claim is a minute old or not its own any more, it starts nothing and says to try again.
+- A batch resume uses the tmux name that an ordinary resume of the conversation uses, so tmux refuses
+  the second of two.
+- `batch begin` without a session list does not take over a started batch of another tmux session.
 - A `starting`, `working` or `review` batch with no live session is an orphan. The next launch of one of
   its tickets resumes the old conversation when the session id is known, because it holds the findings,
   the worktree and Andy's go. Otherwise it starts fresh. FLEET lists orphans in its scan.
@@ -118,7 +122,13 @@ A ticket is in at most one open batch. A batch of one is normal.
    dialog, and waits until the box is free. No Go path does this for ordinary sessions today: the
    FLEET outbox serves FLEET only, in memory, for 60 minutes. The server needs a queue that survives a
    restart, and a local launch hands the message to the server.
-3. The session reads its batch again right before it opens the PR, so a late message loses nothing.
+3. The session reads its batch again right before it opens the PR, so a late message loses nothing. It
+   names the tickets that it worked on (`batch stage bN review --tickets ...`). A joined ticket that it
+   does not name goes to a new waiting batch, and FLEET gets one line about it.
+4. `batch move` does not take a joined ticket from a live session, because nothing would tell it. That
+   session releases it with `batch leave`.
+5. A message holds only text that the server made. The findings of a handover are stored on the batch,
+   at most 10, and `batch show` prints them as data from another session.
 
 ### A short run files tickets
 
@@ -183,7 +193,7 @@ What the run and FLEET follow:
 - **[proposed] No hostages.** A ticket that waits on an expert or a design decision, or that turns out
   unrelated, leaves the batch with a reason. It goes back to `backlog` in a
   batch of its own, or in a batch that the session names. It is not read or filed a second time.
-- It sets `review` right before `gh pr create`. The PR body and the test plan have a part per ticket.
+- It sets `review`, with its tickets, right before `gh pr create`. The PR body and the test plan have a part per ticket.
   Each ticket gets the PR comment.
 - After the merge, every ticket moves to `testing` and goes to its own creator. Then the batch is `done`
   and `/end` runs.

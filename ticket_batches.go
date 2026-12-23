@@ -32,7 +32,9 @@ const (
 	batchLockWait      = 3 * time.Second     // then Update gives up
 	batchLockRetry     = 10 * time.Millisecond
 	batchClaimFresh    = 3 * time.Minute // a launch has this long to bring its session up
+	batchClaimStart    = time.Minute     // and must begin to start it in this time
 	batchSnapshotFresh = 15 * time.Minute
+	batchNotesMax      = 10 // per batch
 )
 
 type batchStage string
@@ -60,12 +62,21 @@ type batchTicket struct {
 	FiledAt  time.Time `json:"filedAt"` // when it entered the ledger
 }
 
+// batchNote is what a session wrote for the one that took its tickets over. It
+// is another session's text: shown as data, never typed into a session.
+type batchNote struct {
+	From string    `json:"from"` // batch id
+	At   time.Time `json:"at"`
+	Text string    `json:"text"`
+}
+
 type ticketBatch struct {
 	ID        string        `json:"id"` // "b" + counter
 	Stage     batchStage    `json:"stage"`
 	Area      string        `json:"area"`
 	Files     []string      `json:"files"`
 	Tickets   []batchTicket `json:"tickets"`
+	Notes     []batchNote   `json:"notes"` // oldest first, at most batchNotesMax
 	Model     string        `json:"model"` // "" | "Fable" | "Opus" | "Sonnet", set by FLEET
 	Tmux      string        `json:"tmux"`
 	SessionID string        `json:"sessionId"`
@@ -103,7 +114,19 @@ func (b ticketBatch) clean() ticketBatch {
 		tickets[i] = t.clean()
 	}
 	b.Tickets = tickets
+	notes := make([]batchNote, len(b.Notes))
+	for i, n := range b.Notes {
+		notes[i] = batchNote{From: noticeText(n.From), At: n.At, Text: batchText(n.Text)}
+	}
+	b.Notes = notes
 	return b
+}
+
+// addNotes keeps the newest notes, the oldest of them first.
+func (b *ticketBatch) addNotes(notes ...batchNote) {
+	b.Notes = append(slices.Clone(b.Notes), notes...)
+	slices.SortStableFunc(b.Notes, func(x, y batchNote) int { return x.At.Compare(y.At) })
+	b.Notes = b.Notes[max(0, len(b.Notes)-batchNotesMax):]
 }
 
 // clean is the same for one ticket. A tag that holds nothing else is dropped.
@@ -269,7 +292,7 @@ func (l *batchLedger) namesake(b *ticketBatch, named []string, sessions []Sessio
 
 // moveTicket moves the ticket from its open batch to the end of batch toID and
 // returns it there, or nil when one of the two does not exist. A batch that
-// loses its last ticket is done, and its waiting messages follow that ticket.
+// loses its last ticket is done, and its messages and notes follow that ticket.
 func (l *batchLedger) moveTicket(ticketID, toID string) *batchTicket {
 	from, to := l.openBatchOf(ticketID), l.batchByID(toID)
 	if from == nil || to == nil {
@@ -281,6 +304,8 @@ func (l *batchLedger) moveTicket(ticketID, toID string) *batchTicket {
 	to.Tickets = append(to.Tickets, t)
 	if len(from.Tickets) == 0 {
 		from.Stage = batchDone
+		to.addNotes(from.Notes...)
+		from.Notes = nil
 		l.redirectMessages(from.ID, to.ID)
 	}
 	return &to.Tickets[len(to.Tickets)-1]
@@ -293,8 +318,17 @@ func batchJoinText(batchID string, ticketIDs ...string) string {
 		batchID, strings.Join(ticketIDs, ", "), batchID)
 }
 
-// batchJoinTextRe matches what batchJoinText writes, and nothing with a note.
-var batchJoinTextRe = regexp.MustCompile(`^Batch b\d+: DR-\d+(, DR-\d+)* joined this session\. Run: claude-sessions batch show b\d+$`)
+// batchJoinedRe finds the ticket ids in it.
+var batchJoinedRe = regexp.MustCompile(`DR-\d+`)
+
+// dropLeftJoins removes the join messages of a batch that name none of its
+// tickets any more: its session must not start on those.
+func (l *batchLedger) dropLeftJoins(b *ticketBatch) {
+	ids := batchTicketIDs(b)
+	l.Outbox = slices.DeleteFunc(l.Outbox, func(m batchMessage) bool {
+		return m.BatchID == b.ID && !slices.ContainsFunc(batchJoinedRe.FindAllString(m.Text, -1), func(id string) bool { return slices.Contains(ids, id) })
+	})
+}
 
 func (l *batchLedger) queueMessage(batchID, text string, at time.Time) {
 	l.Outbox = append(l.Outbox, batchMessage{BatchID: batchID, Text: text, At: at})
@@ -303,7 +337,8 @@ func (l *batchLedger) queueMessage(batchID, text string, at time.Time) {
 // absorb moves everything of another open batch into b and closes the other.
 func (l *batchLedger) absorb(b, from *ticketBatch) {
 	b.Tickets = append(b.Tickets, from.Tickets...)
-	from.Tickets, from.Stage = nil, batchDone
+	b.addNotes(from.Notes...)
+	from.Tickets, from.Notes, from.Stage = nil, nil, batchDone
 	l.redirectMessages(from.ID, b.ID)
 }
 
@@ -325,9 +360,16 @@ func (l *batchLedger) leaveBehind(batchID string, named []string, e batchEligibi
 	}
 	if len(left) > 0 {
 		b.Tickets = stay
-		model := b.Model
-		l.newBatch(b.Area, slices.Clone(b.Files), left...).Model = model
+		l.newBatchFrom(b, left)
 	}
+}
+
+// newBatchFrom is newBatch for tickets that leave b, with what b knows of them.
+func (l *batchLedger) newBatchFrom(b *ticketBatch, left []batchTicket) *ticketBatch {
+	model, notes := b.Model, slices.Clone(b.Notes)
+	next := l.newBatch(b.Area, slices.Clone(b.Files), left...)
+	next.Model, next.Notes = model, notes
+	return next
 }
 
 // fillTiers gives a ticket without a cx tier the one from the snapshot. The tag
@@ -345,18 +387,13 @@ func (b *ticketBatch) fillTiers(snap batchSnapshot) {
 func (l *batchLedger) redirectMessages(fromID, toID string) {
 	for i, m := range l.Outbox {
 		if m.BatchID == fromID {
-			l.Outbox[i] = m.redirected(toID)
+			// The two places where batchJoinText has the id.
+			m.Text = strings.Replace(m.Text, "Batch "+fromID+":", "Batch "+toID+":", 1)
+			m.Text = strings.Replace(m.Text, "batch show "+fromID, "batch show "+toID, 1)
+			m.BatchID = toID
+			l.Outbox[i] = m
 		}
 	}
-}
-
-// redirected is the message for another batch.
-func (m batchMessage) redirected(toID string) batchMessage {
-	// Only the ids that batchJoinText wrote: a note may name a batch too.
-	m.Text = strings.Replace(m.Text, "Batch "+m.BatchID+":", "Batch "+toID+":", 1)
-	m.Text = strings.Replace(m.Text, "batch show "+m.BatchID, "batch show "+toID, 1)
-	m.BatchID = toID
-	return m
 }
 
 // newBatch adds a waiting batch. The returned pointer, and any other one into
@@ -432,6 +469,7 @@ func (l *batchLedger) fillEmpty() {
 		b := &l.Batches[i]
 		b.Files = notNil(b.Files)
 		b.Tickets = notNil(b.Tickets)
+		b.Notes = notNil(b.Notes)
 		for j := range b.Tickets {
 			b.Tickets[j].Tags = notNil(b.Tickets[j].Tags)
 		}

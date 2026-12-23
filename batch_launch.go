@@ -63,15 +63,15 @@ type batchDeps struct {
 	resume func(tool, sessionID, cwd, tmux string) (string, error) // nil = resumeSessionAt
 
 	// The rest is the server loop's (batch_worker.go).
-	sleep func(time.Duration)      // nil = time.Sleep
-	logMu sync.Mutex               // guards logAt: the filing runs beside the tick
-	logAt map[string]time.Time     // last log line per key
-	sent  []batchMessage           // typed, but still in the ledger
-	pids  map[string]int           // session id -> its PID when the loop last saw it
-	moves sessionMoves             // the ids that the loop replaced
-	stuck map[string]fleetLeftover // target -> the message whose Enter did not take
-	filer batchFiler               // batch_filer.go
-	spawn func(run func())         // starts the filing run; nil = a goroutine
+	sleep func(time.Duration)   // nil = time.Sleep
+	logMu sync.Mutex            // guards logAt: the filing runs beside the tick
+	logAt map[string]time.Time  // last log line per key
+	sent  []batchMessage        // typed, but still in the ledger
+	pids  map[string]int        // session id -> its PID when the loop last saw it
+	moves sessionMoves          // the ids that the loop replaced
+	stuck map[string]batchStuck // target -> the message whose Enter did not take
+	filer batchFiler            // batch_filer.go
+	spawn func(run func())      // starts the filing run; nil = a goroutine
 }
 
 func (d *batchDeps) loadConfig() (batchConfig, error) {
@@ -100,12 +100,15 @@ func (d *batchDeps) decide(live func() ([]Session, error), req batchLaunchReques
 // not change what happened. It is one line, because spawn.sh reads a line of
 // "new" without its prefix as the tmux name.
 func (d *batchDeps) run(l batchLaunch, start func(req batchLaunchRequest, suffix string) (string, error)) (tmux string, err, logged error) {
-	switch l.Action {
-	case launchRefuse:
+	held := d.holdsClaim(l)
+	switch {
+	case !held:
+		err = batchRefusal("the launch took too long and nothing was started: try again")
+	case l.Action == launchRefuse:
 		return "", batchRefusal(l.Notice), oneLine(l.Err)
-	case launchJoined, launchAlready:
+	case l.Action == launchJoined, l.Action == launchAlready:
 		return l.Tmux, nil, oneLine(l.Err)
-	case launchResume:
+	case l.Action == launchResume:
 		resume := d.resume
 		if resume == nil {
 			resume = resumeSessionAt
@@ -117,6 +120,22 @@ func (d *batchDeps) run(l batchLaunch, start func(req batchLaunchRequest, suffix
 		tmux, err = start(l.Request, l.Suffix)
 	}
 	return tmux, err, oneLine(errors.Join(l.Err, finishLaunch(&d.store, l, tmux, err)))
+}
+
+// holdsClaim: the batch is still this launch's, and will be while its session
+// comes up. A launcher that was stopped for a while may find that the claim is
+// over and another session has the batch. A ledger that cannot be read holds
+// back no launch.
+func (d *batchDeps) holdsClaim(l batchLaunch) bool {
+	if l.Action != launchStart && l.Action != launchResume {
+		return true // it claimed nothing
+	}
+	ledger, err := d.store.Load()
+	if err != nil {
+		return true
+	}
+	b := ledger.batchByID(l.BatchID)
+	return b != nil && b.started() && b.ClaimedAt.Equal(l.claimed) && d.store.clock().Sub(l.claimed) < batchClaimStart
 }
 
 // oneLine puts a joined or a multi-line error on one line.
@@ -277,7 +296,7 @@ func planResumes(store *batchStore, ids []string, sessions []Session) map[string
 		if batchTmuxExists(plan.tmux) {
 			// The tmux session outlives the program in it, and may be a
 			// person's shell by now: it is left alone.
-			plan.tmux = resumeTmuxName(b.Tool, randomSlug(), b.CWD)
+			plan.tmux = MakeTmuxName(b.CWD, randomSlug(), "")
 		}
 		plans[b.SessionID] = plan
 	}
@@ -372,7 +391,7 @@ func (l *batchLedger) launch(q launchQuery) (batchLaunch, error) {
 		}
 		plan, ok := q.resumes[b.SessionID]
 		if !ok { // recorded after the plan was made
-			plan.tmux = resumeTmuxName(b.Tool, randomSlug(), b.CWD)
+			plan.tmux = MakeTmuxName(b.CWD, randomSlug(), "")
 		}
 		if b.SessionID != "" && !plan.gone {
 			notice := "resumed the " + batchLead(b) + " session"
@@ -547,9 +566,9 @@ func (b *ticketBatch) claim(action, tmux, notice string, now time.Time) batchLau
 
 // finishLaunch records how a claimed launch ended: the batch works, a failed
 // start waits again, and a failed resume, or a failed start of a batch in
-// review, is as before the claim. A failed start also drops the batch's
-// plain join messages: the next one has all tickets in its prompt. A message
-// with a note stays. A claim that is not this launch's any more is left alone.
+// review, is as before the claim. A failed start also drops the batch's join
+// messages: the next one has all tickets in its prompt. A claim that is not
+// this launch's any more is left alone.
 func finishLaunch(store *batchStore, l batchLaunch, tmux string, err error) error {
 	if l.Action != launchStart && l.Action != launchResume {
 		return nil
@@ -580,7 +599,7 @@ func finishLaunch(store *batchStore, l batchLaunch, tmux string, err error) erro
 					b.Tickets[i].Joined = false
 				}
 			}
-			ledger.Outbox = slices.DeleteFunc(ledger.Outbox, func(m batchMessage) bool { return m.BatchID == b.ID && batchJoinTextRe.MatchString(m.Text) })
+			ledger.Outbox = slices.DeleteFunc(ledger.Outbox, func(m batchMessage) bool { return m.BatchID == b.ID })
 		}
 		return nil
 	})

@@ -583,9 +583,16 @@ func TestFailedStartKeepsHandoverNote(t *testing.T) {
 	if err := finishLaunch(r.store, l, "", errors.New("tmux")); err != nil {
 		t.Fatal(err)
 	}
-	if out := r.outbox(); len(out) != 1 || !strings.HasSuffix(out[0].Text, "Note: see batch show b1") {
+	// The next start has all tickets in its prompt.
+	if out := r.outbox(); len(out) != 0 {
 		t.Errorf("outbox = %+v", out)
 	}
+	r.wantNotes("b1", "b2: see batch show b1")
+	// The ticket it came with is blocked now: the note goes with it.
+	batchTestUpdate(t, r.store, func(l *batchLedger) error { l.batchByID("b1").Tickets[1].Tags = []string{"blocked"}; return nil })
+	r.launch("DR-1")
+	r.want("b4", batchWaiting, "DR-2 DR-3")
+	r.wantNotes("b4", "b2: see batch show b1")
 }
 
 // begin takes over a dead batch under the same rule as a launch.
@@ -605,7 +612,7 @@ func TestBatchBeginDeadBatchWithNamesake(t *testing.T) {
 func TestBatchStageKeepsModelOfLeftTickets(t *testing.T) {
 	r := newLaunchRig(t)
 	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", Model: "Opus", Tickets: []batchTicket{joined("DR-1"), filed("DR-2")}})
-	r.ok("stage", "b1", "review")
+	r.ok("stage", "b1", "review", "--tickets", "DR-1")
 	if b := r.want("b2", batchWaiting, "DR-2"); b.Model != "Opus" {
 		t.Errorf("left = %+v", b)
 	}
@@ -685,9 +692,15 @@ func TestStartKeepsJustFiledTicket(t *testing.T) {
 }
 
 func TestResumeTmuxName(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// The picker takes the directory from the start of the conversation.
+	batchTestWrite(t, filepath.Join(home, ".claude", "projects", "p", "moved-12.jsonl"), `{"cwd":"/w/first"}`+"\n"+`{"cwd":"/w/repo/.claude/worktrees/DR-1"}`+"\n")
 	for _, c := range [][4]string{
 		{"", "abcdef12", "/w/repo", "repo-abcdef"},
-		{"", "abcdef12", "/w/repo/.claude/worktrees/DR-1/server", "repo-abcdef"},
+		{"", "abcdef12", "/w/repo/.claude/worktrees/DR-1", "DR-1-abcdef"},
+		{"", "moved-12", "/w/repo/.claude/worktrees/DR-1", "first-moved-"},
+		{"", "../*", "/w/repo", "repo-../*"}, // the resume says what is wrong
 		{toolGrok, "abcdef12", "/w/repo/.claude/worktrees/DR-1", "DR-1-abcdef"},
 	} {
 		if got := resumeTmuxName(c[0], c[1], c[2]); got != c[3] {
@@ -1152,5 +1165,89 @@ func TestLaunchOtherSessionInSameTmux(t *testing.T) {
 	r.ok("begin", "DR-1", "--tmux", "main")
 	if b := r.batch("b1"); b.SessionID != "other" || b.CWD != "/o" {
 		t.Errorf("batch %+v", b)
+	}
+}
+
+// tmux refuses a second session of one name: that is what stops a resume from
+// the picker or the page and one by a launch of starting one conversation twice.
+func TestBatchResumeUsesTheNameOfAPlainResume(t *testing.T) {
+	r := newLaunchRig(t)
+	t.Setenv("XDG_STATE_HOME", "")
+	pinSpawnSize(t, 0, 0)
+	installFakeTmux(t)
+	cwd := filepath.Join(r.cfg.Dir, ".claude", "worktrees", "DR-1")
+	home, _ := os.UserHomeDir()
+	for head, want := range map[string]string{cwd: "DR-1-s1", r.cfg.Dir: filepath.Base(r.cfg.Dir) + "-s1"} {
+		batchTestWrite(t, filepath.Join(home, ".claude", "projects", "p", "s1.jsonl"), `{"type":"user","cwd":"`+head+`","message":{"role":"user","content":"hi"}}`+"\n")
+		list := CollectResumable()
+		if len(list) != 1 {
+			t.Fatalf("resumable = %+v", list)
+		}
+		plain, err := ResumeSession("s1", list[0].CWD)
+		if err != nil || plain != want {
+			t.Fatalf("plain resume = %q, %v, want %q", plain, err, want)
+		}
+		_ = os.Remove(r.store.path)
+		r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: cwd, Tickets: []batchTicket{joined("DR-1")}})
+		if r.launch("DR-1"); r.batch("b1").Tmux != plain {
+			t.Errorf("batch resume = %q, plain resume = %q", r.batch("b1").Tmux, plain)
+		}
+	}
+}
+
+// The launcher was slow: by now its claim may be over, and another launch or a
+// batch begin may have the batch.
+func TestLaunchChecksItsClaimBeforeTheStart(t *testing.T) {
+	old := func(r *launchRig) time.Time { return r.now.Add(-time.Hour) }
+	for name, c := range map[string]struct {
+		during func(r *launchRig)
+		starts bool
+		stage  batchStage // after it
+		tmux   string
+	}{
+		"in time":       {func(r *launchRig) { r.now = r.now.Add(59 * time.Second) }, true, batchWorking, "work-1"},
+		"too late":      {func(r *launchRig) { r.now = r.now.Add(time.Minute) }, false, batchWaiting, ""},
+		"another claim": {func(r *launchRig) { r.now = r.now.Add(3 * time.Minute); r.launch("DR-1") }, false, batchStarting, "work-"},
+		"done": {func(r *launchRig) {
+			batchTestUpdate(r.t, r.store, func(l *batchLedger) error { l.batchByID("b1").Stage = batchDone; return nil })
+		}, false, batchDone, "work-"},
+		"gone": {func(r *launchRig) {
+			batchTestUpdate(r.t, r.store, func(l *batchLedger) error { l.Batches = nil; return nil })
+		}, false, "", ""},
+		"unreadable": {func(r *launchRig) { batchTestWrite(r.t, r.store.path, "{torn") }, true, "", ""},
+	} {
+		for _, resume := range []bool{false, true} {
+			r := newLaunchRig(t)
+			b := ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), filed("DR-2")}}
+			if resume {
+				b = ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: "/repo", ClaimedAt: old(r), Tickets: []batchTicket{joined("DR-1"), filed("DR-2")}}
+			}
+			r.seed(b)
+			started := 0
+			d := batchDeps{store: *r.store, resume: func(_, _, _, _ string) (string, error) { started++; return "work-1", nil }}
+			l := r.launch("DR-1")
+			c.during(r)
+			tmux, err, _ := d.run(l, func(batchLaunchRequest, string) (string, error) { started++; return "work-1", nil })
+			if c.starts {
+				if started != 1 || err != nil || tmux != "work-1" {
+					t.Errorf("%s: started %d, %q, %v", name, started, tmux, err)
+				}
+			} else if want := "the launch took too long and nothing was started: try again"; started != 0 || tmux != "" || err == nil || err.Error() != want {
+				t.Errorf("%s: started %d, %q, %v", name, started, tmux, err)
+			}
+			if c.stage == "" {
+				continue
+			}
+			got := r.batch("b1")
+			if resume {
+				if name == "too late" && (got.Tmux != "a" || !got.ClaimedAt.Equal(b.ClaimedAt)) {
+					t.Errorf("%s: the resume's claim stays: %+v", name, got)
+				}
+				continue
+			}
+			if got.Stage != c.stage || !strings.HasPrefix(got.Tmux, c.tmux) || c.tmux == "" && got.Tmux != "" {
+				t.Errorf("%s: batch = %+v", name, got)
+			}
+		}
 	}
 }

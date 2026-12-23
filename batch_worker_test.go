@@ -597,7 +597,7 @@ func TestBatchOutboxHandoverDuringTheList(t *testing.T) {
 	if !reflect.DeepEqual(r.targets, []string{"=b:0.0"}) {
 		t.Errorf("targets %q", r.targets)
 	}
-	r.wantOutbox("b2|" + batchJoinText("b2", "DR-1") + ". Note: found it")
+	r.wantOutbox("b2|" + batchJoinText("b2", "DR-1"))
 }
 
 // Enter failed: the text is in the box and counts as sent. The next send submits
@@ -653,11 +653,38 @@ func TestBatchOutboxLoneLeftover(t *testing.T) {
 	r.tick()
 	check("submitted once", r, p, 1, "")
 
-	// The batch is done, and nothing else is in the ledger.
+	// The text says what is not true any more.
+	for name, change := range map[string]func(r *workerRig, l *batchLedger){
+		"done batch":    func(_ *workerRig, l *batchLedger) { l.batchByID("b1").Stage = batchDone },
+		"waiting batch": func(_ *workerRig, l *batchLedger) { l.batchByID("b1").Stage = batchWaiting },
+		"no batch":      func(_ *workerRig, l *batchLedger) { l.Batches = nil },
+		"absorbed": func(_ *workerRig, l *batchLedger) {
+			l.newBatch("", nil)
+			l.absorb(l.batchByID("b2"), l.batchByID("b1"))
+		},
+		"other session": func(r *workerRig, l *batchLedger) {
+			l.batchByID("b1").SessionID, l.batchByID("b1").Tmux = "s22", "b"
+			r.live = append(r.live, liveSession("s22", "b"))
+		},
+	} {
+		r, p := setup()
+		batchTestUpdate(t, r.store, func(l *batchLedger) error { change(r, l); return nil })
+		r.tick()
+		check(name, r, p, 0, text)
+		if len(r.say.s.batches.stuck) != 0 {
+			t.Errorf("%s: still remembered", name)
+		}
+	}
+
+	// Its session is missing from one list, or got its id only now.
 	r, p = setup()
-	batchTestUpdate(t, r.store, func(l *batchLedger) error { l.batchByID("b1").Stage = batchDone; return nil })
+	live := r.live
+	r.live = nil
 	r.tick()
-	check("done batch", r, p, 1, "")
+	check("no row", r, p, 0, text)
+	r.live = live
+	r.tick()
+	check("back again", r, p, 1, "")
 
 	r, p = setup()
 	p.box = text + " and what else?"
@@ -745,8 +772,8 @@ func TestBatchOutboxOnePerSessionOldestFirst(t *testing.T) {
 	r.wantOutbox()
 }
 
-// A handover while the text is being typed gives the message a new batch id;
-// an equal text queued at another time is another message.
+// A handover while the text is being typed gives the messages a new batch. Its
+// session has not seen the typed one, so it keeps its copy.
 func TestBatchOutboxRemovesExactlyTheSentMessage(t *testing.T) {
 	r := newWorkerRig(t)
 	r.seed(
@@ -754,7 +781,7 @@ func TestBatchOutboxRemovesExactlyTheSentMessage(t *testing.T) {
 		ticketBatch{Stage: batchWorking, Tmux: "b", SessionID: "s22", CWD: "/x", Tickets: []batchTicket{joined("DR-2")}},
 	)
 	r.live = []Session{liveSession("s1", "a")}
-	text := batchJoinText("b1", "DR-1") + ". Note: see b1"
+	text := batchJoinText("b1", "DR-1")
 	r.queue("b1", text)
 	r.now = r.now.Add(time.Second)
 	r.queue("b1", text)
@@ -765,10 +792,13 @@ func TestBatchOutboxRemovesExactlyTheSentMessage(t *testing.T) {
 	}
 	r.tick()
 	r.wantTyped(text)
-	r.wantOutbox(
-		"b2|"+batchJoinText("b2", "DR-1")+". Note: see b1",
-		"b2|"+batchJoinText("b2", "DR-1")+". Note: found it",
-	)
+	one := "b2|" + batchJoinText("b2", "DR-1")
+	r.wantOutbox(one, one, one) // the two, and the one of the handover
+	r.live = append(r.live, liveSession("s22", "b"))
+	r.say.s.fleet.pressEnter = func(string) error { return nil }
+	r.tick()
+	r.wantTyped(text, batchJoinText("b2", "DR-1"))
+	r.wantOutbox(one, one)
 }
 
 // The sent message is gone already: an equal text of a later time stays.

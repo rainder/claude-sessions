@@ -814,13 +814,17 @@ func resumeSessionAt(tool, sessionID, cwd, tname string) (string, error) {
 	}
 }
 
-// resumeTmuxName is the tmux session name that resumeSessionAt uses for the
-// session id. With a random suffix instead of the id it is a name like it.
-func resumeTmuxName(tool, suffix, cwd string) string {
-	if root := worktreeRepoRoot(cwd); root != "" && tool != toolGrok {
-		cwd = root
+// resumeTmuxName is the tmux session name that a resume from the picker or the
+// page gives the session. It makes the name from the directory that
+// CollectResumable reads from the start of a Claude conversation; cwd is where
+// the session was last.
+func resumeTmuxName(tool, sessionID, cwd string) string {
+	if home, err := os.UserHomeDir(); err == nil && tool == "" && validateResumeSessionID(sessionID) == nil {
+		if head, ok := readResumableHead(findTranscript(home, sessionID)); ok && head.cwd != "" {
+			cwd = head.cwd
+		}
 	}
-	return MakeTmuxName(cwd, suffix, "")
+	return MakeTmuxName(cwd, sessionID, "")
 }
 
 // grokResumeCommand is the shell command that resumes a grok session. It is
