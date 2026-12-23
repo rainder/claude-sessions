@@ -84,26 +84,6 @@ func (b *ticketBatch) claimIsFresh(now time.Time) bool {
 	return b.Stage == batchStarting && now.Sub(b.ClaimedAt) < batchClaimFresh
 }
 
-// batchSession finds the live session of a batch: by session id, else by tmux
-// session name (migrate and resume change it, a /clear changes the id), else
-// the session named after the batch's first ticket. A disabled or a grok row
-// counts like any other.
-func batchSession(b *ticketBatch, sessions []Session) (Session, bool) {
-	name := tmuxSessionPart(b.Tmux)
-	for _, match := range []func(Session) bool{
-		func(s Session) bool { return b.SessionID != "" && s.SessionID == b.SessionID },
-		func(s Session) bool { return name != "" && tmuxSessionPart(s.Tmux) == name },
-		func(s Session) bool {
-			return len(b.Tickets) > 0 && slices.Contains(sessionOwnTickets(s), b.Tickets[0].ID)
-		},
-	} {
-		if i := slices.IndexFunc(sessions, match); i >= 0 {
-			return sessions[i], true
-		}
-	}
-	return Session{}, false
-}
-
 type batchMessage struct {
 	BatchID string    `json:"batchId"` // "" = FLEET
 	Text    string    `json:"text"`
@@ -144,6 +124,43 @@ func (l *batchLedger) batchByID(id string) *ticketBatch {
 	return nil
 }
 
+// batchSession finds the live session of a batch: by session id, else by tmux
+// session name (migrate and resume change the name, a /clear changes the id),
+// else the session named after the batch's first ticket. A disabled or a grok
+// row counts like any other.
+func (l *batchLedger) batchSession(b *ticketBatch, sessions []Session) (Session, bool) {
+	name := tmuxSessionPart(b.Tmux)
+	if i := slices.IndexFunc(sessions, func(s Session) bool { return b.SessionID != "" && s.SessionID == b.SessionID }); i >= 0 {
+		return sessions[i], true
+	}
+	if i := slices.IndexFunc(sessions, func(s Session) bool { return name != "" && tmuxSessionPart(s.Tmux) == name }); i >= 0 {
+		return sessions[i], true
+	}
+	if len(b.Tickets) == 0 {
+		return Session{}, false
+	}
+	return l.namedSession(b.Tickets[0].ID, b.ID, sessions)
+}
+
+// namedSession finds a live session named after the ticket. One that an open
+// batch other than batchID records is skipped: it works on that batch, and its
+// name can be older than the last change of the tickets.
+func (l *batchLedger) namedSession(ticketID, batchID string, sessions []Session) (Session, bool) {
+	for _, s := range sessions {
+		if !slices.Contains(sessionOwnTickets(s), ticketID) {
+			continue
+		}
+		name := tmuxSessionPart(s.Tmux)
+		if !slices.ContainsFunc(l.Batches, func(b ticketBatch) bool {
+			return b.ID != batchID && b.Stage != batchDone &&
+				(b.SessionID != "" && b.SessionID == s.SessionID || name != "" && tmuxSessionPart(b.Tmux) == name)
+		}) {
+			return s, true
+		}
+	}
+	return Session{}, false
+}
+
 // takeTicket removes the ticket from its open batch. A batch that loses its
 // last ticket is done.
 func (l *batchLedger) takeTicket(ticketID string) (batchTicket, bool) {
@@ -169,6 +186,23 @@ func batchJoinText(batchID string, ticketIDs ...string) string {
 
 func (l *batchLedger) queueMessage(batchID, text string, at time.Time) {
 	l.Outbox = append(l.Outbox, batchMessage{BatchID: batchID, Text: text, At: at})
+}
+
+// absorb moves everything of another open batch into b and closes the other.
+// Messages that still wait for the other one follow the tickets.
+func (l *batchLedger) absorb(b, from *ticketBatch) {
+	b.Tickets = append(b.Tickets, from.Tickets...)
+	from.Tickets, from.Stage = nil, batchDone
+	for i := range l.Outbox {
+		m := &l.Outbox[i]
+		if m.BatchID != from.ID {
+			continue
+		}
+		m.BatchID = b.ID
+		// Only the ids that batchJoinText wrote: a note may name a batch too.
+		m.Text = strings.Replace(m.Text, "Batch "+from.ID+":", "Batch "+b.ID+":", 1)
+		m.Text = strings.Replace(m.Text, "batch show "+from.ID, "batch show "+b.ID, 1)
+	}
 }
 
 // newBatch adds a waiting batch. The returned pointer, and any other one into

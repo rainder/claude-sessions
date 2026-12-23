@@ -26,7 +26,9 @@ const batchUsage = `usage: claude-sessions batch COMMAND
   leave DR-n --reason TEXT [--to bM]
   move DR-n --to bM|new
   model bN Fable|Opus|Sonnet|none
-  stage bN working|review|done [--pr N]`
+  stage bN working|review|done [--pr N]
+exit codes: 0 done, 1 refused or not found, 2 wrong arguments,
+  3 could not do its work (ledger unreadable or locked, no tmux name)`
 
 const (
 	batchTextMax = 500 // runes of a note, a reason or an area
@@ -40,8 +42,21 @@ var (
 	batchFileRe = regexp.MustCompile(`[^A-Za-z0-9._/@+~$()\[\] -]+`)
 	batchTmuxRe = regexp.MustCompile(`^[^[:cntrl:]:]{1,100}$`)
 
+	// batchModels, lowest first.
+	batchModels = []string{"Sonnet", "Opus", "Fable"}
+
 	errBatchUsage = errors.New("wrong arguments")
 )
+
+// batchRefusal is an answer about the batches: exit code 1. Any other error
+// means the command could not do its work.
+type batchRefusal string
+
+func (e batchRefusal) Error() string { return string(e) }
+
+func refuseBatch(format string, a ...any) error {
+	return batchRefusal(fmt.Sprintf(format, a...))
+}
 
 // batchCurrentTmux names the tmux session this process runs in, "" outside
 // tmux. A seam: a test may run inside the developer's tmux.
@@ -67,8 +82,7 @@ type batchCmd struct {
 	errOut io.Writer
 }
 
-// runBatch returns 0 when done, 1 when refused or not found, 2 on wrong
-// arguments.
+// runBatch returns the exit code; batchUsage lists them.
 func runBatch(store *batchStore, live func() ([]Session, error), args []string, out, errOut io.Writer) int {
 	c := &batchCmd{store: store, live: live, out: out, errOut: errOut}
 	commands := map[string]struct {
@@ -103,7 +117,11 @@ func runBatch(store *batchStore, live func() ([]Session, error), args []string, 
 		return 2
 	}
 	fmt.Fprintf(errOut, "batch: %v\n", err)
-	return 1
+	var refusal batchRefusal
+	if errors.As(err, &refusal) {
+		return 1
+	}
+	return 3
 }
 
 func batchUsageErr(format string, a ...any) error {
@@ -180,14 +198,14 @@ func textOpt(opts map[string]string, name string) (string, error) {
 	return text, nil
 }
 
-func batchNotFound(id string) error { return fmt.Errorf("no batch %s", id) }
+func batchNotFound(id string) error { return refuseBatch("no batch %s", id) }
 
 // batchClosed says why nothing can join the batch.
 func batchClosed(b *ticketBatch) error {
 	if b.Stage == batchReview {
-		return fmt.Errorf("%s is in review", b.ID)
+		return refuseBatch("%s is in review", b.ID)
 	}
-	return fmt.Errorf("%s is %s", b.ID, b.Stage)
+	return refuseBatch("%s is %s", b.ID, b.Stage)
 }
 
 // openBatch is a batch that may still be changed.
@@ -289,7 +307,7 @@ func (c *batchCmd) show(pos []string, opts map[string]string) error {
 		}
 	}
 	if b == nil {
-		return fmt.Errorf("%s is not in a batch", id)
+		return refuseBatch("%s is not in a batch", id)
 	}
 	if _, ok := opts["json"]; ok {
 		return c.printJSON(b)
@@ -343,8 +361,8 @@ func (c *batchCmd) begin(pos []string, opts map[string]string) error {
 		if tmux = tmuxSessionPart(tmux); !batchTmuxRe.MatchString(tmux) {
 			return batchUsageErr("--tmux needs a tmux session name")
 		}
-	} else {
-		tmux = batchCurrentTmux()
+	} else if tmux = batchCurrentTmux(); tmux == "" {
+		return errors.New("not in a tmux session: name the session with --tmux")
 	}
 
 	// Both reads are done before the lock is taken.
@@ -357,7 +375,7 @@ func (c *batchCmd) begin(pos []string, opts map[string]string) error {
 		fmt.Fprintln(c.errOut, "batch: not checked if another session holds the tickets:", err)
 		sessions = nil
 	}
-	caller := batchCaller{tmux: tmux, sessions: sessions, unchecked: err != nil}
+	caller := batchCaller{tmux: tmux, sessions: sessions}
 
 	var got *ticketBatch
 	err = c.store.Update(func(l *batchLedger) error {
@@ -379,22 +397,57 @@ func (c *batchCmd) begin(pos []string, opts map[string]string) error {
 
 // batchCaller is the session that registers itself, and what else is live.
 type batchCaller struct {
-	tmux      string // "" outside tmux
-	sessions  []Session
-	unchecked bool // sessions could not be read
+	tmux     string // never ""
+	sessions []Session
 }
 
-// holder says who has a started batch. held: another live session, name is its
-// tmux session. own: the caller itself. Neither: an orphan.
-func (c batchCaller) holder(b *ticketBatch, now time.Time) (name string, held, own bool) {
-	if s, ok := batchSession(b, c.sessions); ok {
-		name = tmuxSessionPart(s.Tmux)
-		return name, name != c.tmux, name == c.tmux
+// row is the caller's own session. A tmux session can hold two of them: the
+// one with the batch's session id comes first.
+func (c batchCaller) row(sessionID string) Session {
+	var own Session
+	for _, s := range c.sessions {
+		if tmuxSessionPart(s.Tmux) != c.tmux {
+			continue
+		}
+		if s.SessionID == sessionID {
+			return s
+		}
+		if own.SessionID == "" {
+			own = s
+		}
 	}
-	if c.tmux != "" && b.Tmux == c.tmux {
-		return "", false, true
+	return own
+}
+
+// others are the live sessions but the caller's own.
+func (c batchCaller) others() []Session {
+	return slices.DeleteFunc(slices.Clone(c.sessions), func(s Session) bool { return tmuxSessionPart(s.Tmux) == c.tmux })
+}
+
+// checkFree refuses when another live session works on the ticket. b is its
+// open batch, or nil.
+func (l *batchLedger) checkFree(ticketID string, b *ticketBatch, caller batchCaller, now time.Time) error {
+	if b == nil || b.Stage == batchWaiting {
+		// No batch says who works on it, but a session's name may.
+		batchID := ""
+		if b != nil {
+			batchID = b.ID
+		}
+		if s, ok := l.namedSession(ticketID, batchID, caller.others()); ok {
+			return refuseBatch("%s is held by the live session %s", ticketID, orDash(tmuxSessionPart(s.Tmux)))
+		}
+		return nil
 	}
-	return b.Tmux, !c.unchecked && b.claimIsFresh(now), false
+	holder := b.Tmux
+	if s, ok := l.batchSession(b, caller.sessions); ok {
+		holder = tmuxSessionPart(s.Tmux)
+	} else if !b.claimIsFresh(now) {
+		return nil // an orphan
+	}
+	if holder == caller.tmux {
+		return nil
+	}
+	return refuseBatch("%s is in %s (%s), held by the live session %s", ticketID, b.ID, b.Stage, orDash(holder))
 }
 
 // begin puts the tickets in one batch that the caller works on, and returns
@@ -402,9 +455,11 @@ func (c batchCaller) holder(b *ticketBatch, now time.Time) (name string, held, o
 func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot, now time.Time) (*ticketBatch, error) {
 	var in []string // the open batches that hold the tickets, once each
 	started := ""
-	own := false
 	for _, id := range ids {
 		b := l.openBatchOf(id)
+		if err := l.checkFree(id, b, caller, now); err != nil {
+			return nil, err
+		}
 		if b == nil || slices.Contains(in, b.ID) {
 			continue
 		}
@@ -412,14 +467,10 @@ func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot
 		if b.Stage == batchWaiting {
 			continue
 		}
-		name, held, mine := caller.holder(b, now)
-		if held {
-			return nil, fmt.Errorf("%s is in %s (%s), held by the live session %s", id, b.ID, b.Stage, orDash(name))
-		}
 		if started != "" {
-			return nil, fmt.Errorf("the tickets are in the started batches %s and %s", started, b.ID)
+			return nil, refuseBatch("the tickets are in the started batches %s and %s", started, b.ID)
 		}
-		started, own = b.ID, mine
+		started = b.ID
 	}
 
 	var target string
@@ -439,12 +490,9 @@ func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot
 
 	// No newBatch from here on: b stays good.
 	for _, id := range in {
-		if id == target {
-			continue
+		if id != target {
+			l.merge(b, l.batchByID(id))
 		}
-		from := l.batchByID(id)
-		b.Tickets = append(b.Tickets, from.Tickets...)
-		from.Tickets, from.Stage = nil, batchDone
 	}
 	for _, id := range ids {
 		i := slices.IndexFunc(b.Tickets, func(t batchTicket) bool { return t.ID == id })
@@ -460,12 +508,26 @@ func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot
 	if b.Stage != batchReview {
 		b.Stage = batchWorking
 	}
-	b.Tmux = caller.tmux
-	if !own {
-		// What is left here belongs to a session that is gone.
-		b.SessionID, b.Tool, b.CWD = "", "", ""
-	}
+	// All of it from the caller's own row, empty when there is none: what the
+	// batch holds may belong to a session that is gone.
+	row := caller.row(b.SessionID)
+	b.Tmux, b.SessionID, b.Tool, b.CWD = caller.tmux, row.SessionID, row.Tool, row.CWD
 	return b, nil
+}
+
+// merge absorbs a waiting batch and keeps what b does not say itself. Of two
+// models the higher one stays.
+func (l *batchLedger) merge(b, from *ticketBatch) {
+	if slices.Index(batchModels, from.Model) > slices.Index(batchModels, b.Model) {
+		b.Model = from.Model
+	}
+	if b.Area == "" {
+		b.Area = from.Area
+	}
+	if len(b.Files) == 0 {
+		b.Files = from.Files
+	}
+	l.absorb(b, from)
 }
 
 // area stores where the fix really is, and prints the open batches that were
@@ -572,16 +634,15 @@ func (c *batchCmd) handover(pos []string, opts map[string]string) error {
 		case err != nil:
 			return err
 		case from == dst:
-			return errors.New("both ids are the same batch")
+			return refuseBatch("both ids are the same batch")
 		case !dst.canJoin():
 			return batchClosed(dst)
 		}
 		ids := batchTicketIDs(from)
-		for _, t := range from.Tickets {
-			t.Joined = true
-			dst.Tickets = append(dst.Tickets, t)
+		for i := range from.Tickets {
+			from.Tickets[i].Joined = true
 		}
-		from.Tickets, from.Stage = nil, batchDone
+		l.absorb(dst, from)
 		l.queueMessage(to, batchJoinText(to, ids...)+". Note: "+note, c.store.clock().UTC())
 		return nil
 	})
@@ -625,10 +686,10 @@ func (c *batchCmd) moveTicket(pos []string, to, reason string) error {
 	err = c.store.Update(func(l *batchLedger) error {
 		from := l.openBatchOf(id)
 		if from == nil {
-			return fmt.Errorf("%s is not in an open batch", id)
+			return refuseBatch("%s is not in an open batch", id)
 		}
 		if to == from.ID {
-			return fmt.Errorf("%s is already in %s", id, to)
+			return refuseBatch("%s is already in %s", id, to)
 		}
 		if to != "" {
 			if dst, err := l.openBatch(to); err != nil {
@@ -666,7 +727,7 @@ func (c *batchCmd) model(pos []string, _ map[string]string) error {
 		return batchUsageErr("want a batch id and a model")
 	}
 	id := batchIDArg(pos[0])
-	models := []string{"Fable", "Opus", "Sonnet", "none"}
+	models := append(slices.Clone(batchModels), "none")
 	i := slices.IndexFunc(models, func(m string) bool { return strings.EqualFold(m, pos[1]) })
 	if i < 0 {
 		return batchUsageErr("model must be Fable, Opus, Sonnet or none")
@@ -724,7 +785,7 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 				}
 			}
 			if len(joined) == 0 {
-				return fmt.Errorf("%s has no joined ticket", id)
+				return refuseBatch("%s has no joined ticket", id)
 			}
 			b.Tickets = joined
 		}

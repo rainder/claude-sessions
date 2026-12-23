@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 // batchRig runs the batch command on a temp ledger with a fake clock, fake
@@ -278,15 +281,12 @@ func TestBatchBeginUnfiled(t *testing.T) {
 	}
 }
 
-func TestBatchBeginWithoutSnapshotOrTmux(t *testing.T) {
+func TestBatchBeginWithoutSnapshot(t *testing.T) {
 	r := newBatchRig(t)
-	r.ok("begin", "DR-7")
-	if b := r.want("b1", batchWorking, "DR-7+"); b.Tmux != "" {
-		t.Errorf("tmux = %q", b.Tmux)
-	}
+	r.ok("begin", "DR-7", "--tmux", "a")
 	// Bad JSON costs the titles, not the begin.
 	batchTestWrite(t, batchSnapshotPath(), `{oops`)
-	code, _, errOut := r.run("begin", "DR-8")
+	code, _, errOut := r.run("begin", "DR-8", "--tmux", "b")
 	if code != 0 || strings.Count(errOut, "\n") != 1 {
 		t.Errorf("begin = %d, stderr %q, want 0 and one line", code, errOut)
 	}
@@ -333,10 +333,10 @@ func TestBatchBeginMergesWaitingBatches(t *testing.T) {
 
 func TestBatchBeginTwiceIsNoop(t *testing.T) {
 	r := newBatchRig(t)
+	r.live = []Session{{SessionID: "s1", Tmux: "a:0.0"}}
 	first := r.ok("begin", "DR-1", "--tmux", "a")
 	before := batchTestLoad(t, r.store)
 	r.now = r.now.Add(time.Hour)
-	r.live = []Session{{SessionID: "s1", Tmux: "a:0.0"}}
 	if again := r.ok("begin", "DR-1", "--tmux", "a"); again != first {
 		t.Errorf("second begin printed %q, first %q", again, first)
 	}
@@ -358,7 +358,7 @@ func TestBatchBeginOwnClaim(t *testing.T) {
 func TestBatchBeginOwnRenamedSession(t *testing.T) {
 	r := newBatchRig(t)
 	r.seed(ticketBatch{Stage: batchWorking, Tmux: "old", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}})
-	r.live = []Session{{SessionID: "s1", Tmux: "new:0.0"}}
+	r.live = []Session{{SessionID: "s1", Tmux: "new:0.0", CWD: "/x"}}
 	r.ok("begin", "DR-1", "DR-2", "--tmux", "new")
 	if b := r.want("b1", batchWorking, "DR-1+ DR-2+"); b.Tmux != "new" || b.SessionID != "s1" || b.CWD != "/x" {
 		t.Errorf("batch = %+v", b)
@@ -536,12 +536,141 @@ func TestBatchUsageAndBadLedger(t *testing.T) {
 	r.refused(2, "usage")
 	r.refused(2, "usage", "nope")
 	batchTestWrite(t, r.store.path, `{oops`)
-	for _, args := range [][]string{{"list"}, {"begin", "DR-1"}} {
-		if code, _, errOut := r.run(args...); code != 1 || errOut == "" {
+	for _, args := range [][]string{{"list"}, {"show", "b1"}, {"begin", "DR-1", "--tmux", "a"}, {"stage", "b1", "done"}} {
+		if code, _, errOut := r.run(args...); code != 3 || errOut == "" {
 			t.Errorf("batch %q on a bad ledger = %d, %q", args, code, errOut)
 		}
 	}
 	if got := string(batchTestBytes(t, r.store.path)); got != `{oops` {
 		t.Errorf("the bad ledger was replaced: %q", got)
+	}
+}
+
+// A new session that is named after the ticket, after the first one crashed:
+// the batch must not keep the dead session's id.
+func TestBatchBeginTakeoverByNamesake(t *testing.T) {
+	dead := ticketBatch{Stage: batchWorking, Tmux: "DR-1001-aaaaaa", SessionID: "dead", Tool: toolGrok, CWD: "/old", Tickets: []batchTicket{joined("DR-1001")}}
+	r := newBatchRig(t)
+	r.seed(dead)
+	r.live = []Session{{SessionID: "new", Tmux: "DR-1001-bbbbbb:0.0", CWD: "/new"}}
+	r.ok("begin", "DR-1001", "--tmux", "DR-1001-bbbbbb")
+	if b := r.batch("b1"); b.Tmux != "DR-1001-bbbbbb" || b.SessionID != "new" || b.CWD != "/new" || b.Tool != "" {
+		t.Errorf("batch = %+v", b)
+	}
+	// The caller's own row is not in the list: nothing of the dead one stays.
+	r = newBatchRig(t)
+	r.seed(dead)
+	r.ok("begin", "DR-1001", "--tmux", "DR-1001-bbbbbb")
+	if b := r.batch("b1"); b.SessionID != "" || b.CWD != "" || b.Tool != "" {
+		t.Errorf("batch = %+v", b)
+	}
+	// A restart in the same tmux session has a new id.
+	r = newBatchRig(t)
+	r.seed(dead)
+	r.live = []Session{{SessionID: "new", Tmux: "DR-1001-aaaaaa:0.0"}}
+	r.ok("begin", "DR-1001", "--tmux", "DR-1001-aaaaaa")
+	if b := r.batch("b1"); b.SessionID != "new" {
+		t.Errorf("batch = %+v", b)
+	}
+}
+
+// A live session that never registered still works on its ticket.
+func TestBatchBeginHeldByUnregisteredSession(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1002")}})
+	r.live = []Session{{SessionID: "s1", Tmux: "DR-1001-a:0.0"}, {SessionID: "s2", Tmux: "DR-1002-a:0.0"}}
+	r.refused(1, "DR-1001 is held by the live session DR-1001-a", "begin", "DR-1001", "--tmux", "c")
+	r.refused(1, "DR-1002 is held by the live session DR-1002-a", "begin", "DR-1002", "--tmux", "c")
+	r.ok("begin", "DR-1001", "--tmux", "DR-1001-a")
+
+	// DR-1001 leaves that session: its name does not hold the ticket any more.
+	r.ok("begin", "DR-1003", "--tmux", "DR-1001-a")
+	r.ok("leave", "DR-1001", "--reason", "unrelated")
+	r.ok("begin", "DR-1001", "--tmux", "c")
+
+	// The same when the new batch's own session is gone.
+	r.live = append(r.live, Session{SessionID: "s3", Tmux: "d:0.0"})
+	r.ok("begin", "DR-1001", "--tmux", "d")
+}
+
+func TestBatchBeginFreshClaimWithoutSessionList(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(ticketBatch{Stage: batchStarting, Tmux: "a", ClaimedAt: r.now, Tickets: []batchTicket{joined("DR-1")}})
+	r.liveErr = errors.New("no process table")
+	r.refused(1, "held by the live session a", "begin", "DR-1", "--tmux", "b")
+	r.now = r.now.Add(3 * time.Minute)
+	if code, _, errOut := r.run("begin", "DR-1", "--tmux", "b"); code != 0 {
+		t.Errorf("begin on an old claim = %d, %q", code, errOut)
+	}
+}
+
+func TestBatchBeginNeedsTmuxName(t *testing.T) {
+	r := newBatchRig(t)
+	r.refused(3, "--tmux", "begin", "DR-1")
+	// A live session outside tmux is somebody else, never the caller.
+	r.seed(ticketBatch{Stage: batchWorking, SessionID: "s1", Tickets: []batchTicket{joined("DR-1")}})
+	r.live = []Session{{SessionID: "s1"}}
+	r.refused(3, "--tmux", "begin", "DR-1")
+	r.refused(1, "DR-1 is in b1 (working)", "begin", "DR-1", "--tmux", "a")
+}
+
+func TestBatchLockTimeoutExitCode(t *testing.T) {
+	r := newBatchRig(t)
+	r.ok("begin", "DR-1", "--tmux", "a")
+	f, err := os.Open(r.store.path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	r.store.lockWait = 20 * time.Millisecond
+	r.refused(3, "lock", "stage", "b1", "done")
+}
+
+// A note that waits in the outbox follows the tickets.
+func TestBatchMessagesFollowTheBatch(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-1")}},
+		ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-2")}},
+		ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-3")}},
+	)
+	r.ok("handover", "b3", "--to", "b2", "--note", "first, see b2")
+	r.ok("handover", "b2", "--to", "b1", "--note", "second")
+	want := []batchMessage{
+		{BatchID: "b1", At: r.now, Text: "Batch b1: DR-3 joined this session. Run: claude-sessions batch show b1. Note: first, see b2"},
+		{BatchID: "b1", At: r.now, Text: "Batch b1: DR-2, DR-3 joined this session. Run: claude-sessions batch show b1. Note: second"},
+	}
+	if got := r.outbox(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after handover: %+v, want %+v", got, want)
+	}
+
+	r = newBatchRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1")}},
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-2")}},
+		ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-3")}},
+	)
+	r.ok("handover", "b3", "--to", "b2", "--note", "n")
+	r.ok("begin", "DR-1", "DR-2", "--tmux", "a")
+	want = []batchMessage{{BatchID: "b1", At: r.now, Text: "Batch b1: DR-3 joined this session. Run: claude-sessions batch show b1. Note: n"}}
+	if got := r.outbox(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after merge: %+v, want %+v", got, want)
+	}
+}
+
+func TestBatchMergeKeepsModelAreaFiles(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1")}},
+		ticketBatch{Stage: batchWaiting, Model: "Opus", Area: "x: y", Files: []string{"a.ts"}, Tickets: []batchTicket{filed("DR-2")}},
+		ticketBatch{Stage: batchWaiting, Model: "Fable", Area: "z", Files: []string{"b.ts"}, Tickets: []batchTicket{filed("DR-3")}},
+		ticketBatch{Stage: batchWaiting, Model: "Sonnet", Tickets: []batchTicket{filed("DR-4")}},
+	)
+	r.ok("begin", "DR-1", "DR-2", "DR-3", "DR-4", "--tmux", "a")
+	if b := r.batch("b1"); b.Model != "Fable" || b.Area != "x: y" || !reflect.DeepEqual(b.Files, []string{"a.ts"}) {
+		t.Errorf("batch = %+v", b)
 	}
 }

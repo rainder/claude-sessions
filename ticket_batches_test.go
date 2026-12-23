@@ -456,21 +456,27 @@ func TestBatchSession(t *testing.T) {
 	byID := Session{SessionID: "s3", Tmux: "renamed:0.0", Tool: toolGrok}
 	all := []Session{byName, byTmux, byID}
 	lead := []batchTicket{{ID: "DR-1"}, {ID: "DR-2"}}
+	none := batchLedger{}
+	other := func(b ticketBatch) batchLedger { return batchLedger{Batches: []ticketBatch{b}} }
 	for name, c := range map[string]struct {
-		b    ticketBatch
-		in   []Session
-		want string // session id, "" = none
+		b      ticketBatch
+		in     []Session
+		want   string // session id, "" = none
+		others batchLedger
 	}{
-		"session id first":           {ticketBatch{SessionID: "s3", Tmux: "work", Tickets: lead}, all, "s3"},
-		"tmux when the id is gone":   {ticketBatch{SessionID: "s8", Tmux: "work", Tickets: lead}, all, "s2"},
-		"tmux when no id":            {ticketBatch{Tmux: "work", Tickets: lead}, all, "s2"},
-		"lead ticket last":           {ticketBatch{Tmux: "gone", Tickets: lead}, all, "s1"},
-		"second ticket is no match":  {ticketBatch{Tickets: []batchTicket{{ID: "DR-2"}, {ID: "DR-1"}}}, all, ""},
-		"no tmux on either side":     {ticketBatch{Tickets: []batchTicket{{ID: "DR-5"}}}, []Session{{SessionID: "s7"}}, ""},
-		"no session id on both":      {ticketBatch{Tmux: "gone"}, []Session{{Tmux: "x:0.0"}}, ""},
-		"empty batch, empty session": {ticketBatch{}, []Session{{}}, ""},
+		"session id first":                      {ticketBatch{SessionID: "s3", Tmux: "work", Tickets: lead}, all, "s3", none},
+		"tmux when the id is gone":              {ticketBatch{SessionID: "s8", Tmux: "work", Tickets: lead}, all, "s2", none},
+		"tmux when no id":                       {ticketBatch{Tmux: "work", Tickets: lead}, all, "s2", none},
+		"lead ticket last":                      {ticketBatch{Tmux: "gone", Tickets: lead}, all, "s1", none},
+		"second ticket is no match":             {ticketBatch{Tickets: []batchTicket{{ID: "DR-2"}, {ID: "DR-1"}}}, all, "", none},
+		"no tmux on either side":                {ticketBatch{Tickets: []batchTicket{{ID: "DR-5"}}}, []Session{{SessionID: "s7"}}, "", none},
+		"no session id on both":                 {ticketBatch{Tmux: "gone"}, []Session{{Tmux: "x:0.0"}}, "", none},
+		"empty batch, empty session":            {ticketBatch{}, []Session{{}}, "", none},
+		"another batch has the session by tmux": {ticketBatch{ID: "b1", Tickets: lead}, all, "", other(ticketBatch{ID: "b2", Stage: batchReview, Tmux: "dr-1-x"})},
+		"another batch has the session by id":   {ticketBatch{ID: "b1", Tickets: lead}, all, "", other(ticketBatch{ID: "b2", Stage: batchWorking, SessionID: "s1"})},
+		"a done batch does not have it":         {ticketBatch{ID: "b1", Tickets: lead}, all, "s1", other(ticketBatch{ID: "b2", Stage: batchDone, Tmux: "dr-1-x"})},
 	} {
-		got, ok := batchSession(&c.b, c.in)
+		got, ok := c.others.batchSession(&c.b, c.in)
 		if ok != (c.want != "") || got.SessionID != c.want {
 			t.Errorf("%s: %+v, %v, want %q", name, got, ok, c.want)
 		}
