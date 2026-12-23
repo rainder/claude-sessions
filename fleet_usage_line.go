@@ -6,15 +6,52 @@ import (
 	"time"
 )
 
-// fleetLiveUsageLine is this machine's live account in the main screen's
-// usage lines, nil when it has none.
-func fleetLiveUsageLine(lines []accountUsageLine) *accountUsageLine {
-	for i := range lines {
-		if lines[i].mine && lines[i].info != nil {
-			return &lines[i]
+// fleetHostUsageLine is the live Claude account of the host FLEET runs on:
+// host is the state's Host, "" for this machine. The account comes from that
+// host itself; its numbers are the newest reading the main screen holds for
+// that email, wherever it came from (this machine's live account, its saved
+// accounts, or any host's cache), since a remote reports who is live but not
+// always the numbers. nil when the account or its numbers are unknown, or when
+// that host bills through Vertex or Bedrock: another account's bar must never
+// stand in for it.
+func fleetHostUsageLine(host string, provider claudeProviderInfo, local AccountUsage, known []KnownAccountUsage, remotes []RemoteResult, now time.Time) *accountUsageLine {
+	live := &local
+	if host != "" {
+		live = nil
+		for _, r := range remotes {
+			if fleetHostName(r.Name) == host {
+				live, provider = r.Usage, claudeProviderInfo{Provider: r.ClaudeProvider}
+				break
+			}
 		}
 	}
-	return nil
+	if live == nil || provider.Provider != "" {
+		return nil
+	}
+	email := strings.ToLower(strings.TrimSpace(live.Account))
+	var best *accountUsageLine
+	add := func(info *UsageInfo, at time.Time, stale bool) {
+		if info != nil && (best == nil || at.After(best.fetchedAt)) {
+			best = &accountUsageLine{label: accountLocalPart(live.Account), email: live.Account, info: info, fetchedAt: at, stale: stale}
+		}
+	}
+	add(live.Info, live.FetchedAt, live.Stale)
+	if email == "" {
+		return best // its own numbers, no name to match others by
+	}
+	same := func(account string) bool { return strings.ToLower(strings.TrimSpace(account)) == email }
+	if same(local.Account) {
+		add(local.Info, local.FetchedAt, local.Stale)
+	}
+	for _, k := range known {
+		if same(k.Account) {
+			add(k.Info, k.FetchedAt, k.Stale)
+		}
+	}
+	if b, ok := bestRemoteReadings(remotes)[email]; ok {
+		add(b.r.Info, b.r.FetchedAt, usageNumbersStale(now, b.r.FetchedAt, b.r.Stale))
+	}
+	return best
 }
 
 // fleetUsageText is the Fleet view header's weekly usage, at most room cells:

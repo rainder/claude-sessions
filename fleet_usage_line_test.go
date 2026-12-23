@@ -67,12 +67,53 @@ func TestFleetHeaderUsage(t *testing.T) {
 	}
 }
 
-func TestFleetLiveUsageLine(t *testing.T) {
-	info := &UsageInfo{}
-	if fleetLiveUsageLine([]accountUsageLine{{label: "x", info: info}, {mine: true}}) != nil {
-		t.Error("a foreign account or an empty line must not pass as the live one")
+func TestFleetHostUsageLine(t *testing.T) {
+	now := time.Now()
+	pct := func(p float64) *UsageInfo { return &UsageInfo{SevenDay: usageBucket{Pct: p}} }
+	ago := func(m int) time.Time { return now.Add(-time.Duration(m) * time.Minute) }
+	local := AccountUsage{Account: "mac@x.ai", Info: pct(10), FetchedAt: ago(1)}
+	ws := func(account string, cached ...remoteClaudeReading) []RemoteResult {
+		return []RemoteResult{{Name: "other", Usage: &AccountUsage{Account: "other@x.ai", Info: pct(99), FetchedAt: now}},
+			{Name: "ws", Usage: &AccountUsage{Account: account}, CachedClaude: cached}}
 	}
-	if l := fleetLiveUsageLine([]accountUsageLine{{info: info}, {label: "me", mine: true, info: info}}); l == nil || l.label != "me" {
-		t.Errorf("got %+v", l)
+	vertex := ws("work@x.ai", remoteClaudeReading{Account: "work@x.ai", Info: pct(48), FetchedAt: ago(2)})
+	vertex[1].ClaudeProvider = "vertex"
+	onVertex := claudeProviderInfo{Provider: "vertex"}
+	for _, tc := range []struct {
+		name     string
+		host     string
+		provider claudeProviderInfo
+		known    []KnownAccountUsage
+		remotes  []RemoteResult
+		label    string // "" = no bar
+		pct      float64
+		stale    bool
+	}{
+		{"FLEET here", "", claudeProviderInfo{}, nil, ws("work@x.ai"), "mac", 10, false},
+		{"FLEET here, on Vertex", "", onVertex, nil, nil, "", 0, false},
+		{"remote, from its cache", "ws", claudeProviderInfo{}, nil,
+			ws("Work@x.ai", remoteClaudeReading{Account: "work@x.ai", Info: pct(48), FetchedAt: ago(2)}), "Work", 48, false},
+		{"remote, this machine on Vertex", "ws", onVertex, nil,
+			ws("work@x.ai", remoteClaudeReading{Account: "work@x.ai", Info: pct(48), FetchedAt: ago(2)}), "work", 48, false},
+		{"remote on Vertex", "ws", claudeProviderInfo{}, nil, vertex, "", 0, false},
+		{"remote, a newer saved account here", "ws", claudeProviderInfo{}, []KnownAccountUsage{{Account: "work@x.ai", Info: pct(50), FetchedAt: ago(1)}},
+			ws("work@x.ai", remoteClaudeReading{Account: "work@x.ai", Info: pct(48), FetchedAt: ago(2)}), "work", 50, false},
+		{"remote shares this machine's account", "ws", claudeProviderInfo{}, nil, ws("mac@x.ai"), "mac", 10, false},
+		{"remote, an old reading", "ws", claudeProviderInfo{}, nil,
+			ws("work@x.ai", remoteClaudeReading{Account: "work@x.ai", Info: pct(48), FetchedAt: ago(600)}), "work", 48, true},
+		{"remote, no numbers: never another account's", "ws", claudeProviderInfo{}, nil, ws("work@x.ai"), "", 0, false},
+		{"remote, account unknown", "ws", claudeProviderInfo{}, nil, ws(""), "", 0, false},
+		{"unknown host", "gone", claudeProviderInfo{}, nil, ws("work@x.ai"), "", 0, false},
+	} {
+		l := fleetHostUsageLine(tc.host, tc.provider, local, tc.known, tc.remotes, now)
+		if tc.label == "" {
+			if l != nil {
+				t.Errorf("%s: got %+v, want no bar", tc.name, l)
+			}
+			continue
+		}
+		if l == nil || l.label != tc.label || l.info.SevenDay.Pct != tc.pct || l.stale != tc.stale {
+			t.Errorf("%s: got %+v, want %s %.0f%% stale=%v", tc.name, l, tc.label, tc.pct, tc.stale)
+		}
 	}
 }

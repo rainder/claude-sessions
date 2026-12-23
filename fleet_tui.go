@@ -918,9 +918,9 @@ func fleetLoopTimeout(st *fleetViewState, pollAt, now time.Time) time.Duration {
 // closes it; network calls run in jobs that wake it through pipes, and the
 // loop also checks them on every pass, so a job without a pipe still lands.
 // attach runs the terminal handoff for the a key (srv nil: this host); nil
-// turns the key off. usage is the header's account line, read before every
-// frame; it may return nil (no bar).
-func runFleetView(src *fleetLocal, wakes []wakeFD, usage func() *accountUsageLine, attach func(srv *ServerConfig, tmux string) error) {
+// turns the key off. usage is the header's account line for the host FLEET
+// runs on ("": this one), read before every frame; it may return nil (no bar).
+func runFleetView(src *fleetLocal, wakes []wakeFD, usage func(host string) *accountUsageLine, attach func(srv *ServerConfig, tmux string) error) {
 	fd := int(os.Stdin.Fd())
 	dec := newInputDecoder()
 	screen := newScreenRenderer(os.Stdout)
@@ -956,7 +956,7 @@ func runFleetView(src *fleetLocal, wakes []wakeFD, usage func() *accountUsageLin
 		if err != nil {
 			cols, rows = 0, 0
 		}
-		l.st.usage = usage()
+		l.st.usage = usage(l.st.view.Host)
 		_ = screen.Draw(renderFleetView(l.st, cols, rows, time.Now()), cols, rows)
 		events, _ := pollEvents(dec, l.timeout(time.Now()), l.wakes(wakes))
 		now := time.Now()
@@ -1317,7 +1317,7 @@ func fleetListRule(cols, above, below int) string {
 }
 
 // fleetHeaderLine is FLEET's status, the state file's age and, at the right,
-// the live Claude account's weekly usage.
+// the weekly usage of the Claude account live on FLEET's host.
 func fleetHeaderLine(st *fleetViewState, cols int, now time.Time) string {
 	if st.err != "" || !st.loaded {
 		return bold("FLEET")
