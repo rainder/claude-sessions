@@ -161,6 +161,9 @@ subcommands:
         move DR-n --to bM|new     move all tickets, or one, to another batch
   batch model bN Fable|Opus|Sonnet|none | stage bN working|review|done [--pr N]
                                   set the batch's model or its stage
+  batch trial --out FILE [--limit N] [--model M] [--effort E] [--force]
+                                  group the newest unfiled tickets with a paid
+                                  headless run and write a report; files nothing
   auto-switch status | on | off   show the Claude account auto-switch config
                                   and last switch, or turn it on or off
                                   (switches to the saved account with the

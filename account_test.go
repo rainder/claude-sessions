@@ -77,6 +77,11 @@ func TestMain(m *testing.M) {
 	batchEventsPath = isolatedBatchPath(realHome, batchEventsPathDefault)
 	batchTextPath = isolatedBatchPath(realHome, batchTextPathDefault)
 	batchTmuxExists = func(string) bool { return false }
+	// A filing run costs money, and the trial's server reads ClickUp.
+	batchRunClaude = func(context.Context, string, string, string) (string, float64, error) {
+		panic("test reached the real claude CLI (filing run)")
+	}
+	batchTrialServer = func(*batchStore) *server { panic("test reached the real cu CLI (batch trial)") }
 	batchCurrentTmux = func() string { return "" }
 	_ = os.Unsetenv("GROK_HOME")
 	// Tests use made-up Tailscale addresses; the connect check before the

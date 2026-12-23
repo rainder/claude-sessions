@@ -94,6 +94,12 @@ type batchFiler struct {
 	firstSeen map[string]time.Time    // task id -> since when the snapshot has it
 	failed    map[string]batchBackoff // task id -> its failed reads
 	stopped   batchBackoff            // the failures that stopped all reading
+
+	// The filing run (batch_run.go).
+	running  bool
+	hold     batchBackoff         // the runs that filed nothing
+	tried    map[string]time.Time // task id -> its trigger's mtime when a run had it
+	unusable map[string]int       // task id -> answers in a row that could not be used
 }
 
 // batchFetched is a ticket as it was read. Ticket is scrubbed for the ledger.
@@ -263,15 +269,22 @@ func (s *server) batchCandidates(now time.Time) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// The settle time is for tickets that nobody tried yet: the old file of one
-	// that failed must not end it, and need not wait for it.
+	// that failed, or that a run left over, must not end it, and need not wait
+	// for it.
 	var again []string
+	tried := map[string]time.Time{}
 	fresh = slices.DeleteFunc(fresh, func(t batchTrigger) bool {
 		b, failed := f.failed[t.taskID]
-		if failed && !b.waits(now) {
+		at, left := f.tried[t.taskID]
+		if left = left && at.Equal(t.mod); left {
+			tried[t.taskID] = at
+		}
+		if (failed || left) && !b.waits(now) {
 			again = append(again, t.taskID)
 		}
-		return failed
+		return failed || left
 	})
+	f.tried = tried // the others are gone or were touched again
 	ids := append(again, settledTriggers(fresh, time.Duration(cfg.SettleSeconds)*time.Second, now)...)
 	if snapErr == nil && now.Sub(snap.At) <= batchSnapshotFresh {
 		for _, c := range f.waited(snap, now) {

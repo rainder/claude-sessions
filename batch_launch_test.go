@@ -758,7 +758,7 @@ func TestLaunchStoresTicketsFromSnapshot(t *testing.T) {
 	r := newLaunchRig(t)
 	r.snapshot(0, "DR-1 cx:low llp")
 	r.launch("DR-1")
-	want := batchTicket{FiledAt: r.now, ID: "DR-1", TaskID: "xDR-1", Title: "Title of DR-1", Cx: "cx:low", Tags: []string{"cx:low", "llp"}, Priority: "high", FiledBy: "launch", Joined: true}
+	want := batchTicket{FiledAt: r.now, ID: "DR-1", TaskID: "xDR-1", Title: "Title of DR-1", Cx: "cx:low", Tags: []string{"cx:low", "llp"}, Priority: "high", Creator: "Bob B", FiledBy: "launch", Joined: true}
 	if b := r.batch("b1"); !reflect.DeepEqual(b.Tickets, []batchTicket{want}) {
 		t.Errorf("tickets = %+v", b.Tickets)
 	}

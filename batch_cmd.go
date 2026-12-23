@@ -27,6 +27,9 @@ const batchUsage = `usage: claude-sessions batch COMMAND
   move DR-n --to bM|new
   model bN Fable|Opus|Sonnet|none
   stage bN working|review|done [--pr N]
+  trial --out FILE [--limit 20] [--model opus] [--effort medium] [--force]
+      groups the newest unfiled tickets and writes a report. It files nothing,
+      but it reads the tickets from ClickUp and pays for the runs
 exit codes: 0 done, 1 refused or not found, 2 wrong arguments,
   3 could not do its work (ledger unreadable or locked, no tmux name)`
 
@@ -100,6 +103,7 @@ func runBatch(store *batchStore, live func() ([]Session, error), args []string, 
 		"move":     {"to=", c.move},
 		"model":    {"", c.model},
 		"stage":    {"pr=", c.stage},
+		"trial":    {"limit= model= effort= out= force", c.trial},
 	}
 	err := errBatchUsage
 	if len(args) > 0 {
@@ -194,6 +198,16 @@ func batchText(s string) string {
 // batchFileText scrubs one file path.
 func batchFileText(s string) string {
 	return scrubEventField(s, batchFileRe, batchFileMax)
+}
+
+// batchFilePath scrubs one file path of a batch, "" for nothing left. inside:
+// it can be in the repository.
+func batchFilePath(s string) (path string, inside bool) {
+	if s = batchFileText(s); s == "-" {
+		return "", false
+	}
+	path = filepath.Clean(s)
+	return path, !filepath.IsAbs(path) && !strings.HasPrefix(path, "..")
 }
 
 // textOpt is a flag that must hold text.
@@ -614,11 +628,11 @@ func (c *batchCmd) area(pos []string, opts map[string]string) error {
 	}
 	var files []string
 	for _, f := range strings.Split(opts["files"], ",") {
-		if f = batchFileText(f); f == "-" {
+		f, inside := batchFilePath(f)
+		if f == "" {
 			continue
 		}
-		f = filepath.Clean(f)
-		if filepath.IsAbs(f) || strings.HasPrefix(f, "..") {
+		if !inside {
 			return batchUsageErr("--files needs paths inside the repository")
 		}
 		if !slices.Contains(files, f) {

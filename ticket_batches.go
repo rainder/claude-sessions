@@ -52,6 +52,7 @@ type batchTicket struct {
 	Cx       string    `json:"cx"` // "cx:high" ... or ""
 	Tags     []string  `json:"tags"`
 	Priority string    `json:"priority"`
+	Creator  string    `json:"creator"` // "" = not known
 	FiledBy  string    `json:"filedBy"`
 	Reason   string    `json:"reason"`
 	Flag     bool      `json:"flag"`    // the run was unsure
@@ -109,6 +110,7 @@ func (b ticketBatch) clean() ticketBatch {
 func (t batchTicket) clean() batchTicket {
 	t.Title = scrubIfAny(t.Title, clickupTitle)
 	t.Reason = scrubIfAny(t.Reason, batchText)
+	t.Creator = scrubIfAny(t.Creator, clickupTitle)
 	tags := make([]string, 0, len(t.Tags))
 	for _, tag := range t.Tags {
 		if tag = idleSanitize(tag); tag != "-" {
@@ -642,15 +644,17 @@ func parseBatchConfig(data []byte) (batchConfig, error) {
 	if !clarifyModelOK(c.Model) {
 		return batchConfig{}, errors.New("model must be a plain model name")
 	}
-	switch c.Effort {
-	case "low", "medium", "high", "xhigh", "max":
-	default:
+	if !batchEffortOK(c.Effort) {
 		return batchConfig{}, errors.New("effort must be low, medium, high, xhigh or max")
 	}
 	if c.SettleSeconds < 5 || c.SettleSeconds > 600 {
 		return batchConfig{}, errors.New("settleSeconds must be 5..600")
 	}
 	return c, nil
+}
+
+func batchEffortOK(effort string) bool {
+	return slices.Contains([]string{"low", "medium", "high", "xhigh", "max"}, effort)
 }
 
 // loadBatchConfig reads the config file. No file is the defaults, with both
@@ -699,7 +703,7 @@ func (s batchSnapshot) ticket(ticketID, filedBy string, now time.Time) batchTick
 		if !strings.EqualFold(c.CustomID, ticketID) {
 			continue
 		}
-		t.TaskID, t.Title, t.Tags = c.ID, c.Name, c.Tags
+		t.TaskID, t.Title, t.Tags, t.Creator = c.ID, c.Name, c.Tags, c.Creator
 		if p := clickupPriority(c.Priority); p != "none" {
 			t.Priority = p
 		}
@@ -755,20 +759,20 @@ func newBatchEligibility(snap batchSnapshot, policy batchPolicy, now time.Time) 
 
 // allows: the ticket is in the backlog, not parked, not blocked, and not by a
 // paused creator. Without a fresh snapshot, and for a ticket that was filed
-// after it was taken, only the stored tags can tell.
+// after it was taken, only the stored tags and creator can tell.
 func (e batchEligibility) allows(t batchTicket) bool {
-	tags := t.Tags
+	tags, creator := t.Tags, t.Creator
 	if e.backlog != nil {
 		c, ok := e.backlog[t.ID]
 		switch {
 		case ok:
-			tags = c.Tags
+			tags, creator = c.Tags, c.Creator
 		case !t.FiledAt.After(e.at):
 			return false
 		}
-		if ok && slices.ContainsFunc(e.paused, func(p string) bool { return strings.EqualFold(p, c.Creator) }) {
-			return false
-		}
+	}
+	if creator != "" && slices.ContainsFunc(e.paused, func(p string) bool { return strings.EqualFold(p, creator) }) {
+		return false
 	}
 	return !slices.ContainsFunc(tags, func(tag string) bool {
 		return strings.EqualFold(tag, "parked") || strings.EqualFold(tag, "blocked")

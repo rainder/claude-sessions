@@ -71,6 +71,7 @@ type batchDeps struct {
 	moves sessionMoves             // the ids that the loop replaced
 	stuck map[string]fleetLeftover // target -> the message whose Enter did not take
 	filer batchFiler               // batch_filer.go
+	spawn func(run func())         // starts the filing run; nil = a goroutine
 }
 
 func (d *batchDeps) loadConfig() (batchConfig, error) {

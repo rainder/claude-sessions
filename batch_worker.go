@@ -97,16 +97,21 @@ func (s *server) runBatches() {
 // errNoBatchChange ends an Update that has nothing to write.
 var errNoBatchChange = errors.New("no change")
 
-// batchTick is one pass. Only runBatches calls it, one at a time. With routing
-// off it does nothing. Without a started batch or a message it costs one read
-// of the ledger, and a tick that changes nothing writes nothing.
+// batchTick is one pass. Only runBatches calls it, one at a time. Filing has a
+// switch of its own; with routing off the tick does nothing else. Without a
+// started batch or a message it costs one read of the ledger, and a tick that
+// changes nothing writes nothing.
 func (s *server) batchTick() {
 	d := &s.batches
 	cfg, err := d.loadConfig()
 	if err != nil {
 		d.logErr("config cannot be read", err)
 	}
-	if err != nil || !cfg.Routing {
+	if err != nil {
+		return
+	}
+	s.startFiling(cfg)
+	if !cfg.Routing {
 		return
 	}
 	// Read before the session list: see followSessions.
