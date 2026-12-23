@@ -93,6 +93,7 @@ type fleetPanel struct {
 
 type fleetViewState struct {
 	view          fleetStateView
+	usage         *accountUsageLine // the header's weekly usage bar; nil: none
 	loaded        bool
 	err           string      // non-empty: the one line shown instead of the cards
 	all           []fleetItem // every card fleetItems lists; lookups that must see a hidden card use it

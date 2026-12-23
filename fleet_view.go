@@ -13,7 +13,8 @@ import (
 type fleetSection int
 
 const (
-	fleetSecApprove fleetSection = iota // explicit-yes
+	fleetSecInbox   fleetSection = iota // not from a ticket (fleetCardOrigin), either kind
+	fleetSecApprove                     // explicit-yes
 	fleetSecDecide                      // needs-you
 	fleetSecSent                        // latest attempt sent
 )
@@ -26,8 +27,8 @@ type fleetItem struct {
 }
 
 // fleetItems lists the decision cards in state.json order, then stable-sorts
-// them APPROVE, DECIDE, SENT. A card whose latest attempt was sent is SENT.
-// Inside APPROVE and DECIDE, open cards sort by priority (1 first), then
+// them INBOX, APPROVE, DECIDE, SENT. A card whose latest attempt was sent is SENT.
+// Inside the open sections, cards sort by priority (1 first), then
 // oldest firstSeenAt first; a card with no readable firstSeenAt goes after
 // those with one. SENT keeps state.json order. The page sorts the same way.
 func fleetItems(v fleetStateView) []fleetItem {
@@ -37,7 +38,10 @@ func fleetItems(v fleetStateView) []fleetItem {
 			continue
 		}
 		it := fleetItem{Card: c, Section: fleetSecDecide}
-		if c.Kind == "explicit-yes" {
+		switch {
+		case fleetCardOrigin(c) != "":
+			it.Section = fleetSecInbox
+		case c.Kind == "explicit-yes":
 			it.Section = fleetSecApprove
 		}
 		if c.ID != "" {
@@ -82,10 +86,12 @@ func fleetItems(v fleetStateView) []fleetItem {
 	return out
 }
 
-type fleetCardCounts struct{ Approve, Decide, Sent int }
+// fleetCardCounts counts each card once, in its section. InboxApprove is how
+// many of Inbox are approvals (explicit-yes).
+type fleetCardCounts struct{ Inbox, InboxApprove, Approve, Decide, Sent int }
 
-// countFleetCards counts the answerable cards per section. Approve and Decide
-// need an ID and either no entry or an unconfirmed latest attempt.
+// countFleetCards counts the answerable cards per section. The open
+// sections need an ID and either no entry or an unconfirmed latest attempt.
 func countFleetCards(v fleetStateView) fleetCardCounts {
 	var n fleetCardCounts
 	for _, it := range fleetItems(v) {
@@ -100,9 +106,15 @@ func countFleetCards(v fleetStateView) fleetCardCounts {
 		if it.Answer != nil && it.Answer.latest().Status != fleetAttemptUnconfirmed {
 			continue
 		}
-		if it.Section == fleetSecApprove {
+		switch it.Section {
+		case fleetSecInbox:
+			n.Inbox++
+			if it.Card.Kind == "explicit-yes" {
+				n.InboxApprove++
+			}
+		case fleetSecApprove:
 			n.Approve++
-		} else {
+		default:
 			n.Decide++
 		}
 	}

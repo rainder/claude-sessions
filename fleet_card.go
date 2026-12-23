@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 )
@@ -35,6 +36,11 @@ type fleetCardView struct {
 	// deduplicated and in fleetEnvOrder; nil when none is set. Not in the
 	// card hash.
 	Envs []string
+
+	// Source is where the card came from (`source`), one of fleetSources; ""
+	// when unset or unknown. It picks the list only (fleetCardOrigin), never
+	// how the card is answered. Not in the card hash.
+	Source string
 
 	// rawTmux, rawSession and rawTicket are tmux, session and ticket as
 	// decoded, before the TUI sanitizes the drawn fields. The Fleet view's
@@ -69,6 +75,7 @@ func (c *fleetCardView) UnmarshalJSON(b []byte) error {
 	}
 	c.Waiting = fleetDecodeWaiting(m["waiting"])
 	c.Envs = fleetDecodeEnvs(m["envs"])
+	c.Source = fleetDecodeSource(m["source"])
 	c.rawTmux, c.rawSession, c.rawTicket = fleetPushStr(m["tmux"]), c.Session, c.Ticket
 	if list, ok := m["options"].([]any); ok {
 		for _, o := range list {
@@ -85,6 +92,40 @@ func (c *fleetCardView) UnmarshalJSON(b []byte) error {
 		}
 	}
 	return nil
+}
+
+// fleetSourceTicket is the source of a card from the ClickUp flow.
+const fleetSourceTicket = "ticket"
+
+// fleetSources are the values a card's `source` may have; fleet-state.py
+// refuses any other.
+var fleetSources = []string{fleetSourceTicket, "slack", "dm", "email", "reminder", "session"}
+
+// fleetNoTicketTag is the tag of an INBOX card whose source FLEET did not set.
+const fleetNoTicketTag = "no ticket"
+
+func fleetDecodeSource(v any) string {
+	if s, ok := v.(string); ok && slices.Contains(fleetSources, s) {
+		return s
+	}
+	return ""
+}
+
+// fleetCardOrigin is "" for a card from the ticket flow, else the tag its
+// INBOX row shows, always a fixed string. A set source decides, whatever the
+// title names. Without one, a card with no ticket field and no ticket id in
+// its title did not come from a ticket; the summary does not count, since it
+// often names related tickets. The page's cardOrigin is the same rule.
+func fleetCardOrigin(c fleetCardView) string {
+	switch {
+	case c.Source == fleetSourceTicket:
+		return ""
+	case c.Source != "":
+		return c.Source
+	case strings.TrimSpace(c.Ticket) != "" || fleetTitleTicketRe.MatchString(c.Title):
+		return ""
+	}
+	return fleetNoTicketTag
 }
 
 // fleetWaiting is a card's `waiting` object: who FLEET waits on, since when,

@@ -20,8 +20,8 @@ import (
 
 const fleetRawHelp = "raw card text · drag selects, Cmd+C copies · ↑↓ PgUp/PgDn scroll · any other key: back"
 
-// fleetRawLines is the card's text for the raw screen: title, ticket and
-// priority, the environments it affects, the summary unchanged, what it waits on (times in now's
+// fleetRawLines is the card's text for the raw screen: title, where it
+// came from when not a ticket, ticket and priority, the environments it affects, the summary unchanged, what it waits on (times in now's
 // location), and the options. The
 // strings are the view's sanitized copies (fleetDisplayText), so no escape
 // reaches the terminal.
@@ -32,6 +32,9 @@ func fleetRawLines(it fleetItem, now time.Time) []string {
 		out = append(out, c.Title)
 	}
 	var meta []string
+	if o := fleetCardOrigin(c); o != "" {
+		meta = append(meta, o)
+	}
 	if c.Ticket != "" {
 		meta = append(meta, c.Ticket)
 	}

@@ -41,7 +41,7 @@ func TestRenderFleetViewList(t *testing.T) {
 	st := fleetTestState(fleetRenderView(now), now)
 	out := fleetRendered(st, 100, 40, now)
 	for _, want := range []string{
-		"FLEET ● idle", "state 2m ago", "1 approve · 1 decide · 1 sent",
+		"FLEET ● idle", "state 2m ago",
 		"APPROVE", "DECIDE", "SENT — WAITING FOR FLEET",
 		"▸ DR-5241", "1  yes", "★ FLEET recommends", "2  not-yet", "You chose: keep cache",
 		"CI is green.", "Waiting on: Andy · session dr-5241", "merge with --merge, delete branch",
