@@ -40,7 +40,7 @@
 | `batch_worker.go` | Server loop: session refresh, message delivery |
 | `batch_filer.go` | Trigger files, wait, one read, the run, recording |
 | `batch_cmd.go` | `claude-sessions batch ...` |
-| `commands.go`, `server.go`, `main.go`, `session.go`, `clickup_events.go`, `fleet_work.go` | Hook-ups |
+| `actions.go`, `commands.go`, `server.go`, `main.go`, `session.go`, `clickup_events.go`, `fleet_work.go` | Hook-ups |
 
 ---
 
@@ -177,7 +177,7 @@ func loadBatchSnapshot() (batchSnapshot, error)
 
 ### Task 3: The launch check
 
-**Files:** Create `batch_launch.go`, `batch_launch_test.go`. Modify `commands.go` (`newArgs`, `parseNewArgs`, `cmdNewLocal`, `cmdNewRemote`), `server.go` (`actionResult`, `newSession` body, `spawnSession`).
+**Files:** Create `batch_launch.go`, `batch_launch_test.go`. Modify `actions.go` (`actNew`, `actNewRemote`), `commands.go` (`newArgs`, `parseNewArgs`, `cmdNewLocal`, `cmdNewRemote`), `server.go` (`actionResult`, `newSession` body, `spawnSession`).
 
 **Interfaces**
 - Consumes: Task 1; `MakeTmuxName`, `SpawnNewWithSuffix`, `launchFromCmd`, `findCommandPreset`, `ResumeSession`, `ResumeGrokSession`.
@@ -250,7 +250,7 @@ func raiseModel(req batchLaunchRequest, want string, presets []CommandPreset) ba
   - `TestCmdNewNoticeOnStderr`: stdout is exactly the tmux name and a newline.
 - [ ] **Step 2: Run** `go test -run 'TestPickup|TestDecide|TestTwoLaunches|TestStartLeaves|TestRaise|TestFailedSpawn|TestNewSessionJoin|TestCmdNewNotice' ./...` — expect FAIL.
 - [ ] **Step 3: Implement.** Both paths call `decideLaunch`, act, then `finishLaunch`. Compute the tmux name with `MakeTmuxName` before the claim and store it in the claim, so a second launch can name it. Do not hold the lock while tmux runs.
-  The interactive screen (`actions.go:379`) uses the same check for a prompt it sends, and shows `Notice`, or the `refuse` error, in its status line. A launch there without a prompt is not a pickup and stays as today.
+  The interactive screen (`actions.go:379`) uses the same check for a prompt it sends, and shows `Notice`, or the `refuse` error, on the line where it prints `ok → <name>` today. A launch there without a prompt is not a pickup and stays as today.
 - [ ] **Step 4: Run** the tests, then `go test ./...` — expect PASS.
 - [ ] **Step 5: Commit** `feat(batches): start, join or resume a batch at launch`.
 
