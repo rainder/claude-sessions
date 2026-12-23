@@ -3,6 +3,7 @@
 # Common flows:
 #   make             # build per-arch binaries into ./bin
 #   make install     # copy the current-host arch's binary to ~/.local/bin
+#   make update      # git pull; install only when it brought new commits
 #   make deploy-linux-amd64 HOST=user@server   # scp the linux/amd64 binary
 #   make deploy-linux-arm64 HOST=user@pi       # scp the linux/arm64 binary
 #
@@ -25,7 +26,7 @@ REMOTE_INSTALL_DIR ?= .local/bin
 #   make deploy-linux-amd64 HOST=user@server
 HOST ?=
 
-.PHONY: all build install deploy-linux-amd64 deploy-linux-arm64 clean run
+.PHONY: all build install update deploy-linux-amd64 deploy-linux-arm64 clean run
 
 all: build
 
@@ -47,6 +48,16 @@ install: build
 	  rm -f $(INSTALL_DIR)/$(BIN); \
 	  cp $(BIN_DIR)/$(BIN)-$$os-$$arch $(INSTALL_DIR)/$(BIN); \
 	  echo "installed → $(INSTALL_DIR)/$(BIN)  ($$os/$$arch)"
+
+# Fast-forward only. The sub-make re-reads the Makefile the pull brought in.
+update:
+	@old=$$(git rev-parse HEAD) || exit 1; \
+	  git pull --ff-only || exit 1; \
+	  if [ "$$old" = "$$(git rev-parse HEAD)" ]; then \
+	    echo "no changes, install skipped"; \
+	  else \
+	    $(MAKE) install; \
+	  fi
 
 deploy-linux-amd64: build
 	@if [ -z "$(HOST)" ]; then echo "error: set HOST=user@host (or just host)"; exit 1; fi
