@@ -287,10 +287,12 @@ func TestFleetSayLeftoverNeverEntersOtherText(t *testing.T) {
 		box   string
 		after time.Duration
 	}{
-		"foreign text":  {"half typed by Andy", time.Minute},
-		"short piece":   {"DR-5659.", time.Minute}, // ours, but too short to tell
-		"pasted":        {"[Pasted text #1 +2 lines]", time.Minute},
-		"after the TTL": {longSay, 31 * time.Minute},
+		"foreign text":    {"half typed by Andy", time.Minute},
+		"cut by a person": {"Andy decides: merge DR-5658 after the tests pass", time.Minute},
+		"long tail":       {"after the tests pass, then start DR-5659.", time.Minute},
+		"short piece":     {"DR-5659.", time.Minute}, // ours, but too short to tell
+		"pasted":          {"[Pasted text #1 +2 lines]", time.Minute},
+		"after the TTL":   {longSay, 31 * time.Minute},
 	} {
 		rig, p := newPaneRig(t, []Session{fleetRow()})
 		sayCards(t, rig, dr1Card)
@@ -302,6 +304,58 @@ func TestFleetSayLeftoverNeverEntersOtherText(t *testing.T) {
 		rig.now = rig.now.Add(tc.after)
 		if _, res := rig.post(t, cardHi, nil); res.Code != "input_busy" || p.enters != 0 || len(p.typed) != 1 {
 			t.Fatalf("%s: %+v enters %d typed %q", name, res, p.enters, p.typed)
+		}
+	}
+}
+
+// The box may show only a piece of the text, or wrap it: recovery needs what it
+// showed when the send failed, line breaks aside.
+func TestFleetSayLeftoverNeedsTheSameBox(t *testing.T) {
+	piece := "merge DR-5658 after the tests pass, then start DR-5659."
+	for name, tc := range map[string]struct {
+		now    string
+		enters int
+	}{
+		"same piece":    {piece, 1},
+		"other wrap":    {strings.Replace(piece, " ", "\u00a0 ", 1), 1},
+		"shorter piece": {"after the tests pass, then start DR-5659.", 0},
+		"whole text":    {longSay, 0},
+	} {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		sayCards(t, rig, dr1Card)
+		p.stuck = true
+		rig.s.fleet.typeText = func(_, text string) error { p.typed, p.box = append(p.typed, text), piece; return nil }
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		p.install(rig)
+		p.stuck, p.enters, p.box = true, 0, tc.now
+		rig.now = rig.now.Add(time.Minute)
+		if _, res := rig.post(t, cardHi, nil); res.Code != "input_busy" || p.enters != tc.enters {
+			t.Errorf("%s: %+v enters %d, want %d", name, res, p.enters, tc.enters)
+		}
+	}
+}
+
+// The send failed because the box did not hold the text: whatever is in it now
+// was not seen then.
+func TestFleetSayLeftoverNotSeenIsNotSubmitted(t *testing.T) {
+	for name, box := range map[string]string{"empty": "", "someone typed": "Andy decides: hold everything for now"} {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		sayCards(t, rig, dr1Card)
+		rig.s.fleet.typeText = func(_, text string) error { p.typed, p.box = append(p.typed, text), box; return nil }
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		p.install(rig)
+		for _, now := range []string{longSay, box} {
+			if p.box = now; now == "" {
+				continue
+			}
+			rig.now = rig.now.Add(time.Minute)
+			if _, res := rig.post(t, cardHi, nil); res.Code != "input_busy" || p.enters != 0 {
+				t.Errorf("%s, now %q: %+v enters %d", name, now, res, p.enters)
+			}
 		}
 	}
 }
