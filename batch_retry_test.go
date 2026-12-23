@@ -26,17 +26,30 @@ func (r *runRig) addMany(n int) {
 func (r *runRig) simulate(d time.Duration) (sizes []int) {
 	r.t.Helper()
 	from := len(r.inputs)
-	step := time.Minute
-	for start := r.now; r.now.Sub(start) < d; r.now = r.now.Add(step) {
-		r.say.s.batchTick()
-		if r.now.Sub(start) >= 30*time.Minute {
-			step = 5 * time.Minute
-		}
-	}
+	r.simulateUntil(d, func() bool { return false })
 	for _, input := range r.inputs[from:] {
 		sizes = append(sizes, len(asked(input)))
 	}
 	return sizes
+}
+
+// simulateUntil stops when done, and returns how long it took. A tick that would
+// only wait after a failed run is left out: it does nothing, and costs time.
+func (r *runRig) simulateUntil(d time.Duration, done func() bool) time.Duration {
+	r.t.Helper()
+	step, start := time.Minute, r.now
+	for ; r.now.Sub(start) < d; r.now = r.now.Add(step) {
+		if !r.say.s.batches.filer.retry.waits(r.now) {
+			r.say.s.batchTick()
+			if done() {
+				break
+			}
+		}
+		if r.now.Sub(start) >= 30*time.Minute {
+			step = 5 * time.Minute
+		}
+	}
+	return r.now.Sub(start)
 }
 
 // filedTickets returns the filed tickets by id.
@@ -81,10 +94,9 @@ func TestFilingPoisonTicket(t *testing.T) {
 		fail  func(string) (string, float64, error)
 		sizes []int
 	}{
-		{"first, timeout", 1, timedOut, []int{10, 5, 2, 1, 1, 10, 10, 8, 1, 1}},
-		// The most failed runs that one ticket can cost: 12.
-		{"ninth, timeout", 9, timedOut, []int{10, 5, 10, 5, 2, 10, 5, 2, 1, 10, 5, 2, 1, 1, 10, 10, 1, 1}},
-		{"last, bad answer", 30, badAnswer, []int{10, 10, 10, 5, 5, 2, 3, 1, 2, 1, 1, 1, 1}},
+		{"first, timeout", 1, timedOut, []int{10, 5, 2, 1, 1, 1, 1, 10, 10, 6, 1, 1, 1}},
+		{"ninth, timeout", 9, timedOut, []int{10, 5, 5, 2, 2, 1, 1, 1, 1, 1, 10, 8, 1, 1, 1}},
+		{"last, bad answer", 30, badAnswer, []int{10, 10, 10, 5, 5, 2, 2, 1, 1, 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRunRig(t)
@@ -114,7 +126,7 @@ func TestFilingTimeoutNeedsProof(t *testing.T) {
 	r := newRunRig(t)
 	r.add("a1", "DR-1")
 	r.answer = poison("DR-1", timedOut)
-	if got := r.simulate(48 * time.Hour); len(got) != 24 {
+	if got := r.simulate(48 * time.Hour); len(got) != 10 {
 		t.Errorf("%d runs in two days", len(got))
 	}
 	r.wantBatches(0)
@@ -327,4 +339,231 @@ func TestFilingSwitchedOffDuringTheRun(t *testing.T) {
 	r.tick()
 	r.want("b1", batchWaiting, "DR-1")
 	r.wantOutbox()
+}
+
+// Two bad tickets anywhere among 30 do not keep the others from being filed. The
+// pairs are every 18th of all 435, to save time; all of them passed once.
+func TestFilingTwoPoisonTickets(t *testing.T) {
+	n := 0
+	var late []string
+	for i := 1; i <= 30; i++ {
+		for j := i + 1; j <= 30; j++ {
+			if n++; n%18 != 0 {
+				continue
+			}
+			a, b := fmt.Sprintf("DR-%d", i), fmt.Sprintf("DR-%d", j)
+			t.Run(a+" "+b, func(t *testing.T) {
+				r := newRunRig(t)
+				r.addMany(30)
+				r.answer = poison(a, timedOut)
+				one := r.answer
+				r.answer = func(input string) (string, float64, error) {
+					if slices.Contains(asked(input), b) {
+						return timedOut(input)
+					}
+					return one(input)
+				}
+				others := func() int {
+					f := r.filedTickets()
+					delete(f, a)
+					delete(f, b)
+					return len(f)
+				}
+				if r.simulateUntil(6*time.Hour, func() bool { return others() == 28 }); others() != 28 {
+					late = append(late, fmt.Sprintf("%s %s: %d", a, b, others()))
+				}
+			})
+		}
+	}
+	if len(late) > 0 {
+		t.Errorf("%d of %d pairs leave others unfiled: %q", len(late), n/18, late)
+	}
+}
+
+func TestFilingLargeGroupsTimeOut(t *testing.T) {
+	r := newRunRig(t)
+	r.addMany(99)
+	r.answer = func(input string) (string, float64, error) {
+		if len(asked(input)) > 5 {
+			return timedOut(input)
+		}
+		return goodAnswer(input)
+	}
+	took := r.simulateUntil(24*time.Hour, func() bool { return len(r.filedTickets()) == 99 })
+	if n := len(r.filedTickets()); n != 99 || took > 4*time.Hour {
+		t.Errorf("%d tickets filed after %v", n, took)
+	}
+}
+
+// Wherever the bad ticket is, a new ticket four hours later does not wait.
+func TestFilingNewTicketAfterPoison(t *testing.T) {
+	for name, fail := range map[string]func(string) (string, float64, error){"timeout": timedOut, "bad answer": badAnswer} {
+		for at := 1; at <= 30; at++ {
+			t.Run(fmt.Sprintf("%s %d", name, at), func(t *testing.T) {
+				r := newRunRig(t)
+				r.addMany(30)
+				id := fmt.Sprintf("DR-%d", at)
+				r.answer = poison(id, fail)
+				start := r.now
+				r.simulateUntil(4*time.Hour, func() bool { return len(r.filedTickets()) == 30 })
+				r.now = start.Add(4 * time.Hour) // nothing is left to do until then
+				for k, f := range r.filedTickets() {
+					if f.Flag != (k == id) {
+						t.Errorf("ticket %+v", f)
+					}
+				}
+				if n := len(r.filedTickets()); n < 29 {
+					t.Errorf("%d tickets filed", n)
+				}
+				r.add("new", "DR-99")
+				isFiled := func() bool { _, ok := r.filedTickets()["DR-99"]; return ok }
+				if r.simulateUntil(time.Hour, isFiled); !isFiled() {
+					t.Error("the new ticket is not filed after an hour")
+				}
+			})
+		}
+	}
+}
+
+// A usage limit and a missing login say nothing about the tickets, and cost
+// nothing: filing goes on soon after they end.
+func TestFilingGoesOnAfterALimit(t *testing.T) {
+	for name, result := range map[string]string{
+		"429":      `{"type":"result","is_error":true,"result":"limit","api_error_status":429,"total_cost_usd":0}`,
+		"no login": `{"type":"result","is_error":true,"result":"Not logged in · Please run /login","total_cost_usd":0}`,
+		"no cost":  `{"type":"result","is_error":true,"result":"x","api_error_status":429}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRunRig(t)
+			r.addMany(30)
+			fakeClaude(t, "cat >/dev/null; echo '"+result+"'; exit 1")
+			r.answer = func(input string) (string, float64, error) {
+				return runBatchClaude(context.Background(), "opus", "low", input)
+			}
+			sizes := r.simulate(3 * time.Hour)
+			if len(sizes) < 13 || slices.Min(sizes) != 10 {
+				t.Errorf("runs %v", sizes)
+			}
+			r.answer = goodAnswer
+			r.simulate(30 * time.Minute)
+			r.wantBatches(30)
+		})
+	}
+}
+
+// A failure that is known to be free splits the group, but does not use up the
+// runs of the day.
+func TestFilingFreeFailuresDoNotPause(t *testing.T) {
+	r := newRunRig(t)
+	r.addMany(30)
+	r.answer = func(string) (string, float64, error) { return "", 0, errBatchRefused }
+	sizes := r.simulate(12 * time.Hour)
+	if len(sizes) < 40 || !slices.Equal(sizes[:4], []int{10, 5, 2, 1}) || strings.Contains(r.log(), "paused") {
+		t.Errorf("%d runs %v", len(sizes), sizes)
+	}
+}
+
+// Nothing can prove that the last ticket is a bad one. It rests, and nobody
+// waits for it.
+func TestFilingLastTicketTimesOut(t *testing.T) {
+	r := newRunRig(t)
+	r.add("a1", "DR-1")
+	r.answer = poison("DR-1", timedOut)
+	if got := r.simulate(6 * time.Hour); len(got) != 3 {
+		t.Errorf("%d runs in 6 h", len(got))
+	}
+	r.wantCandidates()
+	r.backlog(0, brainTicket("a1", "DR-1"))
+	r.wantCandidates()
+	r.trigger("a1", time.Minute) // touched again
+	r.wantCandidates()
+	r.add("b2", "DR-2")
+	r.trigger("b2", time.Second)
+	r.wantCandidates() // its own settle time
+	r.trigger("b2", time.Minute)
+	r.wantCandidates("b2")
+	r.backlog(0, brainTicket("a1", "DR-1"), brainTicket("b2", "DR-2"))
+	r.simulate(time.Minute) // the first run is for the new one
+	if f := r.filedTickets(); len(f) != 1 || f["DR-2"].ID == "" {
+		t.Fatalf("filed %+v", f)
+	}
+	r.simulate(time.Hour) // proven now: three more
+	if f := r.filedTickets(); !f["DR-1"].Flag {
+		t.Errorf("filed %+v", f)
+	}
+}
+
+func TestFilingLastTicketRestsSixHours(t *testing.T) {
+	r := newRunRig(t)
+	r.add("a1", "DR-1")
+	r.answer = timedOut
+	start := r.now
+	var at []time.Duration
+	prev := r.answer
+	r.answer = func(in string) (string, float64, error) { at = append(at, r.now.Sub(start)); return prev(in) }
+	r.simulate(19 * time.Hour)
+	want := []time.Duration{0, time.Minute, 6 * time.Minute}
+	for range 3 {
+		want = append(want, want[len(want)-1]+6*time.Hour)
+	}
+	if len(at) != len(want) {
+		t.Fatalf("runs at %v", at)
+	}
+	for i := range at {
+		if at[i] < want[i] || at[i] > want[i]+15*time.Minute {
+			t.Errorf("runs at %v, want about %v", at, want)
+		}
+	}
+}
+
+// Failures during an outage are not held against the ticket afterwards.
+func TestFilingOutageDoesNotCountAgainstATicket(t *testing.T) {
+	r := newRunRig(t)
+	r.add("a1", "DR-1")
+	r.answer = poison("DR-1", timedOut)
+	r.simulate(5 * time.Minute)
+	r.wantRuns(2)
+	r.add("b2", "DR-2")
+	r.simulateUntil(3*time.Hour, func() bool { return len(r.filedTickets()) == 2 })
+	if f := r.filedTickets(); len(f) != 2 || !f["DR-1"].Flag {
+		t.Errorf("filed %+v", f)
+	}
+	r.wantRuns(6) // two, the other ticket, and three that count
+}
+
+func TestFilingForgetsAFailedTicket(t *testing.T) {
+	for name, c := range map[string]struct {
+		change func(r *runRig)
+		kept   bool
+	}{
+		"nothing": {func(r *runRig) {}, true},
+		"open batch": {func(r *runRig) {
+			r.seed(ticketBatch{Stage: batchWorking, Tickets: []batchTicket{{ID: "DR-1", TaskID: "a1"}}})
+		}, false},
+		"left":        {func(r *runRig) { r.backlog(0); r.untrigger("a1") }, false},
+		"has trigger": {func(r *runRig) { r.backlog(0) }, true},
+		"in backlog":  {func(r *runRig) { r.backlog(0, brainTicket("a1", "DR-1")); r.untrigger("a1") }, true},
+		"old poll":    {func(r *runRig) { r.backlog(batchSnapshotFresh + time.Minute); r.untrigger("a1") }, true},
+		"bad poll":    {func(r *runRig) { batchTestWrite(r.t, batchSnapshotPath(), "{oops"); r.untrigger("a1") }, true},
+		"no poll":     {func(r *runRig) { r.untrigger("a1") }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRunRig(t)
+			r.add("a1", "DR-1")
+			r.answer = timedOut
+			r.tick()
+			c.change(r)
+			r.say.s.batchCandidates(r.now)
+			if _, kept := r.say.s.batches.filer.retry.alone["a1"]; kept != c.kept {
+				t.Errorf("kept %v", kept)
+			}
+		})
+	}
+}
+
+func (r *runRig) untrigger(id string) {
+	r.t.Helper()
+	if err := os.Remove(r.triggerPath(id)); err != nil {
+		r.t.Fatal(err)
+	}
 }

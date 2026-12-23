@@ -82,6 +82,7 @@ var (
 	// errBatchRefused: the CLI says that the call failed, such as a usage limit.
 	errBatchRefused = errors.New("error result")
 	errBatchLogin   = errors.New("no login")
+	errBatchLimit   = errors.New("usage limit")
 	errBatchStopped = errors.New("stopped") // the caller ended it
 	errBatchPanic   = errors.New("panic")
 
@@ -138,6 +139,8 @@ func runBatchClaude(ctx context.Context, model, effort, input string) (string, f
 	switch {
 	case parsed && result.IsError && noLogin:
 		return "", result.Cost, errBatchLogin
+	case parsed && result.IsError && result.Status == 429:
+		return "", result.Cost, errBatchLimit
 	case !parsed:
 		if err == nil {
 			err = errClickupBadOutput
@@ -153,7 +156,7 @@ func runBatchClaude(ctx context.Context, model, effort, input string) (string, f
 
 // batchRunCode is the log code of a failed run.
 func batchRunCode(err error) string {
-	for _, fixed := range []error{errBatchAnswer, errBatchRefused, errBatchLogin, errBatchStopped, errBatchPanic} {
+	for _, fixed := range []error{errBatchAnswer, errBatchRefused, errBatchLogin, errBatchLimit, errBatchStopped, errBatchPanic} {
 		if errors.Is(err, fixed) {
 			return fixed.Error()
 		}
@@ -464,7 +467,7 @@ func (s *server) startFiling(cfg batchConfig) {
 		defer func() {
 			if recover() != nil {
 				d.logOnce("filing panic", "filing run panicked")
-				d.runFailed(batchNotStarted, nil) // outside the run itself
+				d.runFailed(batchNotStarted, 0, nil) // outside the run itself
 			}
 		}()
 		s.fileTickets(cfg, ids)
@@ -526,7 +529,7 @@ func (s *server) fileTickets(cfg batchConfig, ids []string) {
 	cost := fmt.Sprintf("tickets=%d seconds=%.0f cost=%s", len(tickets), spent.took.Seconds(), batchCostText(spent.cost))
 	if err != nil {
 		d.logf("filing run failed: %s %s", batchRunCode(err), cost)
-		if !d.runFailed(batchFailureOf(err), tickets) {
+		if !d.runFailed(batchFailureOf(err), spent.cost, tickets) {
 			return
 		}
 		ps = []batchPlacement{{ID: tickets[0].Ticket.CustomID, Reason: batchNoAnswer, Unsure: true}}
@@ -544,7 +547,7 @@ func (s *server) fileTickets(cfg batchConfig, ids []string) {
 		}
 	case werr != nil:
 		d.logf("filing run failed: ledger write %s", cost)
-		d.runFailed(batchNotWritten, tickets)
+		d.runFailed(batchNotWritten, spent.cost, tickets)
 	default:
 		d.logf("filing filed=%d %s", filed, cost)
 		d.runGood(tickets)

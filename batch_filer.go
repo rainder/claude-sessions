@@ -227,9 +227,9 @@ func (s *server) batchCandidates(now time.Time) []string {
 		return nil
 	}
 	// Before the ledger: a file touched after this list was made is kept.
-	triggers, err := batchTriggers()
-	if err != nil {
-		d.logErr("trigger files cannot be listed", err)
+	triggers, triggerErr := batchTriggers()
+	if triggerErr != nil {
+		d.logErr("trigger files cannot be listed", triggerErr)
 	}
 	l, ok := d.loadLedger()
 	if !ok {
@@ -267,6 +267,11 @@ func (s *server) batchCandidates(now time.Time) []string {
 	f := &d.filer
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	freshSnap := snapErr == nil && now.Sub(snap.At) <= batchSnapshotFresh
+	f.retry.prune(func(id string) bool {
+		return open[id] || freshSnap && triggerErr == nil && !hasTrigger[id] &&
+			!slices.ContainsFunc(snap.Tickets, func(c clickupTicket) bool { return c.ID == id })
+	})
 	// The settle time is for tickets that nobody tried yet: the old file of one
 	// that failed, or that a run left over, must not end it, and need not wait
 	// for it.
@@ -278,6 +283,9 @@ func (s *server) batchCandidates(now time.Time) []string {
 		if left = left && at.Equal(t.mod); left {
 			tried[t.taskID] = at
 		}
+		if f.retry.alone[t.taskID].rests(now) {
+			return true
+		}
 		if (failed || left) && !b.waits(now) {
 			again = append(again, t.taskID)
 		}
@@ -285,10 +293,10 @@ func (s *server) batchCandidates(now time.Time) []string {
 	})
 	f.tried = tried // the others are gone or were touched again
 	ids := append(again, settledTriggers(fresh, time.Duration(cfg.SettleSeconds)*time.Second, now)...)
-	if snapErr == nil && now.Sub(snap.At) <= batchSnapshotFresh {
+	if freshSnap {
 		for _, c := range f.waited(snap, now) {
 			end, wasDone := closed[c.ID]
-			if open[c.ID] || wasDone && !snap.At.After(end) || hasTrigger[c.ID] || f.failed[c.ID].waits(now) {
+			if open[c.ID] || wasDone && !snap.At.After(end) || hasTrigger[c.ID] || f.failed[c.ID].waits(now) || f.retry.alone[c.ID].rests(now) {
 				continue
 			}
 			if fileFromBacklog(c, snap, policy) {

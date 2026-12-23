@@ -473,7 +473,7 @@ One session, one worktree and one PR for tickets that belong together. Design:
   A message holds ids and stages only, no title, area or reason: a ticket's
   text can steer those, and a session reads a message as input.
 - **Each filing run costs money.** A failure holds filing for 1, 5, then 15
-  minutes and halves the group; 12 failures in 24 h pause it. The answer is
+  minutes and halves the group; 12 paid failures in 24 h pause it. The answer is
   untrusted: it is checked, scrubbed and stored, never used as a path or a
   command.
 
