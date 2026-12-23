@@ -1,6 +1,6 @@
 # Ticket batches: related tickets in one session and one PR
 
-Status: draft, waits for Andy's approval.
+Status: approved by Andy, 2026-12-23.
 Marks: **[Andy]** = Andy decided it. **[proposed]** = the author's call, open to correction.
 
 ## Why
