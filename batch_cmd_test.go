@@ -367,8 +367,67 @@ func TestBatchBeginWithoutSnapshot(t *testing.T) {
 	}
 }
 
+// batchConfigFile gives the test a config file with this text, "" = none.
+func batchConfigFile(t *testing.T, text string) {
+	t.Helper()
+	swapBatchPath(t, &batchConfigPath, filepath.Join(t.TempDir(), "config.json"))
+	if text != "" {
+		batchTestWrite(t, batchConfigPath(), text)
+	}
+}
+
+// Off means off: a session that registers itself reads and writes nothing.
+func TestBatchBeginSwitchedOff(t *testing.T) {
+	old := batchCurrentTmux
+	batchCurrentTmux = func() string { t.Error("asked tmux"); return "mine" }
+	t.Cleanup(func() { batchCurrentTmux = old })
+	for text, want := range map[string]string{
+		"":                 "batch: switched off: routing is off, no ticket was registered\n",
+		`{"filing":true}`:  "batch: switched off: routing is off, no ticket was registered\n",
+		`{torn`:            "batch: switched off: batch config: not valid JSON\n",
+		`{"owner":"DR-9"}`: "batch: switched off: batch config: unknown key: owner\n",
+	} {
+		for _, ledger := range []string{"", "{torn"} {
+			r := newBatchRig(t)
+			batchConfigFile(t, text)
+			if ledger != "" {
+				batchTestWrite(t, r.store.path, ledger)
+			}
+			batchTestWrite(t, batchSnapshotPath(), "{torn") // would print a line
+			listed := false
+			var out, errOut bytes.Buffer
+			code := runBatch(r.store, func() ([]Session, error) { listed = true; return nil, nil }, []string{"begin", "DR-1", "DR-2"}, &out, &errOut)
+			if code != 3 || out.Len() > 0 || errOut.String() != want || listed {
+				t.Errorf("config %q = %d, stdout %q, stderr %q, listed %v", text, code, out.String(), errOut.String(), listed)
+			}
+			if data, _ := os.ReadFile(r.store.path); string(data) != ledger {
+				t.Errorf("ledger %q, want %q", data, ledger)
+			}
+			if _, err := os.Stat(r.store.path + ".lock"); err == nil {
+				t.Error("a lock file was made")
+			}
+			r.wantUsage("begin")
+			r.wantUsage("begin", "XX-1")
+			r.wantUsage("begin", "DR-1", "--nope")
+		}
+		// How the live sessions are registered before the switch-on.
+		r := newBatchRig(t)
+		batchConfigFile(t, text)
+		r.ok("begin", "DR-1", "--tmux", "a")
+		r.want("b1", batchWorking, "DR-1+")
+	}
+}
+
+func (r *batchRig) wantUsage(args ...string) {
+	r.t.Helper()
+	if code, _, errOut := r.run(args...); code != 2 || !strings.Contains(errOut, "usage") {
+		r.t.Errorf("batch %q = %d: %s", args, code, errOut)
+	}
+}
+
 func TestBatchBeginUsesCurrentTmux(t *testing.T) {
 	r := newBatchRig(t)
+	batchConfigFile(t, `{"routing":true}`)
 	old := batchCurrentTmux
 	batchCurrentTmux = func() string { return "mine" }
 	t.Cleanup(func() { batchCurrentTmux = old })
@@ -454,8 +513,8 @@ func TestBatchBeginHeldByAnotherSession(t *testing.T) {
 	// No session list: who holds a started batch is not known, so it is not
 	// taken over. All else goes on, and says that it did not check.
 	r.liveErr = errors.New("no process table")
-	r.refused(3, "b1 (working), recorded to the session a", "begin", "DR-1", "--tmux", "c")
-	r.refused(3, "b2 (review), recorded to the session b", "begin", "DR-3", "DR-2", "--tmux", "c")
+	r.refused(1, "b1 (working), recorded to the session a: try again", "begin", "DR-1", "--tmux", "c")
+	r.refused(1, "b2 (review), recorded to the session b: try again", "begin", "DR-3", "DR-2", "--tmux", "c")
 	for _, args := range [][]string{
 		{"begin", "DR-3", "--tmux", "c"},         // waiting
 		{"begin", "DR-9", "--tmux", "d"},         // in no batch
@@ -812,13 +871,14 @@ func TestBatchBeginFreshClaimWithoutSessionList(t *testing.T) {
 	r.liveErr = errors.New("no process table")
 	r.refused(1, "held by the live session a", "begin", "DR-1", "--tmux", "b")
 	r.now = r.now.Add(3 * time.Minute)
-	r.refused(3, "session list", "begin", "DR-1", "--tmux", "b")
+	r.refused(1, "session list", "begin", "DR-1", "--tmux", "b")
 	r.liveErr = nil
 	r.ok("begin", "DR-1", "--tmux", "b")
 }
 
 func TestBatchBeginNeedsTmuxName(t *testing.T) {
 	r := newBatchRig(t)
+	batchConfigFile(t, `{"routing":true}`)
 	r.refused(3, "--tmux", "begin", "DR-1")
 	// A live session outside tmux is somebody else, never the caller.
 	r.seed(ticketBatch{Stage: batchWorking, SessionID: "s1", Tickets: []batchTicket{joined("DR-1")}})

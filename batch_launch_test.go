@@ -224,7 +224,7 @@ func TestDecideLaunch(t *testing.T) {
 			r.seed(b)
 		}, prompt: "DR-1", alone: true, action: "refuse", notice: "DR-1 is in review in PR 5", after: []string{"b1 review DR-1+"}},
 		"conversation gone": {setup: func(r *launchRig) { r.seed(started(r, batchWorking, "gone", joined("DR-1"), joined("DR-2"))) },
-			prompt: "DR-2", action: "start", notice: "started 2 tickets", send: "/pickup-next-ticket DR-1 DR-2", after: []string{"b1 starting DR-1+ DR-2+"}},
+			prompt: "DR-2", action: "start", notice: "started 2 tickets", send: "/pickup-next-ticket DR-2 DR-1", after: []string{"b1 starting DR-1+ DR-2+"}},
 		"conversation gone, in review": {setup: func(r *launchRig) { r.seed(started(r, batchReview, "gone", joined("DR-1"))) },
 			prompt: "DR-1", action: "start", notice: "started DR-1", send: "/pickup-next-ticket DR-1", after: []string{"b1 review DR-1+"}},
 		"joined, extra text": {setup: func(r *launchRig) {
@@ -251,7 +251,7 @@ func TestDecideLaunch(t *testing.T) {
 		}, prompt: "DR-1", action: "joined", notice: "DR-1 joined the DR-0 session", tmux: "a", after: []string{"b1 starting DR-0+ DR-1+"}, messages: 1},
 		"waiting": {setup: func(r *launchRig) {
 			r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), filed("DR-2")}})
-		}, prompt: "New worktree.\n\n/pickup-next-ticket DR-2\nmore text", action: "start", notice: "started 2 tickets", send: "/pickup-next-ticket DR-1 DR-2\nmore text", after: []string{"b1 starting DR-1+ DR-2+"}},
+		}, prompt: "New worktree.\n\n/pickup-next-ticket DR-2\nmore text", action: "start", notice: "started 2 tickets", send: "/pickup-next-ticket DR-2 DR-1\nmore text", after: []string{"b1 starting DR-1+ DR-2+"}},
 		"waiting, held by name": {setup: func(r *launchRig) {
 			r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), filed("DR-2")}})
 			r.live = []Session{live("s2", "DR-2-x")}
@@ -267,7 +267,16 @@ func TestDecideLaunch(t *testing.T) {
 			prompt: "DR-1 DR-2", action: "refuse", notice: "DR-2 is already in DR-2-x"},
 		"two waiting batches": {setup: func(r *launchRig) {
 			r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1")}}, ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-2"), {ID: "DR-3", Tags: []string{"parked"}}}})
-		}, prompt: "DR-2 DR-1 DR-4", action: "start", notice: "started 3 tickets", send: "/pickup-next-ticket DR-2 DR-4 DR-1", after: []string{"b1 done ", "b2 starting DR-2+ DR-4+ DR-1+", "b3 waiting DR-3"}},
+		}, prompt: "DR-2 DR-1 DR-4", action: "start", notice: "started 3 tickets", send: "/pickup-next-ticket DR-2 DR-1 DR-4", after: []string{"b1 done ", "b2 starting DR-2+ DR-4+ DR-1+", "b3 waiting DR-3"}},
+		"named ones first": {setup: func(r *launchRig) {
+			r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), filed("DR-2"), filed("DR-3"), filed("DR-4")}})
+		}, prompt: "DR-4 DR-9 DR-2", action: "start", notice: "started 5 tickets", send: "/pickup-next-ticket DR-4 DR-9 DR-2 DR-1 DR-3", after: []string{"b1 starting DR-1+ DR-2+ DR-3+ DR-4+ DR-9+"}},
+		"alone, named order": {setup: func(r *launchRig) {
+			r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), filed("DR-2")}})
+		}, prompt: "DR-2 DR-1", alone: true, action: "start", notice: "started 2 tickets", send: "/pickup-next-ticket DR-2 DR-1", after: []string{"b1 starting DR-1+ DR-2+"}},
+		"review, named first": {setup: func(r *launchRig) {
+			r.seed(ticketBatch{Stage: batchReview, PR: 5, Tickets: []batchTicket{joined("DR-1"), joined("DR-2")}})
+		}, prompt: "DR-2", action: "start", notice: "started 2 tickets", send: "/pickup-next-ticket DR-2 DR-1", after: []string{"b1 review DR-1+ DR-2+"}},
 		"a waiting and a started batch": {setup: func(r *launchRig) {
 			r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1")}}, started(r, batchWorking, "s1", joined("DR-2")))
 		}, prompt: "DR-1 DR-2", action: "refuse", notice: "the tickets are in different batches: b1, b2", after: []string{"b1 waiting DR-1", "b2 working DR-2+"}},
@@ -332,11 +341,11 @@ func TestTwoLaunchesOneSession(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		first, second := got[0], got[1]
+		first, second, prompt := got[0], got[1], "/pickup-next-ticket DR-1 DR-2"
 		if first.Action != "start" {
-			first, second = second, first
+			first, second, prompt = second, first, "/pickup-next-ticket DR-2 DR-1"
 		}
-		if first.Action != "start" || first.Request.Prompt != "/pickup-next-ticket DR-1 DR-2" || second.Action != "already" {
+		if first.Action != "start" || first.Request.Prompt != prompt || second.Action != "already" {
 			t.Fatalf("launches = %+v, %+v", first, second)
 		}
 		if want := MakeTmuxName(r.cfg.Dir, first.Suffix, "work"); second.Tmux != want {
@@ -983,7 +992,7 @@ func TestNewSessionStartsBatch(t *testing.T) {
 	if b := r.want("b1", batchWorking, "DR-1+ DR-2+"); b.Tmux != got.Tmux {
 		t.Errorf("batch = %+v", b)
 	}
-	if want := "grok " + shellQuote("--reasoning-effort") + " " + shellQuote("high") + " " + shellQuote("/pickup-next-ticket DR-1 DR-2"); len(commands) != 2 || commands[1] != want {
+	if want := "grok " + shellQuote("--reasoning-effort") + " " + shellQuote("high") + " " + shellQuote("/pickup-next-ticket DR-2 DR-1"); len(commands) != 2 || commands[1] != want {
 		t.Errorf("commands = %q, want %q", commands, want)
 	}
 	if groups != 1 {

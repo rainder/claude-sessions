@@ -153,8 +153,9 @@ subcommands:
                                   show the ticket batches: related tickets that
                                   one session works on and ships in one PR
   batch begin DR-n... [--tmux NAME] | area bN --area TEXT --files a,b
-                                  register this session (or the tmux session
-                                  NAME) as the one that works on the tickets;
+                                  register this session (only with routing on)
+                                  or the tmux session NAME as the one that works
+                                  on the tickets;
                                   store the batch's real fix area and print the
                                   batches that claimed it earlier
   batch handover bN --to bM --note TEXT | leave DR-n --reason TEXT [--to bM] |

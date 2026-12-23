@@ -21,6 +21,7 @@ const batchUsage = `usage: claude-sessions batch COMMAND
   list [--open] [--json]
   show DR-n|bN [--json]
   begin DR-n... [--tmux NAME]
+      without --tmux the session registers itself: only with routing on
   area bN --area TEXT --files a,b
   handover bN --to bM --note TEXT
   leave DR-n --reason TEXT [--to bM]
@@ -33,7 +34,8 @@ const batchUsage = `usage: claude-sessions batch COMMAND
       groups the newest unfiled tickets and writes a report. It files nothing,
       but it reads the tickets from ClickUp and pays for the runs
 exit codes: 0 done, 1 refused or not found, 2 wrong arguments,
-  3 could not do its work (ledger unreadable or locked, no tmux name)`
+  3 could not do its work (ledger unreadable or locked, no tmux name,
+  begin without --tmux while routing is off: "batch: switched off")`
 
 const (
 	batchTextMax = 500 // runes of a note, a reason or an area
@@ -400,8 +402,18 @@ func (c *batchCmd) begin(pos []string, opts map[string]string) error {
 		if tmux = tmuxSessionPart(tmux); !batchTmuxRe.MatchString(tmux) {
 			return batchUsageErr("--tmux needs a tmux session name")
 		}
-	} else if tmux = batchCurrentTmux(); tmux == "" {
-		return errors.New("not in a tmux session: name the session with --tmux")
+	} else {
+		// A session that registers itself. Switched off, it must work as if
+		// there were no batches; the pickup skill reads these words. With --tmux
+		// the live sessions are registered before the switch-on.
+		if cfg, err := loadBatchConfig(); err != nil {
+			return fmt.Errorf("switched off: %w", err)
+		} else if !cfg.Routing {
+			return errors.New("switched off: routing is off, no ticket was registered")
+		}
+		if tmux = batchCurrentTmux(); tmux == "" {
+			return errors.New("not in a tmux session: name the session with --tmux")
+		}
 	}
 
 	// Both reads are done before the lock is taken.
@@ -503,7 +515,9 @@ func (l *batchLedger) checkFree(ticketID string, b *ticketBatch, caller batchCal
 	}
 	if !held && !b.claimIsFresh(now) {
 		if caller.unlisted {
-			return errors.New(batchUnlisted(ticketID, b))
+			// A refusal: on any other error the pickup skill goes on with the
+			// ticket, and two sessions could work on it.
+			return batchRefusal(batchUnlisted(ticketID, b) + ": try again")
 		}
 		// An orphan. A session that never registered may still work on it.
 		others := caller.others()
