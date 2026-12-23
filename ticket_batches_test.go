@@ -449,3 +449,47 @@ func TestBatchDefaultPaths(t *testing.T) {
 		t.Error("Update with no path to write to must fail")
 	}
 }
+
+func TestBatchSession(t *testing.T) {
+	byName := Session{SessionID: "s1", Tmux: "dr-1-x:0.0"}
+	byTmux := Session{SessionID: "s2", Tmux: "work:0.0", Disabled: true}
+	byID := Session{SessionID: "s3", Tmux: "renamed:0.0", Tool: toolGrok}
+	all := []Session{byName, byTmux, byID}
+	lead := []batchTicket{{ID: "DR-1"}, {ID: "DR-2"}}
+	for name, c := range map[string]struct {
+		b    ticketBatch
+		in   []Session
+		want string // session id, "" = none
+	}{
+		"session id first":           {ticketBatch{SessionID: "s3", Tmux: "work", Tickets: lead}, all, "s3"},
+		"tmux when the id is gone":   {ticketBatch{SessionID: "s8", Tmux: "work", Tickets: lead}, all, "s2"},
+		"tmux when no id":            {ticketBatch{Tmux: "work", Tickets: lead}, all, "s2"},
+		"lead ticket last":           {ticketBatch{Tmux: "gone", Tickets: lead}, all, "s1"},
+		"second ticket is no match":  {ticketBatch{Tickets: []batchTicket{{ID: "DR-2"}, {ID: "DR-1"}}}, all, ""},
+		"no tmux on either side":     {ticketBatch{Tickets: []batchTicket{{ID: "DR-5"}}}, []Session{{SessionID: "s7"}}, ""},
+		"no session id on both":      {ticketBatch{Tmux: "gone"}, []Session{{Tmux: "x:0.0"}}, ""},
+		"empty batch, empty session": {ticketBatch{}, []Session{{}}, ""},
+	} {
+		got, ok := batchSession(&c.b, c.in)
+		if ok != (c.want != "") || got.SessionID != c.want {
+			t.Errorf("%s: %+v, %v, want %q", name, got, ok, c.want)
+		}
+	}
+}
+
+func TestBatchClaimIsFresh(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		stage batchStage
+		age   time.Duration
+		want  bool
+	}{
+		{batchStarting, 0, true}, {batchStarting, 3*time.Minute - 1, true}, {batchStarting, 3 * time.Minute, false},
+		{batchWorking, 0, false}, {batchWaiting, 0, false},
+	} {
+		b := ticketBatch{Stage: c.stage, ClaimedAt: now.Add(-c.age)}
+		if got := b.claimIsFresh(now); got != c.want {
+			t.Errorf("%s, %v old: %v, want %v", c.stage, c.age, got, c.want)
+		}
+	}
+}

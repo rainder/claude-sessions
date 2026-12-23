@@ -72,6 +72,7 @@ func TestMain(m *testing.M) {
 	batchLedgerPath = isolatedBatchPath(realHome, batchLedgerPathDefault)
 	batchConfigPath = isolatedBatchPath(realHome, batchConfigPathDefault)
 	batchSnapshotPath = isolatedBatchPath(realHome, batchSnapshotPathDefault)
+	batchCurrentTmux = func() string { return "" }
 	_ = os.Unsetenv("GROK_HOME")
 	// Tests use made-up Tailscale addresses; the connect check before the
 	// Tailscale leg must not dial them.

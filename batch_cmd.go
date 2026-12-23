@@ -1,0 +1,750 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// claude-sessions batch: how sessions, FLEET and Andy read and change the
+// ticket batches (ticket_batches.go). Each command is one Update.
+
+const batchUsage = `usage: claude-sessions batch COMMAND
+  list [--open] [--json]
+  show DR-n|bN [--json]
+  begin DR-n... [--tmux NAME]
+  area bN --area TEXT --files a,b
+  handover bN --to bM --note TEXT
+  leave DR-n --reason TEXT [--to bM]
+  move DR-n --to bM|new
+  model bN Fable|Opus|Sonnet|none
+  stage bN working|review|done [--pr N]`
+
+const (
+	batchTextMax = 500 // runes of a note, a reason or an area
+	batchFileMax = 300 // runes of one file path
+)
+
+var (
+	batchTicketRe = regexp.MustCompile(`^DR-[0-9]{1,6}$`)
+	// batchFileRe is everything a file path may not hold. Brackets are
+	// allowed: a route folder is named [id].
+	batchFileRe = regexp.MustCompile(`[^A-Za-z0-9._/@+~$()\[\] -]+`)
+	batchTmuxRe = regexp.MustCompile(`^[^[:cntrl:]:]{1,100}$`)
+
+	errBatchUsage = errors.New("wrong arguments")
+)
+
+// batchCurrentTmux names the tmux session this process runs in, "" outside
+// tmux. A seam: a test may run inside the developer's tmux.
+var batchCurrentTmux = func() string {
+	pane := os.Getenv("TMUX_PANE")
+	if os.Getenv("TMUX") == "" || !validPaneID(pane) {
+		return ""
+	}
+	return tmuxSessionForPane(pane)
+}
+
+func cmdBatch(args []string) int {
+	// The cost scan of every transcript is slow, and begin needs names only.
+	live := func() ([]Session, error) { return collectLocal(false) }
+	return runBatch(&batchStore{}, live, args, os.Stdout, os.Stderr)
+}
+
+// batchCmd is one run of the command. live lists this host's sessions.
+type batchCmd struct {
+	store  *batchStore
+	live   func() ([]Session, error)
+	out    io.Writer
+	errOut io.Writer
+}
+
+// runBatch returns 0 when done, 1 when refused or not found, 2 on wrong
+// arguments.
+func runBatch(store *batchStore, live func() ([]Session, error), args []string, out, errOut io.Writer) int {
+	c := &batchCmd{store: store, live: live, out: out, errOut: errOut}
+	commands := map[string]struct {
+		flags string // "json" is a switch, "to=" takes a value
+		run   func(pos []string, opts map[string]string) error
+	}{
+		"list":     {"open json", c.list},
+		"show":     {"json", c.show},
+		"begin":    {"tmux=", c.begin},
+		"area":     {"area= files=", c.area},
+		"handover": {"to= note=", c.handover},
+		"leave":    {"to= reason=", c.leave},
+		"move":     {"to=", c.move},
+		"model":    {"", c.model},
+		"stage":    {"pr=", c.stage},
+	}
+	err := errBatchUsage
+	if len(args) > 0 {
+		if cmd, ok := commands[args[0]]; ok {
+			var pos []string
+			var opts map[string]string
+			if pos, opts, err = parseBatchArgs(args[1:], strings.Fields(cmd.flags)); err == nil {
+				err = cmd.run(pos, opts)
+			}
+		}
+	}
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, errBatchUsage):
+		fmt.Fprintf(errOut, "batch: %v\n%s\n", err, batchUsage)
+		return 2
+	}
+	fmt.Fprintf(errOut, "batch: %v\n", err)
+	return 1
+}
+
+func batchUsageErr(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", errBatchUsage, fmt.Sprintf(format, a...))
+}
+
+// parseBatchArgs splits flags from the rest, in any order. A value that starts
+// with "--" must be given as --flag=value, so a forgotten value is an error.
+func parseBatchArgs(args, flags []string) (pos []string, opts map[string]string, err error) {
+	opts = map[string]string{}
+	for i := 0; i < len(args); i++ {
+		name, ok := strings.CutPrefix(args[i], "--")
+		if !ok {
+			pos = append(pos, args[i])
+			continue
+		}
+		name, value, hasValue := strings.Cut(name, "=")
+		switch {
+		case slices.Contains(flags, name):
+			if hasValue {
+				return nil, nil, batchUsageErr("--%s takes no value", name)
+			}
+		case slices.Contains(flags, name+"="):
+			if !hasValue {
+				if i++; i == len(args) || strings.HasPrefix(args[i], "--") {
+					return nil, nil, batchUsageErr("--%s needs a value", name)
+				}
+				value = args[i]
+			}
+		default:
+			return nil, nil, batchUsageErr("unknown flag --%s", name)
+		}
+		opts[name] = value
+	}
+	return pos, opts, nil
+}
+
+// batchTicketArg is the ticket id in upper case, "" when it is not one.
+func batchTicketArg(s string) string {
+	if s = strings.ToUpper(s); batchTicketRe.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
+// batchIDArg is the batch id in lower case, "" when it is not one.
+func batchIDArg(s string) string {
+	if s = strings.ToLower(s); batchNumber(s) > 0 {
+		return s
+	}
+	return ""
+}
+
+// onePos is the only positional argument, read by parse.
+func onePos(pos []string, parse func(string) string, what string) (string, error) {
+	if len(pos) != 1 || parse(pos[0]) == "" {
+		return "", batchUsageErr("want one %s", what)
+	}
+	return parse(pos[0]), nil
+}
+
+// batchText scrubs a note, a reason or an area: it may be typed into a
+// session, and FLEET and the filing run read it.
+func batchText(s string) string {
+	return scrubEventField(s, clickupTitleRe, batchTextMax)
+}
+
+// textOpt is a flag that must hold text.
+func textOpt(opts map[string]string, name string) (string, error) {
+	text := batchText(opts[name])
+	if text == "-" {
+		return "", batchUsageErr("--%s needs text", name)
+	}
+	return text, nil
+}
+
+func batchNotFound(id string) error { return fmt.Errorf("no batch %s", id) }
+
+// batchClosed says why nothing can join the batch.
+func batchClosed(b *ticketBatch) error {
+	if b.Stage == batchReview {
+		return fmt.Errorf("%s is in review", b.ID)
+	}
+	return fmt.Errorf("%s is %s", b.ID, b.Stage)
+}
+
+// openBatch is a batch that may still be changed.
+func (l *batchLedger) openBatch(id string) (*ticketBatch, error) {
+	b := l.batchByID(id)
+	switch {
+	case b == nil:
+		return nil, batchNotFound(id)
+	case b.Stage == batchDone:
+		return nil, batchClosed(b)
+	}
+	return b, nil
+}
+
+func (c *batchCmd) printJSON(v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(c.out, string(data))
+	return err
+}
+
+// orDash keeps a line's columns readable by eye.
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func batchTicketIDs(b *ticketBatch) []string {
+	ids := make([]string, len(b.Tickets))
+	for i, t := range b.Tickets {
+		ids[i] = t.ID
+	}
+	return ids
+}
+
+// batchLine is one batch: id, stage, area, tickets, tmux.
+func batchLine(b *ticketBatch) string {
+	return fmt.Sprintf("%s %s  %s  %s  %s", b.ID, b.Stage, batchText(b.Area),
+		orDash(strings.Join(batchTicketIDs(b), " ")), orDash(b.Tmux))
+}
+
+// batchTicketLine is one ticket with its title. Ticket text comes from
+// ClickUp: it is scrubbed before it reaches a terminal or a session.
+func batchTicketLine(t batchTicket) string {
+	line := t.ID
+	if t.Cx != "" {
+		line += " " + t.Cx
+	}
+	if t.Title != "" {
+		line += "  " + clickupTitle(t.Title)
+	}
+	return line
+}
+
+func (c *batchCmd) list(pos []string, opts map[string]string) error {
+	if len(pos) != 0 {
+		return batchUsageErr("list takes no id")
+	}
+	l, err := c.store.Load()
+	if err != nil {
+		return err
+	}
+	if _, open := opts["open"]; open {
+		l.Batches = slices.DeleteFunc(l.Batches, func(b ticketBatch) bool { return b.Stage == batchDone })
+	}
+	if _, ok := opts["json"]; ok {
+		return c.printJSON(l.Batches)
+	}
+	for i := range l.Batches {
+		fmt.Fprintln(c.out, batchLine(&l.Batches[i]))
+	}
+	return nil
+}
+
+func (c *batchCmd) show(pos []string, opts map[string]string) error {
+	id, err := onePos(pos, func(s string) string { return batchTicketArg(s) + batchIDArg(s) }, "ticket or batch id")
+	if err != nil {
+		return err
+	}
+	l, err := c.store.Load()
+	if err != nil {
+		return err
+	}
+	b := l.batchByID(id)
+	if b == nil && batchNumber(id) > 0 {
+		return batchNotFound(id)
+	}
+	if b == nil {
+		b = l.openBatchOf(id)
+	}
+	// Else the newest done batch that holds the ticket.
+	for i := len(l.Batches) - 1; b == nil && i >= 0; i-- {
+		if slices.Contains(batchTicketIDs(&l.Batches[i]), id) {
+			b = &l.Batches[i]
+		}
+	}
+	if b == nil {
+		return fmt.Errorf("%s is not in a batch", id)
+	}
+	if _, ok := opts["json"]; ok {
+		return c.printJSON(b)
+	}
+	c.printBatch(b)
+	return nil
+}
+
+func (c *batchCmd) printBatch(b *ticketBatch) {
+	fmt.Fprintf(c.out, "%s %s\n", b.ID, b.Stage)
+	if b.PR > 0 {
+		fmt.Fprintf(c.out, "pr: %d\n", b.PR)
+	}
+	for _, f := range [][2]string{{"area", b.Area}, {"files", strings.Join(b.Files, ", ")}, {"model", b.Model}, {"tmux", b.Tmux}} {
+		if f[1] != "" {
+			fmt.Fprintf(c.out, "%s: %s\n", f[0], f[1])
+		}
+	}
+	for _, t := range b.Tickets {
+		state := "not joined"
+		if t.Joined {
+			state = "joined"
+		}
+		if t.Flag {
+			state += ", unsure"
+		}
+		fmt.Fprintf(c.out, "%s (%s)\n", batchTicketLine(t), state)
+		if t.Reason != "" {
+			fmt.Fprintf(c.out, "    %s\n", batchText(t.Reason))
+		}
+	}
+}
+
+// begin registers a session as the one that works on the tickets.
+func (c *batchCmd) begin(pos []string, opts map[string]string) error {
+	var ids []string
+	for _, p := range pos {
+		id := batchTicketArg(p)
+		if id == "" {
+			return batchUsageErr("want ticket ids like DR-123")
+		}
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return batchUsageErr("begin needs a ticket id")
+	}
+	tmux, given := opts["tmux"]
+	if given {
+		if tmux = tmuxSessionPart(tmux); !batchTmuxRe.MatchString(tmux) {
+			return batchUsageErr("--tmux needs a tmux session name")
+		}
+	} else {
+		tmux = batchCurrentTmux()
+	}
+
+	// Both reads are done before the lock is taken.
+	snap, err := loadBatchSnapshot()
+	if err != nil {
+		fmt.Fprintln(c.errOut, "batch: no ticket titles:", err)
+	}
+	sessions, err := c.live()
+	if err != nil {
+		fmt.Fprintln(c.errOut, "batch: not checked if another session holds the tickets:", err)
+		sessions = nil
+	}
+	caller := batchCaller{tmux: tmux, sessions: sessions, unchecked: err != nil}
+
+	var got *ticketBatch
+	err = c.store.Update(func(l *batchLedger) error {
+		var err error
+		got, err = l.begin(ids, caller, snap, c.store.clock().UTC())
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "%s %s\n", got.ID, got.Stage)
+	for _, t := range got.Tickets {
+		if t.Joined {
+			fmt.Fprintln(c.out, batchTicketLine(t))
+		}
+	}
+	return nil
+}
+
+// batchCaller is the session that registers itself, and what else is live.
+type batchCaller struct {
+	tmux      string // "" outside tmux
+	sessions  []Session
+	unchecked bool // sessions could not be read
+}
+
+// holder says who has a started batch. held: another live session, name is its
+// tmux session. own: the caller itself. Neither: an orphan.
+func (c batchCaller) holder(b *ticketBatch, now time.Time) (name string, held, own bool) {
+	if s, ok := batchSession(b, c.sessions); ok {
+		name = tmuxSessionPart(s.Tmux)
+		return name, name != c.tmux, name == c.tmux
+	}
+	if c.tmux != "" && b.Tmux == c.tmux {
+		return "", false, true
+	}
+	return b.Tmux, !c.unchecked && b.claimIsFresh(now), false
+}
+
+// begin puts the tickets in one batch that the caller works on, and returns
+// it. The pointer rule of newBatch holds.
+func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot, now time.Time) (*ticketBatch, error) {
+	var in []string // the open batches that hold the tickets, once each
+	started := ""
+	own := false
+	for _, id := range ids {
+		b := l.openBatchOf(id)
+		if b == nil || slices.Contains(in, b.ID) {
+			continue
+		}
+		in = append(in, b.ID)
+		if b.Stage == batchWaiting {
+			continue
+		}
+		name, held, mine := caller.holder(b, now)
+		if held {
+			return nil, fmt.Errorf("%s is in %s (%s), held by the live session %s", id, b.ID, b.Stage, orDash(name))
+		}
+		if started != "" {
+			return nil, fmt.Errorf("the tickets are in the started batches %s and %s", started, b.ID)
+		}
+		started, own = b.ID, mine
+	}
+
+	var target string
+	switch {
+	case started != "":
+		target = started
+	case len(in) > 0:
+		target = in[0]
+	default:
+		target = l.newBatch("", nil).ID
+	}
+	b := l.batchByID(target)
+	unfiled := slices.ContainsFunc(ids, func(id string) bool { return l.openBatchOf(id) == nil })
+	if !b.canJoin() && (unfiled || len(in) > 1) {
+		return nil, batchClosed(b)
+	}
+
+	// No newBatch from here on: b stays good.
+	for _, id := range in {
+		if id == target {
+			continue
+		}
+		from := l.batchByID(id)
+		b.Tickets = append(b.Tickets, from.Tickets...)
+		from.Tickets, from.Stage = nil, batchDone
+	}
+	for _, id := range ids {
+		i := slices.IndexFunc(b.Tickets, func(t batchTicket) bool { return t.ID == id })
+		if i < 0 {
+			b.Tickets = append(b.Tickets, snap.ticket(id, "session"))
+			i = len(b.Tickets) - 1
+		}
+		b.Tickets[i].Joined = true
+	}
+	if b.Stage == batchWaiting {
+		b.ClaimedAt = now
+	}
+	if b.Stage != batchReview {
+		b.Stage = batchWorking
+	}
+	b.Tmux = caller.tmux
+	if !own {
+		// What is left here belongs to a session that is gone.
+		b.SessionID, b.Tool, b.CWD = "", "", ""
+	}
+	return b, nil
+}
+
+// area stores where the fix really is, and prints the open batches that were
+// claimed earlier for the same area or a shared file.
+func (c *batchCmd) area(pos []string, opts map[string]string) error {
+	id, err := onePos(pos, batchIDArg, "batch id")
+	if err != nil {
+		return err
+	}
+	area, err := textOpt(opts, "area")
+	if err != nil {
+		return err
+	}
+	var files []string
+	for _, f := range strings.Split(opts["files"], ",") {
+		if f = scrubEventField(f, batchFileRe, batchFileMax); f == "-" {
+			continue
+		}
+		if f = filepath.Clean(f); !slices.Contains(files, f) {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 {
+		return batchUsageErr("--files needs a file")
+	}
+	var lines []string
+	err = c.store.Update(func(l *batchLedger) error {
+		b, err := l.openBatch(id)
+		if err != nil {
+			return err
+		}
+		b.Area, b.Files = area, files
+		for i := range l.Batches {
+			if o := &l.Batches[i]; o.Stage != batchDone && o.claimedBefore(b) {
+				if why := batchOverlap(b, o); why != "" {
+					lines = append(lines, batchLine(o)+"  "+why)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, line := range lines {
+		fmt.Fprintln(c.out, line)
+	}
+	return nil
+}
+
+// claimedBefore: o has a session's claim that is older than b's. Two claims of
+// one instant are ordered by id, so exactly one of the two gives way.
+func (o *ticketBatch) claimedBefore(b *ticketBatch) bool {
+	switch {
+	case o.ID == b.ID || o.Stage == batchWaiting || o.ClaimedAt.IsZero():
+		return false
+	case b.Stage == batchWaiting || b.ClaimedAt.IsZero():
+		return true
+	case o.ClaimedAt.Equal(b.ClaimedAt):
+		return batchNumber(o.ID) < batchNumber(b.ID)
+	}
+	return o.ClaimedAt.Before(b.ClaimedAt)
+}
+
+// batchOverlap says what two batches share, "" for nothing.
+func batchOverlap(a, b *ticketBatch) string {
+	var why []string
+	if a.Area != "" && strings.EqualFold(a.Area, b.Area) {
+		why = append(why, "same area")
+	}
+	var shared []string
+	for _, f := range a.Files {
+		if slices.Contains(b.Files, f) {
+			shared = append(shared, f)
+		}
+	}
+	if len(shared) > 0 {
+		why = append(why, "shares "+strings.Join(shared, ", "))
+	}
+	return strings.Join(why, "; ")
+}
+
+// handover gives all tickets of a batch to another one, with the findings.
+func (c *batchCmd) handover(pos []string, opts map[string]string) error {
+	id, err := onePos(pos, batchIDArg, "batch id")
+	if err != nil {
+		return err
+	}
+	to := batchIDArg(opts["to"])
+	if to == "" {
+		return batchUsageErr("--to needs a batch id")
+	}
+	note, err := textOpt(opts, "note")
+	if err != nil {
+		return err
+	}
+	err = c.store.Update(func(l *batchLedger) error {
+		from, err := l.openBatch(id)
+		if err != nil {
+			return err
+		}
+		dst, err := l.openBatch(to)
+		switch {
+		case err != nil:
+			return err
+		case from == dst:
+			return errors.New("both ids are the same batch")
+		case !dst.canJoin():
+			return batchClosed(dst)
+		}
+		ids := batchTicketIDs(from)
+		for _, t := range from.Tickets {
+			t.Joined = true
+			dst.Tickets = append(dst.Tickets, t)
+		}
+		from.Tickets, from.Stage = nil, batchDone
+		l.queueMessage(to, batchJoinText(to, ids...)+". Note: "+note, c.store.clock().UTC())
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "%s handed over to %s\n", id, to)
+	return nil
+}
+
+func (c *batchCmd) leave(pos []string, opts map[string]string) error {
+	reason, err := textOpt(opts, "reason")
+	if err != nil {
+		return err
+	}
+	to := ""
+	if v, ok := opts["to"]; ok {
+		if to = batchIDArg(v); to == "" {
+			return batchUsageErr("--to needs a batch id")
+		}
+	}
+	return c.moveTicket(pos, to, reason)
+}
+
+func (c *batchCmd) move(pos []string, opts map[string]string) error {
+	to := batchIDArg(opts["to"])
+	if to == "" && opts["to"] != "new" {
+		return batchUsageErr("--to needs a batch id or new")
+	}
+	return c.moveTicket(pos, to, "")
+}
+
+// moveTicket moves one ticket to a batch, or to a new waiting one when to is
+// "". A reason replaces the ticket's old one.
+func (c *batchCmd) moveTicket(pos []string, to, reason string) error {
+	id, err := onePos(pos, batchTicketArg, "ticket id")
+	if err != nil {
+		return err
+	}
+	line := ""
+	err = c.store.Update(func(l *batchLedger) error {
+		from := l.openBatchOf(id)
+		if from == nil {
+			return fmt.Errorf("%s is not in an open batch", id)
+		}
+		if to == from.ID {
+			return fmt.Errorf("%s is already in %s", id, to)
+		}
+		if to != "" {
+			if dst, err := l.openBatch(to); err != nil {
+				return err
+			} else if !dst.canJoin() {
+				return batchClosed(dst)
+			}
+		}
+		t, _ := l.takeTicket(id)
+		if reason != "" {
+			t.Reason = reason
+		}
+		dst := l.batchByID(to)
+		if dst == nil {
+			dst = l.newBatch("", nil)
+		}
+		// A started batch has a session: the ticket is its work from now on.
+		t.Joined = dst.Stage != batchWaiting
+		dst.Tickets = append(dst.Tickets, t)
+		if t.Joined {
+			l.queueMessage(dst.ID, batchJoinText(dst.ID, id), c.store.clock().UTC())
+		}
+		line = fmt.Sprintf("%s moved to %s (%s)", id, dst.ID, dst.Stage)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(c.out, line)
+	return nil
+}
+
+func (c *batchCmd) model(pos []string, _ map[string]string) error {
+	if len(pos) != 2 || batchIDArg(pos[0]) == "" {
+		return batchUsageErr("want a batch id and a model")
+	}
+	id := batchIDArg(pos[0])
+	models := []string{"Fable", "Opus", "Sonnet", "none"}
+	i := slices.IndexFunc(models, func(m string) bool { return strings.EqualFold(m, pos[1]) })
+	if i < 0 {
+		return batchUsageErr("model must be Fable, Opus, Sonnet or none")
+	}
+	err := c.store.Update(func(l *batchLedger) error {
+		b, err := l.openBatch(id)
+		if err != nil {
+			return err
+		}
+		if b.Model = models[i]; b.Model == "none" {
+			b.Model = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(c.out, "%s model: %s\n", id, models[i])
+	return nil
+}
+
+func (c *batchCmd) stage(pos []string, opts map[string]string) error {
+	if len(pos) != 2 || batchIDArg(pos[0]) == "" {
+		return batchUsageErr("want a batch id and a stage")
+	}
+	id, stage := batchIDArg(pos[0]), batchStage(pos[1])
+	if stage != batchWorking && stage != batchReview && stage != batchDone {
+		return batchUsageErr("stage must be working, review or done")
+	}
+	pr := 0
+	if v, ok := opts["pr"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return batchUsageErr("--pr needs a number")
+		}
+		pr = n
+	}
+	var lines []string
+	err := c.store.Update(func(l *batchLedger) error {
+		b := l.batchByID(id)
+		if b == nil {
+			return batchNotFound(id)
+		}
+		if b.Stage == batchDone && stage != batchDone {
+			return batchClosed(b)
+		}
+		var left []batchTicket
+		if stage == batchReview {
+			var joined []batchTicket
+			for _, t := range b.Tickets {
+				if t.Joined {
+					joined = append(joined, t)
+				} else {
+					left = append(left, t)
+				}
+			}
+			if len(joined) == 0 {
+				return fmt.Errorf("%s has no joined ticket", id)
+			}
+			b.Tickets = joined
+		}
+		b.Stage = stage
+		if pr > 0 {
+			b.PR = pr
+		}
+		lines = append(lines, fmt.Sprintf("%s %s", id, stage))
+		if len(left) > 0 {
+			// The PR does not hold these: the next session takes them.
+			next := l.newBatch(b.Area, slices.Clone(b.Files), left...)
+			lines = append(lines, fmt.Sprintf("not joined, moved to %s: %s", next.ID, strings.Join(batchTicketIDs(next), " ")))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, line := range lines {
+		fmt.Fprintln(c.out, line)
+	}
+	return nil
+}

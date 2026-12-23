@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -29,6 +31,7 @@ const (
 	batchDoneKeep      = 14 * 24 * time.Hour // a done batch untouched this long is dropped
 	batchLockWait      = 3 * time.Second     // then Update gives up
 	batchLockRetry     = 10 * time.Millisecond
+	batchClaimFresh    = 3 * time.Minute // a launch has this long to bring its session up
 )
 
 type batchStage string
@@ -75,6 +78,32 @@ func (b *ticketBatch) canJoin() bool {
 	return b.Stage == batchWaiting || b.Stage == batchStarting || b.Stage == batchWorking
 }
 
+// claimIsFresh: a launch claimed the batch a moment ago and its session is not
+// up yet. Such a batch counts as live.
+func (b *ticketBatch) claimIsFresh(now time.Time) bool {
+	return b.Stage == batchStarting && now.Sub(b.ClaimedAt) < batchClaimFresh
+}
+
+// batchSession finds the live session of a batch: by session id, else by tmux
+// session name (migrate and resume change it, a /clear changes the id), else
+// the session named after the batch's first ticket. A disabled or a grok row
+// counts like any other.
+func batchSession(b *ticketBatch, sessions []Session) (Session, bool) {
+	name := tmuxSessionPart(b.Tmux)
+	for _, match := range []func(Session) bool{
+		func(s Session) bool { return b.SessionID != "" && s.SessionID == b.SessionID },
+		func(s Session) bool { return name != "" && tmuxSessionPart(s.Tmux) == name },
+		func(s Session) bool {
+			return len(b.Tickets) > 0 && slices.Contains(sessionOwnTickets(s), b.Tickets[0].ID)
+		},
+	} {
+		if i := slices.IndexFunc(sessions, match); i >= 0 {
+			return sessions[i], true
+		}
+	}
+	return Session{}, false
+}
+
 type batchMessage struct {
 	BatchID string    `json:"batchId"` // "" = FLEET
 	Text    string    `json:"text"`
@@ -103,6 +132,43 @@ func (l *batchLedger) openBatchOf(ticketID string) *ticketBatch {
 		}
 	}
 	return nil
+}
+
+// batchByID returns the batch, or nil. The pointer rule of openBatchOf holds.
+func (l *batchLedger) batchByID(id string) *ticketBatch {
+	for i := range l.Batches {
+		if l.Batches[i].ID == id {
+			return &l.Batches[i]
+		}
+	}
+	return nil
+}
+
+// takeTicket removes the ticket from its open batch. A batch that loses its
+// last ticket is done.
+func (l *batchLedger) takeTicket(ticketID string) (batchTicket, bool) {
+	b := l.openBatchOf(ticketID)
+	if b == nil {
+		return batchTicket{}, false
+	}
+	i := slices.IndexFunc(b.Tickets, func(t batchTicket) bool { return t.ID == ticketID })
+	t := b.Tickets[i]
+	b.Tickets = slices.Delete(b.Tickets, i, i+1)
+	if len(b.Tickets) == 0 {
+		b.Stage = batchDone
+	}
+	return t, true
+}
+
+// batchJoinText is the one line a session gets when tickets join its batch.
+// It holds ids only: the session reads the rest from the ledger.
+func batchJoinText(batchID string, ticketIDs ...string) string {
+	return fmt.Sprintf("Batch %s: %s joined this session. Run: claude-sessions batch show %s",
+		batchID, strings.Join(ticketIDs, ", "), batchID)
+}
+
+func (l *batchLedger) queueMessage(batchID, text string, at time.Time) {
+	l.Outbox = append(l.Outbox, batchMessage{BatchID: batchID, Text: text, At: at})
 }
 
 // newBatch adds a waiting batch. The returned pointer, and any other one into
@@ -437,6 +503,23 @@ func loadBatchSnapshot() (batchSnapshot, error) {
 		return batchSnapshot{}, fmt.Errorf("batch snapshot: not valid JSON: %w", err)
 	}
 	return s, nil
+}
+
+// ticket makes the ledger's entry for a ticket. One that the snapshot does not
+// hold gets its id only.
+func (s batchSnapshot) ticket(ticketID, filedBy string) batchTicket {
+	t := batchTicket{ID: ticketID, FiledBy: filedBy}
+	for _, c := range s.Tickets {
+		if !strings.EqualFold(c.CustomID, ticketID) {
+			continue
+		}
+		t.TaskID, t.Title, t.Priority, t.Tags = c.ID, c.Name, c.Priority, slices.Clone(c.Tags)
+		if i := slices.IndexFunc(c.Tags, clickupCxRe.MatchString); i >= 0 {
+			t.Cx = c.Tags[i]
+		}
+		break
+	}
+	return t
 }
 
 // The three paths; "" with no home directory. Seams: TestMain makes them

@@ -74,6 +74,8 @@ func main() {
 		os.Exit(cmdIdleEvents(args[1:]))
 	case "clickup-events":
 		os.Exit(cmdClickupEvents(args[1:]))
+	case "batch":
+		os.Exit(cmdBatch(args[1:]))
 	case "blocked-events":
 		os.Exit(cmdBlockedEvents(args[1:]))
 	case "question-events":
@@ -147,6 +149,18 @@ subcommands:
                                   state
   clickup-events status           show the ClickUp ticket-event config and
                                   state
+  batch list [--open] [--json] | show DR-n|bN [--json]
+                                  show the ticket batches: related tickets that
+                                  one session works on and ships in one PR
+  batch begin DR-n... [--tmux NAME] | area bN --area TEXT --files a,b
+                                  register this session (or the tmux session
+                                  NAME) as the one that works on the tickets;
+                                  store the batch's real fix area and print the
+                                  batches that claimed it earlier
+  batch handover bN --to bM --note TEXT | leave DR-n --reason TEXT [--to bM] |
+        move DR-n --to bM|new     move all tickets, or one, to another batch
+  batch model bN Fable|Opus|Sonnet|none | stage bN working|review|done [--pr N]
+                                  set the batch's model or its stage
   auto-switch status | on | off   show the Claude account auto-switch config
                                   and last switch, or turn it on or off
                                   (switches to the saved account with the
