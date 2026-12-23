@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -193,10 +194,18 @@ func (s *server) fleetDerivedSessions(sessions []Session) []Session {
 	return s.fleetEligibleSessions(sessions, false)
 }
 
+// withTickets is a copy of the shared list with each row's batch tickets. nil
+// stays nil.
+func (s *server) withTickets(sessions []Session) []Session {
+	sessions = slices.Clone(sessions)
+	s.overlayTickets(sessions)
+	return sessions
+}
+
 // fleetWorkRows builds the "sessions" rows, sorted, with ticket statuses from
 // the cache. nil when the list failed.
 func (s *server) fleetWorkRows(sessions []Session, now time.Time) []fleetWorkRow {
-	return s.fleetRowsOf(s.fleetDerivedSessions(sessions), now)
+	return s.fleetRowsOf(s.fleetDerivedSessions(s.withTickets(sessions)), now)
 }
 
 // fleetDisabledRows builds /fleet/state's "disabledSessions": the eligible
@@ -204,7 +213,7 @@ func (s *server) fleetWorkRows(sessions []Session, now time.Time) []fleetWorkRow
 // the chat panel's picker still offers. Same shape and order as the
 // working rows. nil when the list failed.
 func (s *server) fleetDisabledRows(sessions []Session, now time.Time) []fleetWorkRow {
-	return s.fleetRowsOf(s.fleetEligibleSessions(sessions, true), now)
+	return s.fleetRowsOf(s.fleetEligibleSessions(s.withTickets(sessions), true), now)
 }
 
 // fleetRowsOf builds sorted rows from filtered sessions, with ticket
@@ -213,7 +222,6 @@ func (s *server) fleetRowsOf(list []Session, now time.Time) []fleetWorkRow {
 	if list == nil {
 		return nil
 	}
-	s.overlayTickets(list) // a copy of the shared list, made by the filter
 	rows := make([]fleetWorkRow, 0, len(list))
 	for _, sess := range list {
 		r := fleetWorkRow{

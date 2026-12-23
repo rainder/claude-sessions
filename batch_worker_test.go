@@ -209,8 +209,7 @@ func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
 		ticketBatch{Stage: batchStarting, Tmux: "main", Tickets: []batchTicket{joined("DR-3")}},
 	)
 	r.queue("b1", "hello")
-	// One process had both ids, so only the other batch's record says no.
-	r.live = []Session{{PID: other.PID, SessionID: "s1", Tmux: "main:1.0", CWD: "/x", Status: "busy", WaitingFor: "dialog"}}
+	r.live = []Session{other, {PID: 7, SessionID: "s1", Tmux: "main:0.0", CWD: "/x", Status: "busy", WaitingFor: "dialog"}}
 	r.tick()
 	r.live = []Session{other}
 	r.tick()
@@ -226,6 +225,59 @@ func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
 	r.say.s.overlayTickets(rows)
 	if !reflect.DeepEqual(rows[0].Tickets, []string{"DR-2"}) {
 		t.Errorf("other shows %v", rows[0].Tickets)
+	}
+
+	// Another batch records a third conversation there, so the row can be its.
+	r = newWorkerRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}},
+		ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "s3", CWD: "/x", Tickets: []batchTicket{joined("DR-2")}},
+	)
+	// The PID alone would say yes.
+	r.live = []Session{{PID: other.PID, SessionID: "s1", Tmux: "main:1.0", CWD: "/x"}}
+	r.tick()
+	r.live = []Session{other}
+	r.tick()
+	if got := record(r, "b1"); got != "s1 main /x" {
+		t.Errorf("b1 = %q", got)
+	}
+}
+
+// One of the two batches of a session changes while the list is read, so it
+// follows a /clear later than the other one, here after a second /clear.
+func TestBatchTickClearFollowedApart(t *testing.T) {
+	for _, ids := range [][]string{{"new"}, {"new", "newer"}} {
+		r := newWorkerRig(t)
+		r.seed(
+			ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "old", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}},
+			ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "old", CWD: "/x", Tickets: []batchTicket{joined("DR-2")}},
+		)
+		live := func(sid string) {
+			r.live = []Session{{PID: 7, SessionID: sid, Tmux: "a:0.0", CWD: "/x", Status: "idle"}}
+		}
+		live("old")
+		r.tick()
+		r.queue("b2", "hello")
+		live("new")
+		r.say.s.collect = func() ([]Session, error) {
+			batchTestUpdate(t, r.store, func(l *batchLedger) error {
+				l.batchByID("b2").Model = "Opus"
+				return nil
+			})
+			return r.live, nil
+		}
+		r.tick()
+		if b1, b2 := r.batch("b1"), r.batch("b2"); b1.SessionID != "new" || b2.SessionID != "old" {
+			t.Fatalf("b1 %s, b2 %s", b1.SessionID, b2.SessionID)
+		}
+		r.say.s.collect = r.sessions
+		last := ids[len(ids)-1]
+		live(last)
+		r.tick()
+		if b1, b2 := r.batch("b1"), r.batch("b2"); b1.SessionID != last || b2.SessionID != last {
+			t.Errorf("b1 %s, b2 %s, want %s", b1.SessionID, b2.SessionID, last)
+		}
+		r.wantTyped("hello")
 	}
 }
 
@@ -506,8 +558,8 @@ func TestBatchOutboxHandoverDuringTheList(t *testing.T) {
 	r.wantOutbox("b2|" + batchJoinText("b2", "DR-1") + ". Note: found it")
 }
 
-// Enter failed: the text is in the box. The next tick submits it, and types
-// nothing again.
+// Enter failed: the text is in the box and counts as sent. The next send submits
+// it before its own text.
 func TestBatchOutboxEnterFailed(t *testing.T) {
 	r := newWorkerRig(t)
 	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}})
@@ -518,11 +570,8 @@ func TestBatchOutboxEnterFailed(t *testing.T) {
 	r.say.s.fleet.pressEnter = func(string) error { return errors.New("tmux") }
 	r.tick()
 	r.wantTyped("one")
-	r.wantOutbox("b1|one", "b1|two")
-	r.say.s.fleet.pressEnter = press
-	r.tick()
-	r.wantTyped("one")
 	r.wantOutbox("b1|two")
+	r.say.s.fleet.pressEnter = press
 	r.tick()
 	r.wantTyped("one", "two")
 	r.wantOutbox()

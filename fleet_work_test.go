@@ -57,6 +57,36 @@ func workRows() []Session {
 	}
 }
 
+// Two rows share the batch's tmux session, and one of them is disabled: neither
+// is surely the batch's, so none shows its tickets.
+func TestFleetWorkRowsOverlayTheFullList(t *testing.T) {
+	s := fleetTestServer(t, nil)
+	s.fleet.disabled = func(sid string) bool { return sid == "off" }
+	store := batchTestStore(t)
+	s.batches.store = *store
+	batchTestUpdate(t, store, func(l *batchLedger) error {
+		b := l.newBatch("", nil, joined("DR-1"))
+		b.Stage, b.Tmux = batchStarting, "main"
+		b = l.newBatch("", nil, joined("DR-2"))
+		b.Stage, b.SessionID = batchWorking, "off"
+		return nil
+	})
+	list := []Session{
+		{PID: 1, SessionID: "off", Status: "idle", Tmux: "main:0.0"},
+		{PID: 2, SessionID: "other", Status: "idle", Tmux: "main:1.0"},
+	}
+	work, off := s.fleetWorkRows(list, time.Now()), s.fleetDisabledRows(list, time.Now())
+	if len(work) != 1 || len(work[0].Tickets) != 0 {
+		t.Errorf("working rows %+v", work)
+	}
+	if len(off) != 1 || !reflect.DeepEqual(off[0].Tickets, []string{"DR-2"}) {
+		t.Errorf("disabled rows %+v", off)
+	}
+	if list[0].Tickets != nil || list[1].Tickets != nil {
+		t.Errorf("the shared list was changed: %+v", list)
+	}
+}
+
 func TestFleetWorkRowsFilterAndOrder(t *testing.T) {
 	s := fleetTestServer(t, nil)
 	s.fleet.disabled = func(sid string) bool { return sid == "off" }

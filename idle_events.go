@@ -120,8 +120,9 @@ func parseIdleConfig(data []byte) (idleConfig, error) {
 // MsgID is the last message this line is about. Reminder marks a repeat of
 // a message already sent; First is that message's first delivery, so the
 // line can say how long it has been the same. Status, Tmux and Label are already sanitized.
-// Tickets are the row's own ticket ids (idleOwnTickets); the send looks
-// their ClickUp status up then, and checks their shape again.
+// Tickets are the row's own ticket ids (idleOwnTickets). Only the send sets
+// them, since a ticket can join while the line waits, and looks their ClickUp
+// status up then.
 type idleEvent struct {
 	Key      string    `json:"key"`
 	MsgID    string    `json:"msgId,omitempty"`
@@ -132,7 +133,7 @@ type idleEvent struct {
 	Tmux     string    `json:"tmux"`
 	Since    time.Time `json:"since"`
 	Label    string    `json:"label"`
-	Tickets  []string  `json:"tickets,omitempty"`
+	Tickets  []string  `json:"-"`
 }
 
 // idleSent is one delivered message for a session key. SentAt is the last
@@ -760,7 +761,6 @@ func (s *server) idleDetectLocked(cfg idleConfig, sessions []Session, now time.T
 					Tmux:     idleTmux(row.Tmux),
 					Since:    since,
 					Label:    idleLabel(row, cards),
-					Tickets:  idleOwnTickets(row),
 				}, now) {
 					changed = true
 				}
@@ -803,14 +803,13 @@ func (s *server) idleDetectLocked(cfg idleConfig, sessions []Session, now time.T
 			cards = s.fleetSessionCards()
 		}
 		if !d.queueLocked(idleEvent{
-			Key:     key,
-			MsgID:   msgID,
-			PID:     row.PID,
-			Status:  idleStatus(row.Status),
-			Tmux:    idleTmux(row.Tmux),
-			Since:   since,
-			Label:   idleLabel(row, cards),
-			Tickets: idleOwnTickets(row),
+			Key:    key,
+			MsgID:  msgID,
+			PID:    row.PID,
+			Status: idleStatus(row.Status),
+			Tmux:   idleTmux(row.Tmux),
+			Since:  since,
+			Label:  idleLabel(row, cards),
 		}, now) {
 			continue // the batch is full: report it once there is room
 		}
@@ -973,9 +972,8 @@ func (s *server) paneShowsPermission(row Session) bool {
 // ticket, and every one has a status (from status, which may be nil) of
 // testing, done, closed or complete. It names the first ticket and its
 // status. One unknown status, or any status outside that set, means the
-// normal idle line. Each ticket is checked against its fixed shape again,
-// since a hand-edited state file can hold anything; one that fails means
-// "not finished".
+// normal idle line. Each ticket is checked against its fixed shape again;
+// one that fails means "not finished".
 func idleFinished(e idleEvent, status func(string) string) (ticket, st string, ok bool) {
 	if status == nil || len(e.Tickets) == 0 {
 		return "", "", false
@@ -1133,7 +1131,7 @@ func idleDelivered(prev idleSent, had bool, e idleEvent, now time.Time) idleSent
 // poll, except not_submitted: the text sits typed in the box, and sending it
 // again would duplicate it if Andy presses Enter. It reports whether the
 // persisted state changed.
-func (s *server) idleSendLocked(cfg idleConfig, now time.Time) bool {
+func (s *server) idleSendLocked(cfg idleConfig, sessions []Session, now time.Time) bool {
 	d := &s.idle
 	window := time.Duration(cfg.BatchSeconds) * time.Second
 	if len(d.batch) == 0 || now.Sub(d.opened) < window || (!d.lastSent.IsZero() && now.Sub(d.lastSent) < window) {
@@ -1147,6 +1145,15 @@ func (s *server) idleSendLocked(cfg idleConfig, now time.Time) bool {
 	changed := len(live) != len(d.batch)
 	d.batch = live
 	n := len(live)
+	// Without the ledger nobody knows all tickets of a row: no line says
+	// finished then.
+	known := s.overlayTickets(sessions)
+	for i := range live {
+		live[i].Tickets = nil
+		if at := slices.IndexFunc(sessions, func(row Session) bool { return idleKey(row) == live[i].Key }); known && at >= 0 {
+			live[i].Tickets = idleOwnTickets(sessions[at])
+		}
+	}
 	code, tmux := s.idleDeliver(cfg.Target, idleMessage(live, now, func(t string) string { return s.idleTicketStatus(t, now) }))
 	switch code {
 	case "sent", "not_submitted":
@@ -1231,7 +1238,7 @@ func (s *server) idleTick() {
 	// ends while nobody has the page open is still caught.
 	s.fleetObserveWork(sessions, now)
 	changed := s.idleDetectLocked(cfg, sessions, now)
-	if s.idleSendLocked(cfg, now) {
+	if s.idleSendLocked(cfg, sessions, now) {
 		changed = true
 	}
 	if changed {

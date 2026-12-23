@@ -55,7 +55,7 @@ type fleetSayResult struct {
 }
 
 // fleetLeftover is a text this server typed into a session but could not
-// submit (not_submitted, or a failed Enter). Keyed by tmux session name in
+// submit (not_submitted). Keyed by tmux session name in
 // fleetDeps.leftover, guarded by sayMu.
 type fleetLeftover struct {
 	text  string
@@ -595,14 +595,11 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	if err := sc.typeText(pane, text); err != nil {
 		return refuse("send_failed", "send text: "+err.Error())
 	}
-	remember := func() {
+	notSubmitted := func(screen string) fleetSayResult {
 		if f.leftover == nil {
 			f.leftover = map[string]fleetLeftover{}
 		}
 		f.leftover[key] = fleetLeftover{text: text, at: s.fleetNow()}
-	}
-	notSubmitted := func(screen string) fleetSayResult {
-		remember()
 		s.logFleetSendRefusal(who, "not_submitted", row.Tmux, screen, text)
 		return refuse("not_submitted", "Text was typed but not sent. "+who.subject+" changed state. Check the terminal.")
 	}
@@ -631,16 +628,13 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	if !landed {
 		return notSubmitted(lastScreen)
 	}
+	// A failed Enter is not_submitted too, never send_failed: the text is in
+	// the box, and a later send submits it (fleetRecoverLeftover).
 	if err := sc.pressEnter(pane); err != nil {
-		remember()
-		return refuse("send_failed", "send enter: "+err.Error())
+		return notSubmitted(lastScreen)
 	}
 	stuck, lastScreen, err := s.fleetVerifyEnter(row, pane, landedBox, true, sc)
-	if err != nil {
-		remember()
-		return refuse("send_failed", "send enter: "+err.Error())
-	}
-	if stuck {
+	if err != nil || stuck {
 		return notSubmitted(lastScreen)
 	}
 	return fleetSayResult{OK: true, Queued: row.Status == "busy"}

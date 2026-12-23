@@ -131,6 +131,7 @@ func (s *server) batchTick() {
 	for _, s := range sessions {
 		pids[s.SessionID] = s.PID
 	}
+	delete(pids, "") // no id is no conversation
 	d.pids = pids
 
 	// update runs change under the lock. Another process may have made it by now.
@@ -212,8 +213,8 @@ func (l *batchLedger) followSessions(seen batchLedger, sessions []Session, pids 
 	for i := range l.Batches {
 		b := &l.Batches[i]
 		rows[i] = l.ownRow(b, sessions)
-		if pid := pids[b.SessionID]; rows[i] < 0 && b.SessionID != "" && pid != 0 {
-			if at := l.onlyRow(b, sessions); at >= 0 && sessions[at].PID == pid {
+		if pid := pids[b.SessionID]; rows[i] < 0 && pid != 0 {
+			if at := l.onlyRow(b, sessions, pids); at >= 0 && sessions[at].PID == pid {
 				rows[i] = at
 			}
 		}
@@ -288,15 +289,16 @@ func (l *batchLedger) nextMessage(sessions []Session, told map[string]bool) (m b
 }
 
 // overlayTickets sets each row's Tickets from the ledger: the joined tickets of
-// the open batches it works on. A ledger that cannot be read gives none; the
-// loop logs why.
-func (s *server) overlayTickets(sessions []Session) {
+// the open batches it works on. sessions is the full list: a filtered one can
+// hide the row that makes a match unsure. A ledger that cannot be read gives
+// none and false; the loop logs why.
+func (s *server) overlayTickets(sessions []Session) bool {
 	for i := range sessions {
 		sessions[i].Tickets = nil // a second overlay must not add them twice
 	}
 	l, err := s.batches.store.Load()
 	if err != nil {
-		return
+		return false
 	}
 	for i := range l.Batches {
 		b := &l.Batches[i]
@@ -313,4 +315,5 @@ func (s *server) overlayTickets(sessions []Session) {
 			}
 		}
 	}
+	return true
 }

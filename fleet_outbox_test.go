@@ -112,12 +112,39 @@ func TestFleetSayEnterErrorKeepsLeftover(t *testing.T) {
 			}
 			return press(pane)
 		}
-		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "send_failed" {
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
 			t.Fatalf("Enter %d: %+v", fails, res)
 		}
 		if lo := rig.s.fleet.leftover["fleet"]; lo.text != longSay {
 			t.Errorf("Enter %d: leftover = %+v", fails, rig.s.fleet.leftover)
 		}
+	}
+}
+
+// A card answer whose Enter failed is in the box, and the next send submits it:
+// the card is answered, and the opposite answer is refused.
+func TestFleetSayEnterErrorAnswersTheCard(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	sayCards(t, rig, dr1Card)
+	answer := func(key, text string) fleetSayResult {
+		_, res := rig.post(t, sayBody(t, map[string]any{"cardId": "dr-1", "optionKey": key, "text": text}), nil)
+		return res
+	}
+	press := rig.s.fleet.pressEnter
+	rig.s.fleet.pressEnter = func(string) error { return errors.New("tmux") }
+	if res := answer("yes", "Andy decides: DR-1 — yes (explicit)."); res.Code != "not_submitted" {
+		t.Errorf("first answer: %+v", res)
+	}
+	rig.s.fleet.pressEnter = press
+	rig.now = rig.now.Add(time.Minute)
+	if res := answer("not-yet", "Andy decides: DR-1 — not yet."); res.Code != "already_answered" {
+		t.Errorf("second answer: %+v", res)
+	}
+	if len(p.typed) != 1 || p.enters != 0 {
+		t.Errorf("typed %q enters %d", p.typed, p.enters)
+	}
+	if a := rigAnswered(t, rig)["dr-1"]; a.latest().Status != fleetAttemptUnconfirmed {
+		t.Errorf("answered = %+v", a)
 	}
 }
 
