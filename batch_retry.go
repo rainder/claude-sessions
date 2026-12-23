@@ -1,9 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"time"
 )
@@ -11,16 +15,22 @@ import (
 // What a failed filing run means for the next one. Every run costs money, and
 // one ticket can make each run fail that has it. So a failed group is split
 // until the ticket is alone, and a ticket that keeps failing alone gets its own
-// batch. All of it is in memory: a restart only tries again.
+// batch. All but the count of the failed runs is in memory: a restart only tries
+// again.
 
 const (
 	batchFailedRunsMax = 12 // paid ones in batchFailedRunsIn, then filing pauses
+	batchNewRunsFrom   = 8  // of those; the rest are for tickets that do not rest
 	batchFailedRunsIn  = 24 * time.Hour
 	batchGoodRuns      = 3 // in a row, then a group is full size again
 	batchAloneTries    = 3
-	batchAloneRest     = 6 * time.Hour       // between two runs when more would prove nothing
 	batchAloneKeep     = 30 * 24 * time.Hour // then a failure alone is forgotten
 )
+
+// batchAloneRests are the waits of a ticket after its batchAloneTries-th failure
+// alone, the next one and any later one: more runs would prove nothing, but an
+// outage may have been short.
+var batchAloneRests = []time.Duration{30 * time.Minute, 2 * time.Hour, 6 * time.Hour}
 
 // batchFailure is why a run filed nothing.
 type batchFailure int
@@ -44,16 +54,11 @@ func batchFailureOf(err error) batchFailure {
 
 // batchAlone is a ticket whose run failed with no other ticket in it.
 type batchAlone struct {
-	fails   int
-	counted int // of those, the ones that speak against the ticket
-	last    time.Time
-	proven  bool // a run with other tickets was good since: no outage
-}
-
-// rests: it failed often enough, but nothing shows that it is the ticket. To
-// ask again soon would only use up the runs that a new ticket needs.
-func (a batchAlone) rests(now time.Time) bool {
-	return a.fails >= batchAloneTries && !a.proven && now.Sub(a.last) < batchAloneRest
+	fails   int       // but the free ones
+	failAt  time.Time // of the last of those
+	counted int       // the failures that speak against the ticket
+	last    time.Time // of any failure
+	proven  bool      // a run with other tickets was good since: no outage
 }
 
 // batchRetry is guarded by the filer's mutex.
@@ -61,13 +66,32 @@ type batchRetry struct {
 	hold     batchBackoff
 	size     int                   // of the next group; 0 = batchRunTickets
 	goodRuns int                   // in a row since the last split
-	failures []time.Time           // of the paid failed runs in batchFailedRunsIn
 	alone    map[string]batchAlone // by ClickUp task id
+
+	// The starts of the paid failed runs in batchFailedRunsIn, as in the file. A
+	// run that goes on is the last one.
+	failures []time.Time
+	loaded   bool // the file was read
 }
 
 func (r *batchRetry) waits(now time.Time) bool {
+	return r.hold.waits(now) || r.failedRuns(now) >= batchFailedRunsMax
+}
+
+func (r *batchRetry) failedRuns(now time.Time) int {
 	r.failures = slices.DeleteFunc(r.failures, func(at time.Time) bool { return now.Sub(at) >= batchFailedRunsIn })
-	return r.hold.waits(now) || len(r.failures) >= batchFailedRunsMax
+	return len(r.failures)
+}
+
+// rests: the ticket failed often enough, but nothing shows that it is the
+// ticket. To ask again soon would only use up the runs that a new ticket needs.
+func (r *batchRetry) rests(id string, now time.Time) bool {
+	a := r.alone[id]
+	if a.fails < batchAloneTries || a.proven {
+		return false
+	}
+	rest := batchAloneRests[min(a.fails-batchAloneTries, len(batchAloneRests)-1)]
+	return now.Sub(a.failAt) < rest || r.failedRuns(now) >= batchNewRunsFrom
 }
 
 func (r *batchRetry) groupSize() int {
@@ -99,13 +123,9 @@ func (r *batchRetry) forget(tickets []batchFetched) {
 
 // failed keeps a failed run of tickets. giveUp: they are one ticket that gets
 // its own batch now. An error counts against it only when filing works without
-// it; else it can be an outage. A run that is known to be free, or that says
-// nothing about the tickets, does not use up the runs of the day.
+// it; else it can be an outage.
 func (r *batchRetry) failed(why batchFailure, cost float64, tickets []batchFetched, now time.Time) (giveUp bool) {
 	r.hold = r.hold.failed(now)
-	if why != batchNotStarted && cost != 0 {
-		r.failures = append(r.failures, now)
-	}
 	if why != batchNoResult && why != batchBadAnswer || len(tickets) == 0 {
 		return false
 	}
@@ -123,7 +143,10 @@ func (r *batchRetry) failed(why batchFailure, cost float64, tickets []batchFetch
 	}
 	id := tickets[0].Ticket.ID
 	a := r.alone[id]
-	a.fails, a.last = a.fails+1, now
+	a.last = now
+	if cost != 0 {
+		a.fails, a.failAt = a.fails+1, now
+	}
 	if why == batchBadAnswer || a.proven {
 		a.counted++
 	}
@@ -136,12 +159,102 @@ func (r *batchRetry) prune(gone func(id string) bool) {
 	maps.DeleteFunc(r.alone, func(id string, _ batchAlone) bool { return gone(id) })
 }
 
+// batchFailedRunsPath is the file with the failed runs of a day: a restart must
+// not give new ones. It is beside the snapshot, "" with no home directory.
+func batchFailedRunsPath() string {
+	snapshot := batchSnapshotPath()
+	if snapshot == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(snapshot), "batch-failed-runs.json")
+}
+
+type batchFailedRuns struct {
+	Failed []time.Time `json:"failed"`
+}
+
+// loadFailedRuns reads the file once per process. One that cannot be read is an
+// empty one.
+func (d *batchDeps) loadFailedRuns() {
+	r := &d.filer.retry
+	d.filer.mu.Lock()
+	defer d.filer.mu.Unlock()
+	if r.loaded {
+		return
+	}
+	r.loaded = true
+	data, err := os.ReadFile(batchFailedRunsPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	var state batchFailedRuns
+	if err == nil {
+		err = json.Unmarshal(data, &state)
+	}
+	if err != nil {
+		d.logErr("failed runs cannot be read", err)
+		return
+	}
+	now := d.store.clock()
+	for _, at := range state.Failed {
+		if at.After(now) { // the clock was wrong: it must end some day
+			at = now
+		}
+		r.failures = append(r.failures, at)
+	}
+}
+
+// saveFailedRunsLocked writes the failed runs. The caller holds the filer's mutex.
+func (d *batchDeps) saveFailedRunsLocked() error {
+	path := batchFailedRunsPath()
+	if path == "" {
+		return errors.New("no home directory")
+	}
+	data, err := json.Marshal(batchFailedRuns{Failed: notNil(d.filer.retry.failures)})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(data, '\n'), 0o600)
+}
+
+// countRun counts a run as failed before it is paid for: the server can end in
+// the middle of it. false: it cannot be stored, so it must not start.
+func (d *batchDeps) countRun() bool {
+	r := &d.filer.retry
+	d.filer.mu.Lock()
+	defer d.filer.mu.Unlock()
+	r.failures = append(r.failures, d.store.clock().UTC())
+	if err := d.saveFailedRunsLocked(); err != nil {
+		r.failures = r.failures[:len(r.failures)-1]
+		d.logErr("failed runs cannot be written", err)
+		return false
+	}
+	return true
+}
+
+// uncountRun takes the run of countRun back: it was good, or known to be free,
+// or it says nothing about the tickets.
+func (d *batchDeps) uncountRun() {
+	r := &d.filer.retry
+	d.filer.mu.Lock()
+	defer d.filer.mu.Unlock()
+	if n := len(r.failures); n > 0 {
+		r.failures = r.failures[:n-1]
+	}
+	if err := d.saveFailedRunsLocked(); err != nil {
+		d.logErr("failed runs cannot be written", err)
+	}
+}
+
 // runFailed keeps a failed run, and says so when it was one too many.
 func (d *batchDeps) runFailed(why batchFailure, cost float64, tickets []batchFetched) (giveUp bool) {
+	if why == batchNotStarted || cost == 0 {
+		d.uncountRun()
+	}
 	now := d.store.clock()
 	d.filer.mu.Lock()
 	giveUp = d.filer.retry.failed(why, cost, tickets, now)
-	paused := len(d.filer.retry.failures) >= batchFailedRunsMax
+	paused := d.filer.retry.failedRuns(now) >= batchFailedRunsMax
 	d.filer.mu.Unlock()
 	if paused {
 		d.logf("filing paused: %d failed runs in %.0f h", batchFailedRunsMax, batchFailedRunsIn.Hours())
@@ -150,6 +263,7 @@ func (d *batchDeps) runFailed(why batchFailure, cost float64, tickets []batchFet
 }
 
 func (d *batchDeps) runGood(tickets []batchFetched) {
+	d.uncountRun()
 	d.filer.mu.Lock()
 	defer d.filer.mu.Unlock()
 	d.filer.retry.good(tickets)

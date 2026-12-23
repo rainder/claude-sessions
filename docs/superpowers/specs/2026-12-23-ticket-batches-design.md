@@ -221,7 +221,9 @@ command, so the rule still holds.
 | `Ctrl+R` on a new ticket for an area whose PR is in review | A new session starts with the next batch. |
 | One member is blocked or stale at launch | It stays behind. The rest start. |
 | FLEET is down | Tickets are still filed and still group. Nothing starts by itself. |
-| A filing run fails | The poll files the ticket later. Until then it starts alone. |
+| A filing run fails | The poll files the ticket later. Until then it starts alone. After three failures alone a ticket rests 30 minutes, then 2 hours, then 6 hours. |
+| 12 paid runs fail in 24 hours | Filing pauses, also after a restart. The last 4 of them are kept for tickets that do not rest. |
+| `cu` prints another format | After three unreadable tickets in a row all reading waits 1, 5, then 15 minutes. |
 | The workstation is down | The launch fails, as today. |
 
 ## Rollout

@@ -494,6 +494,7 @@ targets, so it would be a no-op that reads as protection.
 - `~/.config/claude-sessions/devices.json` — registered push devices (0600)
 - `~/.config/claude-sessions/ticket-batches.json` — the switches of the ticket batches
 - `~/.claude/fleet/batches.json` — the ticket batches; change it with `claude-sessions batch` only
+- `batch-failed-runs.json` in the state directory — the failed filing runs of the last 24 h, which count toward the daily limit
 - `~/.config/claude-sessions/host-id` — stable identifier for this host
 
 ## License

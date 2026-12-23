@@ -27,6 +27,7 @@ import (
 // The errors of this file hold no path and no ClickUp id: they can be logged.
 
 const (
+	batchBadReads     = 3                   // in a row, then cu may have a new format
 	batchGroupWait    = 3 * time.Minute     // a young trigger file holds the others this long
 	batchBackupWait   = 2 * time.Minute     // an event has this long to come before the poll's ticket counts
 	batchFailedKeep   = 24 * time.Hour      // then a failed read is forgotten
@@ -94,6 +95,7 @@ type batchFiler struct {
 	firstSeen map[string]time.Time    // task id -> since when the snapshot has it
 	failed    map[string]batchBackoff // task id -> its failed reads
 	stopped   batchBackoff            // the failures that stopped all reading
+	badReads  int                     // with an output that is no ticket, since the last good read
 
 	// The filing run (batch_run.go).
 	running bool
@@ -245,6 +247,7 @@ func (s *server) batchCandidates(now time.Time) []string {
 		d.logErr("backlog snapshot cannot be read", snapErr) // the trigger files still count
 	}
 
+	d.loadFailedRuns()
 	open, closed := l.ticketTaskIDs(snap)
 	hasTrigger := map[string]bool{}
 	var fresh []batchTrigger
@@ -283,20 +286,21 @@ func (s *server) batchCandidates(now time.Time) []string {
 		if left = left && at.Equal(t.mod); left {
 			tried[t.taskID] = at
 		}
-		if f.retry.alone[t.taskID].rests(now) {
+		if f.retry.rests(t.taskID, now) {
 			return true
 		}
-		if (failed || left) && !b.waits(now) {
+		_, alone := f.retry.alone[t.taskID] // also when its file was touched again
+		if (failed || left || alone) && !b.waits(now) {
 			again = append(again, t.taskID)
 		}
-		return failed || left
+		return failed || left || alone
 	})
 	f.tried = tried // the others are gone or were touched again
 	ids := append(again, settledTriggers(fresh, time.Duration(cfg.SettleSeconds)*time.Second, now)...)
 	if freshSnap {
 		for _, c := range f.waited(snap, now) {
 			end, wasDone := closed[c.ID]
-			if open[c.ID] || wasDone && !snap.At.After(end) || hasTrigger[c.ID] || f.failed[c.ID].waits(now) || f.retry.alone[c.ID].rests(now) {
+			if open[c.ID] || wasDone && !snap.At.After(end) || hasTrigger[c.ID] || f.failed[c.ID].waits(now) || f.retry.rests(c.ID, now) {
 				continue
 			}
 			if fileFromBacklog(c, snap, policy) {
@@ -432,13 +436,14 @@ func (f *batchFiler) stops(now time.Time) bool {
 }
 
 // note keeps the result of a ClickUp call. A failure that stops all reading
-// holds its ticket too: a server error can come from that ticket alone.
+// holds its ticket too: a server error can come from that ticket alone. A bad
+// output is about its ticket, until there are some in a row.
 func (f *batchFiler) note(taskID string, err error, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err == nil {
 		delete(f.failed, taskID)
-		f.stopped = batchBackoff{}
+		f.stopped, f.badReads = batchBackoff{}, 0
 		return
 	}
 	if f.failed == nil {
@@ -450,7 +455,10 @@ func (f *batchFiler) note(taskID string, err error, now time.Time) {
 		}
 	}
 	f.failed[taskID] = f.failed[taskID].failed(now)
-	if errors.Is(err, errBatchReadLater) {
+	if errors.Is(err, errClickupBadOutput) {
+		f.badReads++
+	}
+	if errors.Is(err, errBatchReadLater) || errors.Is(err, errClickupBadOutput) && f.badReads >= batchBadReads {
 		f.stopped = f.stopped.failed(now)
 	}
 }
@@ -468,7 +476,10 @@ func (s *server) fetchBatchTicket(taskID string) (batchFetched, error) {
 		// cu ends with 4 when ClickUp has no such ticket. 2 is a bad token, 3 a
 		// rate limit or a server error; these and all else can hit any ticket.
 		code := clickupFailCode(err)
-		if code == "exit 4" || errors.Is(err, errClickupBadOutput) {
+		switch {
+		case errors.Is(err, errClickupBadOutput):
+			return batchFetched{}, fmt.Errorf("ticket cannot be read: %w", errClickupBadOutput)
+		case code == "exit 4":
 			return batchFetched{}, fmt.Errorf("ticket cannot be read: %s", code)
 		}
 		return batchFetched{}, fmt.Errorf("%w: cu: %s", errBatchReadLater, code)

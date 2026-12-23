@@ -467,7 +467,7 @@ func (s *server) startFiling(cfg batchConfig) {
 		defer func() {
 			if recover() != nil {
 				d.logOnce("filing panic", "filing run panicked")
-				d.runFailed(batchNotStarted, 0, nil) // outside the run itself
+				d.filer.hold(d.store.clock()) // outside the run itself
 			}
 		}()
 		s.fileTickets(cfg, ids)
@@ -499,6 +499,13 @@ func (f *batchFiler) begin(ids []string, now time.Time) bool {
 	return true
 }
 
+// hold waits as after a failed run.
+func (f *batchFiler) hold(now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retry.hold = f.retry.hold.failed(now)
+}
+
 func (f *batchFiler) end() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -525,6 +532,9 @@ func (s *server) fileTickets(cfg batchConfig, ids []string) {
 		return
 	}
 	tickets = tickets[:batchRunFits(l.Batches, tickets)]
+	if !d.countRun() {
+		return
+	}
 	ps, spent, err := placeTickets(context.Background(), d.store.clock, cfg.Model, cfg.Effort, l.Batches, tickets)
 	cost := fmt.Sprintf("tickets=%d seconds=%.0f cost=%s", len(tickets), spent.took.Seconds(), batchCostText(spent.cost))
 	if err != nil {
@@ -538,6 +548,9 @@ func (s *server) fileTickets(cfg batchConfig, ids []string) {
 	switch {
 	case errors.Is(werr, errBatchFilingOff):
 		d.logf("filing filed=0 (switched off) %s", cost)
+		if err == nil {
+			d.uncountRun()
+		}
 	case err != nil: // given up: the run is counted already
 		if werr == nil {
 			d.logf("filing gave up on tickets=1")

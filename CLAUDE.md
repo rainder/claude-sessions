@@ -483,7 +483,10 @@ One session, one worktree and one PR for tickets that belong together. Design:
 - **A claim is good for 3 minutes**, and a launch must begin its start within
   the first one: `batchDeps.run` reads the ledger again right before it.
 - **Each filing run costs money.** A failure holds filing for 1, 5, then 15
-  minutes and halves the group; 12 paid failures in 24 h pause it. The answer is
+  minutes and halves the group; 12 paid failures in 24 h pause it, and from 8 on
+  only tickets that do not rest are asked. A run is written to
+  `batch-failed-runs.json` (state directory) before it starts and taken back
+  when it was good or free, so a restart gives no new allowance. The answer is
   untrusted: it is checked, scrubbed and stored, never used as a path or a
   command.
 

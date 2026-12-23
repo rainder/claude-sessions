@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -970,4 +971,49 @@ func TestBatchFilerDefaultPaths(t *testing.T) {
 	if got, want := batchTextPathDefault(), filepath.Join(home, ".local", "state", "claude-sessions", "batch-text"); got != want {
 		t.Errorf("texts %q, want %q", got, want)
 	}
+}
+
+// A cu that prints something else now must not be asked for every ticket.
+func TestBatchReadStopsOnBadOutput(t *testing.T) {
+	r := newFilerRig(t)
+	read := func(id string, stopped bool) {
+		t.Helper()
+		if _, err := r.say.s.batchRead(id); err == nil || errors.Is(err, errBatchReadLater) != stopped {
+			t.Errorf("read of %s: %v", id, err)
+		}
+	}
+	id := func(n int) string { return fmt.Sprintf("x%d", n) }
+	for n := range 30 {
+		r.cu[id(n)] = "a new format"
+	}
+	read(id(1), false)
+	read(id(2), false)
+	r.cuErr = exitErr(t, 4) // no such ticket: not about the format
+	read(id(3), false)
+	r.cuErr = nil
+	read(id(4), false)
+	n := 5
+	for _, wait := range []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 15 * time.Minute} {
+		reads := len(r.reads)
+		r.now = r.now.Add(wait - time.Second)
+		read(id(n), true)
+		if len(r.reads) != reads {
+			t.Errorf("a read before %v", wait)
+		}
+		r.now = r.now.Add(time.Second)
+		read(id(n), false) // one, and it is bad too
+		n++
+		read(id(n), true)
+	}
+
+	// One good read ends it.
+	r.now = r.now.Add(15 * time.Minute)
+	r.cu["a1"] = cuText("DR-1", "x")
+	if _, err := r.say.s.batchRead("a1"); err != nil {
+		t.Fatal(err)
+	}
+	read(id(20), false)
+	read(id(21), false)
+	read(id(22), false)
+	read(id(23), true)
 }

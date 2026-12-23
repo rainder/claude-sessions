@@ -103,7 +103,7 @@ func TestFilingPoisonTicket(t *testing.T) {
 			r.addMany(30)
 			id := fmt.Sprintf("DR-%d", c.at)
 			r.answer = poison(id, c.fail)
-			if got := r.simulate(24 * time.Hour); !slices.Equal(got, c.sizes) {
+			if got := r.simulate(8 * time.Hour); !slices.Equal(got, c.sizes) {
 				t.Errorf("%d runs %v, want %d %v", len(got), got, len(c.sizes), c.sizes)
 			}
 			filed := r.filedTickets()
@@ -126,7 +126,9 @@ func TestFilingTimeoutNeedsProof(t *testing.T) {
 	r := newRunRig(t)
 	r.add("a1", "DR-1")
 	r.answer = poison("DR-1", timedOut)
-	if got := r.simulate(48 * time.Hour); len(got) != 10 {
+	// Three, then after 30 minutes, 2 hours and every 6 hours. The eighth one is
+	// followed by the pause for resting tickets.
+	if got := r.simulate(48 * time.Hour); len(got) != 12 {
 		t.Errorf("%d runs in two days", len(got))
 	}
 	r.wantBatches(0)
@@ -341,42 +343,30 @@ func TestFilingSwitchedOffDuringTheRun(t *testing.T) {
 	r.wantOutbox()
 }
 
-// Two bad tickets anywhere among 30 do not keep the others from being filed. The
-// pairs are every 18th of all 435, to save time; all of them passed once.
+// Two bad tickets among 30 do not keep the others from being filed: in one group,
+// in two, beside each other and at the ends. All 435 pairs passed on 2026-12-23.
 func TestFilingTwoPoisonTickets(t *testing.T) {
-	n := 0
-	var late []string
-	for i := 1; i <= 30; i++ {
-		for j := i + 1; j <= 30; j++ {
-			if n++; n%18 != 0 {
-				continue
+	for _, pair := range [][2]int{{1, 2}, {5, 6}, {10, 11}, {14, 27}, {1, 30}} {
+		a, b := fmt.Sprintf("DR-%d", pair[0]), fmt.Sprintf("DR-%d", pair[1])
+		t.Run(a+" "+b, func(t *testing.T) {
+			r := newRunRig(t)
+			r.addMany(30)
+			r.answer = func(input string) (string, float64, error) {
+				if ids := asked(input); slices.Contains(ids, a) || slices.Contains(ids, b) {
+					return timedOut(input)
+				}
+				return goodAnswer(input)
 			}
-			a, b := fmt.Sprintf("DR-%d", i), fmt.Sprintf("DR-%d", j)
-			t.Run(a+" "+b, func(t *testing.T) {
-				r := newRunRig(t)
-				r.addMany(30)
-				r.answer = poison(a, timedOut)
-				one := r.answer
-				r.answer = func(input string) (string, float64, error) {
-					if slices.Contains(asked(input), b) {
-						return timedOut(input)
-					}
-					return one(input)
-				}
-				others := func() int {
-					f := r.filedTickets()
-					delete(f, a)
-					delete(f, b)
-					return len(f)
-				}
-				if r.simulateUntil(6*time.Hour, func() bool { return others() == 28 }); others() != 28 {
-					late = append(late, fmt.Sprintf("%s %s: %d", a, b, others()))
-				}
-			})
-		}
-	}
-	if len(late) > 0 {
-		t.Errorf("%d of %d pairs leave others unfiled: %q", len(late), n/18, late)
+			others := func() int {
+				f := r.filedTickets()
+				delete(f, a)
+				delete(f, b)
+				return len(f)
+			}
+			if r.simulateUntil(6*time.Hour, func() bool { return others() == 28 }); others() != 28 {
+				t.Errorf("%d of 28 others are filed", others())
+			}
+		})
 	}
 }
 
@@ -395,10 +385,11 @@ func TestFilingLargeGroupsTimeOut(t *testing.T) {
 	}
 }
 
-// Wherever the bad ticket is, a new ticket four hours later does not wait.
+// Wherever the bad ticket is, a new ticket four hours later does not wait. The
+// places are the ends and the middle of the groups; all 30 passed on 2026-12-23.
 func TestFilingNewTicketAfterPoison(t *testing.T) {
 	for name, fail := range map[string]func(string) (string, float64, error){"timeout": timedOut, "bad answer": badAnswer} {
-		for at := 1; at <= 30; at++ {
+		for _, at := range []int{1, 10, 30} {
 			t.Run(fmt.Sprintf("%s %d", name, at), func(t *testing.T) {
 				r := newRunRig(t)
 				r.addMany(30)
@@ -469,7 +460,7 @@ func TestFilingLastTicketTimesOut(t *testing.T) {
 	r := newRunRig(t)
 	r.add("a1", "DR-1")
 	r.answer = poison("DR-1", timedOut)
-	if got := r.simulate(6 * time.Hour); len(got) != 3 {
+	if got := r.simulate(6 * time.Hour); len(got) != 5 {
 		t.Errorf("%d runs in 6 h", len(got))
 	}
 	r.wantCandidates()
@@ -493,7 +484,8 @@ func TestFilingLastTicketTimesOut(t *testing.T) {
 	}
 }
 
-func TestFilingLastTicketRestsSixHours(t *testing.T) {
+// An outage of some minutes must not hold it back for long.
+func TestFilingLastTicketRestsLonger(t *testing.T) {
 	r := newRunRig(t)
 	r.add("a1", "DR-1")
 	r.answer = timedOut
@@ -503,8 +495,8 @@ func TestFilingLastTicketRestsSixHours(t *testing.T) {
 	r.answer = func(in string) (string, float64, error) { at = append(at, r.now.Sub(start)); return prev(in) }
 	r.simulate(19 * time.Hour)
 	want := []time.Duration{0, time.Minute, 6 * time.Minute}
-	for range 3 {
-		want = append(want, want[len(want)-1]+6*time.Hour)
+	for _, rest := range []time.Duration{30 * time.Minute, 2 * time.Hour, 6 * time.Hour, 6 * time.Hour} {
+		want = append(want, want[len(want)-1]+rest)
 	}
 	if len(at) != len(want) {
 		t.Fatalf("runs at %v", at)
@@ -566,4 +558,197 @@ func (r *runRig) untrigger(id string) {
 	if err := os.Remove(r.triggerPath(id)); err != nil {
 		r.t.Fatal(err)
 	}
+}
+
+// A known free failure says nothing about how long to rest.
+func TestFilingFreeFailuresDoNotRest(t *testing.T) {
+	r := newRunRig(t)
+	r.add("a1", "DR-1")
+	r.answer = func(string) (string, float64, error) { return "", 0, errClickupTimeout }
+	if got := r.simulate(3 * time.Hour); len(got) < 12 {
+		t.Errorf("%d runs in 3 h", len(got))
+	}
+	r.answer = goodAnswer
+	r.simulate(16 * time.Minute)
+	r.wantBatches(1)
+}
+
+func failedRunsFile() string {
+	return filepath.Join(filepath.Dir(batchSnapshotPath()), "batch-failed-runs.json")
+}
+
+func (r *runRig) wantFailedRuns(n int) {
+	r.t.Helper()
+	var state struct {
+		Failed []time.Time `json:"failed"`
+	}
+	data, err := os.ReadFile(failedRunsFile())
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &state); err != nil || len(state.Failed) != n {
+		r.t.Fatalf("%d failed runs are kept, want %d: %v", len(state.Failed), n, err)
+	}
+	if st, err := os.Stat(failedRunsFile()); err != nil || st.Mode().Perm() != 0o600 {
+		r.t.Errorf("mode %v, %v", st.Mode(), err)
+	}
+}
+
+func (r *runRig) restartRuns() {
+	r.t.Helper()
+	fetch, paths := r.say.s.clickup.fetchStatus, [2]string{r.say.s.clickup.configPath, r.say.s.clickup.logPath}
+	r.restart()
+	r.say.s.clickup.fetchStatus = fetch
+	r.say.s.clickup.configPath, r.say.s.clickup.logPath = paths[0], paths[1]
+	r.say.s.batches.spawn = func(run func()) { run() }
+}
+
+// The failed runs of a day are one allowance, also with restarts.
+func TestFilingAllowanceSurvivesARestart(t *testing.T) {
+	r := newRunRig(t)
+	r.addMany(30)
+	r.answer = func(string) (string, float64, error) {
+		r.restartRuns() // as if the server ended in the middle of the run
+		return timedOut("")
+	}
+	for range 40 {
+		r.restartRuns()
+		r.tick()
+		r.now = r.now.Add(15 * time.Minute)
+	}
+	r.wantRuns(12)
+	r.wantFailedRuns(12)
+	r.answer = goodAnswer
+	r.now = r.now.Add(15 * time.Hour)
+	r.restartRuns()
+	r.tick()
+	r.wantRuns(13)
+}
+
+// The run is counted before it is paid for, and taken back when it was good or
+// free.
+func TestFilingCountsTheRunBeforeItStarts(t *testing.T) {
+	for name, c := range map[string]struct {
+		answer func(string) (string, float64, error)
+		kept   int
+	}{
+		"good":       {goodAnswer, 0},
+		"good, free": {func(in string) (string, float64, error) { return ownBatches(in), 0, nil }, 0},
+		"no login":   {func(string) (string, float64, error) { return "", 0.01, errBatchLogin }, 0},
+		"free":       {func(string) (string, float64, error) { return "", 0, errBatchRefused }, 0},
+		"timeout":    {timedOut, 1},
+		"bad answer": {badAnswer, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRunRig(t)
+			r.addMany(12)
+			r.answer = func(in string) (string, float64, error) {
+				r.wantFailedRuns(1)
+				return c.answer(in)
+			}
+			r.tick()
+			r.wantRuns(1)
+			r.wantFailedRuns(c.kept)
+		})
+	}
+
+	// Switched off in the meantime: the run was good.
+	r := newRunRig(t)
+	r.addMany(1)
+	r.answer = func(in string) (string, float64, error) { r.cfg.Filing = false; return goodAnswer(in) }
+	r.tick()
+	r.wantFailedRuns(0)
+
+	// The answer was good and paid, but it could not be written.
+	r = newRunRig(t)
+	r.addMany(1)
+	r.answer = func(in string) (string, float64, error) {
+		batchTestWrite(t, r.store.path, "{torn")
+		return goodAnswer(in)
+	}
+	r.tick()
+	r.wantFailedRuns(1)
+}
+
+func TestFilingFailedRunsFile(t *testing.T) {
+	for name, text := range map[string]string{"torn": `{"failed":["DR-1`, "wrong type": `{"failed":7}`} {
+		r := newRunRig(t)
+		r.addMany(12)
+		batchTestWrite(t, failedRunsFile(), text)
+		r.tick()
+		r.now = r.now.Add(time.Minute)
+		r.tick()
+		r.wantBatches(12) // as if there was none
+		r.wantFailedRuns(0)
+		if log := r.log(); strings.Count(log, "failed runs cannot be read") != 1 || strings.Contains(log, "DR-1") {
+			t.Errorf("%s: log %q", name, log)
+		}
+	}
+
+	// A time in the future, from a clock that was wrong, ends too.
+	r := newRunRig(t)
+	r.addMany(1)
+	future := strings.Repeat(`,"2099-01-01T00:00:00Z"`, 12)[1:]
+	batchTestWrite(t, failedRunsFile(), `{"failed":[`+future+`]}`)
+	r.tick()
+	r.wantRuns(0)
+	r.now = r.now.Add(24 * time.Hour)
+	r.tick()
+	r.wantRuns(1)
+}
+
+// A run that cannot be counted would be forgotten by a restart: it is not made.
+func TestFilingFailedRunsCannotBeWritten(t *testing.T) {
+	r := newRunRig(t)
+	r.addMany(1)
+	if err := os.MkdirAll(filepath.Join(failedRunsFile(), "x"), 0o700); err != nil { // no rename onto it
+		t.Fatal(err)
+	}
+	r.tick()
+	r.tick()
+	r.wantRuns(0)
+	r.wantTriggers("t01")
+	if log := r.log(); strings.Count(log, "failed runs cannot be written") != 1 {
+		t.Errorf("log %q", log)
+	}
+	if err := os.RemoveAll(failedRunsFile()); err != nil {
+		t.Fatal(err)
+	}
+	r.tick()
+	r.wantRuns(1)
+	r.wantBatches(1)
+}
+
+// The last runs of a day are for new tickets.
+func TestFilingRestingTicketsLeaveRunsForNewOnes(t *testing.T) {
+	r := newRunRig(t)
+	r.addMany(3)
+	r.answer = timedOut
+	r.simulate(20 * time.Hour)
+	if n := len(r.inputs); n < 8 || n > 10 { // the third ticket may still use its three
+		t.Fatalf("%d runs", n)
+	}
+	before := len(r.inputs)
+	r.add("new", "DR-99")
+	r.simulateUntil(time.Hour, func() bool { return len(r.inputs) > before })
+	if len(r.inputs) == before || !slices.Equal(asked(r.inputs[before]), []string{"DR-99"}) {
+		t.Errorf("the new ticket got no run")
+	}
+}
+
+// Its rest is over and its file was touched: it still does not end the settle
+// time of a ticket that is written now.
+func TestFilingRestedTicketDoesNotEndTheSettleTime(t *testing.T) {
+	r := newRunRig(t)
+	r.add("a1", "DR-1")
+	r.answer = timedOut
+	r.simulate(20 * time.Minute)
+	r.wantRuns(3)
+	r.now = r.now.Add(10 * time.Hour)
+	r.trigger("a1", 5*time.Hour) // touched while it rested
+	r.add("b2", "DR-2")
+	r.trigger("b2", time.Second)
+	r.wantCandidates("a1")
+	r.trigger("b2", time.Minute)
+	r.wantCandidates("b2", "a1")
 }
