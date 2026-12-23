@@ -100,8 +100,6 @@ var errNoBatchChange = errors.New("no change")
 // of the ledger, and a tick that changes nothing writes nothing.
 func (s *server) batchTick() {
 	d := &s.batches
-	lost := d.lost
-	d.lost = nil // only two ticks in a row count
 	cfg, err := d.loadConfig()
 	if err != nil {
 		d.logErr("config cannot be read", err)
@@ -123,15 +121,17 @@ func (s *server) batchTick() {
 		return
 	}
 
-	// A batch whose session id is missing for the second time may get another.
-	gone := map[string]bool{}
-	d.lost = map[string]string{}
+	// The live sessions, and those the started batches record.
+	pids := map[string]int{}
 	for i := range seen.Batches {
-		if b := &seen.Batches[i]; b.started() && b.SessionID != "" && !slices.ContainsFunc(sessions, b.hasIDOf) {
-			d.lost[b.ID] = b.SessionID
-			gone[b.ID] = lost[b.ID] == b.SessionID
+		if b := &seen.Batches[i]; b.started() {
+			pids[b.SessionID] = d.pids[b.SessionID]
 		}
 	}
+	for _, s := range sessions {
+		pids[s.SessionID] = s.PID
+	}
+	d.pids = pids
 
 	// update runs change under the lock. Another process may have made it by now.
 	update := func(change func(l *batchLedger) bool) bool {
@@ -148,7 +148,7 @@ func (s *server) batchTick() {
 		return false
 	}
 	settle := func(l *batchLedger) bool {
-		followed := l.followSessions(seen, sessions, gone)
+		followed := l.followSessions(seen, sessions, pids)
 		return l.dropMessages(d.sent) || followed
 	}
 	if settle(&seen) && !update(settle) {
@@ -200,20 +200,22 @@ func (b *ticketBatch) record(s Session) {
 }
 
 // followSessions records the live session of each started batch: a rename or a
-// migrate changes its tmux name, a /clear its id. gone holds the batches whose
-// stored id may be replaced: the only row in the tmux session is the new one. A
-// batch that changed after seen was loaded is left for the next tick: the
+// migrate changes its tmux name, a /clear its id. A /clear keeps the process:
+// the only row in the tmux session replaces a stored id when it has the PID
+// that pids holds for that id. Without a known PID the batch keeps its record.
+// A batch that changed after seen was loaded is left for the next tick: the
 // session list, read right after seen, may be older than what the batch says
 // now.
-func (l *batchLedger) followSessions(seen batchLedger, sessions []Session, gone map[string]bool) (changed bool) {
+func (l *batchLedger) followSessions(seen batchLedger, sessions []Session, pids map[string]int) (changed bool) {
 	// All rows first: a batch changed here must not count against the next one.
 	rows := make([]int, len(l.Batches))
 	for i := range l.Batches {
 		b := &l.Batches[i]
-		if gone[b.ID] {
-			rows[i] = l.onlyRow(b, sessions)
-		} else {
-			rows[i] = l.ownRow(b, sessions)
+		rows[i] = l.ownRow(b, sessions)
+		if pid := pids[b.SessionID]; rows[i] < 0 && b.SessionID != "" && pid != 0 {
+			if at := l.onlyRow(b, sessions); at >= 0 && sessions[at].PID == pid {
+				rows[i] = at
+			}
 		}
 	}
 	for i, row := range rows {

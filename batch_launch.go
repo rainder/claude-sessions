@@ -65,7 +65,7 @@ type batchDeps struct {
 	sleep func(time.Duration)  // nil = time.Sleep
 	logAt map[string]time.Time // last log line per key
 	sent  []batchMessage       // typed, but still in the ledger
-	lost  map[string]string    // batch id -> its session id that the last tick's list did not have
+	pids  map[string]int       // session id -> its PID when the loop last saw it
 }
 
 func (d *batchDeps) loadConfig() (batchConfig, error) {

@@ -110,30 +110,50 @@ func TestBatchTickLearnsSessionID(t *testing.T) {
 	}
 }
 
-// A /clear gives the session a new id. It counts once the old one was missing
-// in two ticks in a row.
+// A /clear keeps the process and gives the session a new id.
 func TestBatchTickClear(t *testing.T) {
-	r := newWorkerRig(t)
-	// The session works on two batches; both follow it.
-	r.seed(
-		ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "old", CWD: "/old", Tickets: []batchTicket{joined("DR-1")}},
-		ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "old", CWD: "/old", Tickets: []batchTicket{joined("DR-2")}},
-	)
-	r.queue("b1", "hello")
-	r.live = []Session{liveSession("new", "a")}
-	r.tick()
-	for _, id := range []string{"b1", "b2"} {
-		if b := r.batch(id); b.SessionID != "old" || b.CWD != "/old" {
-			t.Errorf("one tick replaced the id: %+v", b)
+	setup := func() *workerRig {
+		r := newWorkerRig(t)
+		// The session works on two batches; both follow it.
+		r.seed(
+			ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "old", CWD: "/old", Tickets: []batchTicket{joined("DR-1")}},
+			ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "old", CWD: "/old", Tickets: []batchTicket{joined("DR-2")}},
+		)
+		r.live = []Session{{PID: 7, SessionID: "old", Tmux: "a:0.0", CWD: "/old", Status: "idle"}}
+		r.tick()
+		r.queue("b1", "hello")
+		return r
+	}
+	want := func(r *workerRig, sid, cwd string) {
+		t.Helper()
+		for _, id := range []string{"b1", "b2"} {
+			if b := r.batch(id); b.SessionID != sid || b.CWD != cwd {
+				t.Errorf("batch = %+v, want %s %s", b, sid, cwd)
+			}
 		}
 	}
+	cleared := Session{PID: 7, SessionID: "new", Tmux: "a:0.0", CWD: "/x", Status: "idle"}
+
+	r := setup()
+	r.live = nil
+	r.tick() // no row for one poll
+	r.live = []Session{cleared}
+	r.tick()
+	want(r, "new", "/x")
+	r.wantTyped("hello")
+
+	// This server never saw the old id's process.
+	r = setup()
+	r.restart()
+	r.live = []Session{cleared}
+	for range 3 {
+		r.tick()
+	}
+	want(r, "old", "/old")
 	r.wantTyped()
+	r.wantOutbox("b1|hello")
+	r.ok("begin", "DR-1", "--tmux", "a")
 	r.tick()
-	for _, id := range []string{"b1", "b2"} {
-		if b := r.batch(id); b.SessionID != "new" || b.CWD != "/x" {
-			t.Errorf("batch = %+v", b)
-		}
-	}
 	r.wantTyped("hello")
 }
 
@@ -145,14 +165,18 @@ func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
 		return b.SessionID + " " + b.Tmux + " " + b.CWD
 	}
 
-	// s1 is gone for one poll, or has just exited.
+	// s1 exits, and other stays alone in main.
 	r := newWorkerRig(t)
 	r.seed(ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}})
+	r.live = []Session{other, liveSession("s1", "main")}
+	r.tick()
 	r.queue("b1", "hello")
 	r.live = []Session{other}
-	r.tick()
+	for range 4 {
+		r.tick()
+	}
 	if got := record(r, "b1"); got != "s1 main /x" {
-		t.Fatalf("b1 = %q", got)
+		t.Errorf("b1 = %q", got)
 	}
 	rows := []Session{other}
 	r.say.s.overlayTickets(rows)
@@ -160,19 +184,18 @@ func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
 		t.Errorf("other shows %v", rows[0].Tickets)
 	}
 	r.wantTyped()
-	r.live = []Session{other, liveSession("s1", "main")}
-	r.tick()
-	r.wantTyped("hello")
-	r.live = []Session{other}
-	r.tick() // missing in two ticks, but not in a row
-	if got := record(r, "b1"); got != "s1 main /x" {
-		t.Errorf("b1 = %q", got)
+	r.wantOutbox("b1|hello")
+	r.live = nil
+	if l := r.launch("DR-1"); l.Action != launchResume || l.old.SessionID != "s1" {
+		t.Errorf("launch = %s of %q, want a resume of s1", l.Action, l.old.SessionID)
 	}
 
-	// Two rows, neither with the id: nobody can tell which is the heir.
-	r.live = []Session{other, liveSession("third", "main")}
+	// Two rows, neither with the id.
+	r = newWorkerRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}})
+	r.live = []Session{{PID: 7, SessionID: "s1", Tmux: "main:0.0", CWD: "/x"}}
 	r.tick()
-	r.tick()
+	r.live = []Session{other, {PID: 7, SessionID: "third", Tmux: "main:0.0", CWD: "/x"}}
 	r.tick()
 	if got := record(r, "b1"); got != "s1 main /x" {
 		t.Errorf("b1 = %q", got)
@@ -186,9 +209,10 @@ func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
 		ticketBatch{Stage: batchStarting, Tmux: "main", Tickets: []batchTicket{joined("DR-3")}},
 	)
 	r.queue("b1", "hello")
+	// One process had both ids, so only the other batch's record says no.
+	r.live = []Session{{PID: other.PID, SessionID: "s1", Tmux: "main:1.0", CWD: "/x", Status: "busy", WaitingFor: "dialog"}}
+	r.tick()
 	r.live = []Session{other}
-	r.tick()
-	r.tick()
 	r.tick()
 	if got := record(r, "b1"); got != "s1 main /x" {
 		t.Errorf("b1 = %q", got)
@@ -209,13 +233,14 @@ func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
 func TestBatchTickNewSessionInSameTmux(t *testing.T) {
 	r := newWorkerRig(t)
 	r.seed(ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "old", Tool: toolGrok, CWD: "/old", Tickets: []batchTicket{joined("DR-1")}})
-	r.live = []Session{{Tmux: "a:0.0", CWD: "/w"}}
+	r.live = []Session{{PID: 7, SessionID: "old", Tmux: "a:0.0", CWD: "/old", Tool: toolGrok}}
+	r.tick()
+	r.live = []Session{{PID: 7, Tmux: "a:0.0", CWD: "/w"}}
 	r.tick()
 	if b := r.batch("b1"); b.SessionID != "old" || b.CWD != "/old" || b.Tool != toolGrok {
 		t.Errorf("a row without an id changed the batch: %+v", b)
 	}
-	r.live = []Session{{SessionID: "new", Tmux: "a:0.0", CWD: "/w"}}
-	r.tick()
+	r.live = []Session{{PID: 7, SessionID: "new", Tmux: "a:0.0", CWD: "/w"}}
 	r.tick()
 	if b := r.want("b1", batchReview, "DR-1+"); b.SessionID != "new" || b.CWD != "/w" || b.Tool != "" {
 		t.Errorf("batch = %+v", b)
