@@ -170,6 +170,11 @@ What the run and FLEET follow:
 
 - Tickets belong together when they share a rule, a file region or an invariant, or when one depends on
   another in the same area. The same engine is a tie-breaker (it saves a re-read), not a reason.
+- **[Andy, 2026-12-23]** Small fixes also belong together when they are about the same document type, or
+  the same processing step in the same files, even with different causes. On the 19 tickets that both
+  trials had, this gave 13 batches and the first rule 18.
+- A ticket that waits for an answer, a decision or another team stays alone, marked unsure. Filing adds
+  nothing to a batch with an unsure ticket that no session has yet. A `batch move` to a batch clears the mark.
 - **[Andy]** No limit on the number of tickets. Tiers can be mixed. This replaces "up to 3 tickets",
   "same model tier" and "each ticket gets its own PR" in FLEET's `standing-rules.md`.
 - Not filed: BIPs, tickets for other repositories, date tickets (Ruslan), `parked` or `blocked` tickets,

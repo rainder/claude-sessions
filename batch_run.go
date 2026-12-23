@@ -47,10 +47,16 @@ const (
 // batchInstruction is the system prompt of the run. It replaces Claude Code's
 // own, which would add this machine's context: see claudeSystemPrompt.
 const batchInstruction = `Group software tickets that one coding session should fix in one pull request.
-Put a ticket in an open batch, or with another new ticket, when they share a rule, a
-region of a file, or an invariant, or when one depends on the other in the same area.
-The same engine number, customer or large file alone is not a reason. Read the causes,
-not only the titles. If you are not sure, give the ticket its own batch and set unsure.
+The aim is fewer pull requests: one session that reads an area of the code once fixes all
+its small tickets. Put a ticket in an open batch, or with another new ticket, when
+- they share a rule, a region of a file or an invariant, or one depends on the other, or
+- each fix is small and they are about the same document type, or the same processing step
+  in the same files. Their causes may differ.
+Give a ticket its own batch when it is large (a new data contract, a redesign), when it is
+only a data run without a code change, or when nothing else is in its area. The same engine
+number or customer alone is not a reason. Read the causes, not only the titles.
+A ticket that waits for an answer, a decision or another team stays alone: give it its own
+batch, set unsure, and put nothing with it. Do the same when you are not sure.
 Answer with one JSON object and nothing else:
 {"tickets":[{"id":"DR-1","batch":"b7","area":"<layer>: <mechanism>","files":["path"],
 "reason":"one sentence","unsure":false}]}
@@ -164,13 +170,13 @@ func batchRunCode(err error) string {
 	return clickupFailCode(err)
 }
 
-// batchOpenText lists the batches that can take a ticket. When they are too
+// batchOpenText lists the batches that the run may add a ticket to. When they are too
 // many, the oldest are left out. ids are those that it holds.
 func batchOpenText(open []ticketBatch) (text string, ids []string) {
 	var blocks []string
 	size := 0
 	for _, b := range slices.Backward(open) {
-		if !b.canJoin() {
+		if !b.takesFiled() {
 			continue
 		}
 		b = b.clean()
@@ -324,7 +330,7 @@ func applyPlacements(l *batchLedger, ps []batchPlacement, tickets []batchFetched
 	// Before the first new batch: its id is not one that the answer can mean.
 	joinable := map[string]bool{}
 	for i := range l.Batches {
-		joinable[l.Batches[i].ID] = l.Batches[i].canJoin()
+		joinable[l.Batches[i].ID] = l.Batches[i].takesFiled()
 	}
 	created := map[string]string{} // "new:1" -> batch id
 	var filed []batchTicket
