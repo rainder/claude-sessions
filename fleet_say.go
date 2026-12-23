@@ -485,6 +485,9 @@ type fleetSayWho struct {
 	// refuseBusyGrok keeps an automatic sender from pressing Enter into a
 	// busy Grok turn. A page send leaves it false: Enter queues the text.
 	refuseBusyGrok bool
+	// leftoverOnly submits the text when it is this server's leftover in the
+	// box, and never types it: no_leftover when it is not there any more.
+	leftoverOnly bool
 }
 
 var fleetSayFLEET = fleetSayWho{subject: "FLEET", pane: "the FLEET pane", paneLog: true}
@@ -557,6 +560,9 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	}
 	pane := tmuxExactTarget(row.Tmux) // "=" so a gone session never prefix-matches another
 	key := tmuxSessionPart(row.Tmux)
+	if who.leftoverOnly && f.leftover[key].text != text {
+		return refuse("no_leftover", "")
+	}
 	sc := s.fleetPaneSeams()
 	screen, err := sc.capture(pane)
 	if err != nil {
@@ -586,6 +592,9 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 		return refuse("input_busy", "input box not empty")
 	}
 	delete(f.leftover, key) // an empty box holds no leftover
+	if who.leftoverOnly {
+		return refuse("no_leftover", "")
+	}
 	if mode, err := sc.inMode(pane); err != nil {
 		return refuse("no_pane", "cannot read "+who.pane)
 	} else if mode {

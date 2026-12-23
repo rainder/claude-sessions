@@ -243,6 +243,37 @@ func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
 	}
 }
 
+// One process goes from the conversation of b1 to that of b2, whose recorded tmux
+// name was old: b1 keeps its own.
+func TestBatchTickProcessSwitchesToOtherBatch(t *testing.T) {
+	r := newWorkerRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "z", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}},
+		ticketBatch{Stage: batchWorking, Tmux: "b", SessionID: "x", CWD: "/x", Tickets: []batchTicket{joined("DR-2")}},
+	)
+	live := func(sid string) {
+		r.live = []Session{{PID: 100, SessionID: sid, Tmux: "a:0.0", CWD: "/x", Status: "idle"}}
+	}
+	live("z")
+	r.tick()
+	r.queue("b1", "hello")
+	live("x")
+	for i := range 4 {
+		r.tick()
+		if b1, b2 := r.batch("b1"), r.batch("b2"); b1.SessionID != "z" || b2.SessionID != "x" || b2.Tmux != "a" {
+			t.Fatalf("tick %d: b1 %s, b2 %s in %s", i+1, b1.SessionID, b2.SessionID, b2.Tmux)
+		}
+	}
+	r.wantTyped()
+	r.wantOutbox("b1|hello")
+	live("z")
+	r.tick()
+	r.wantTyped("hello")
+	if b2 := r.batch("b2"); b2.SessionID != "x" {
+		t.Errorf("b2 %s", b2.SessionID)
+	}
+}
+
 // One of the two batches of a session changes while the list is read, so it
 // follows a /clear later than the other one, here after a second /clear.
 func TestBatchTickClearFollowedApart(t *testing.T) {
@@ -277,6 +308,17 @@ func TestBatchTickClearFollowedApart(t *testing.T) {
 		if b1, b2 := r.batch("b1"), r.batch("b2"); b1.SessionID != last || b2.SessionID != last {
 			t.Errorf("b1 %s, b2 %s, want %s", b1.SessionID, b2.SessionID, last)
 		}
+		r.tick() // no batch records an old id any more
+		if n := len(r.say.s.batches.moves); n != 0 {
+			t.Errorf("%d moves kept", n)
+		}
+		release := r.holdLock()
+		live("unwritten")
+		r.tick()
+		if n := len(r.say.s.batches.moves); n != 0 {
+			t.Errorf("%d moves kept of a failed write", n)
+		}
+		release()
 		r.wantTyped("hello")
 	}
 }
@@ -578,6 +620,81 @@ func TestBatchOutboxEnterFailed(t *testing.T) {
 	if r.say.enters != 2 {
 		t.Errorf("enters %d", r.say.enters)
 	}
+}
+
+// No other send may come, so the next ticks submit the text themselves.
+func TestBatchOutboxLoneLeftover(t *testing.T) {
+	const text = "Batch b1: DR-2 joined this session."
+	setup := func() (*workerRig, *fakePane) {
+		r, p := newWorkerRig(t), &fakePane{}
+		p.install(r.say)
+		r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}})
+		r.live = []Session{liveSession("s1", "a")}
+		r.queue("b1", text)
+		press := r.say.s.fleet.pressEnter
+		r.say.s.fleet.pressEnter = func(string) error { return errors.New("tmux") }
+		r.tick()
+		r.say.s.fleet.pressEnter = press
+		r.wantOutbox()
+		if p.box != text {
+			t.Fatalf("box %q", p.box)
+		}
+		return r, p
+	}
+	check := func(name string, r *workerRig, p *fakePane, enters int, box string) {
+		t.Helper()
+		if len(p.typed) != 1 || p.enters != enters || p.box != box {
+			t.Errorf("%s: typed %q enters %d box %q, want %d enters and box %q", name, p.typed, p.enters, p.box, enters, box)
+		}
+	}
+
+	r, p := setup()
+	r.tick()
+	r.tick()
+	check("submitted once", r, p, 1, "")
+
+	// The batch is done, and nothing else is in the ledger.
+	r, p = setup()
+	batchTestUpdate(t, r.store, func(l *batchLedger) error { l.batchByID("b1").Stage = batchDone; return nil })
+	r.tick()
+	check("done batch", r, p, 1, "")
+
+	r, p = setup()
+	p.box = text + " and what else?"
+	r.tick()
+	check("changed by a person", r, p, 0, p.box)
+	p.box = ""
+	r.tick()
+	p.box = text // typed by a person, not by the server
+	r.tick()
+	check("typed by a person", r, p, 0, text)
+
+	// Another sender's text is not the loop's to submit.
+	r, p = setup()
+	other := "Andy decides: DR-1 — yes (explicit)."
+	r.say.s.fleet.leftover["a"], p.box = fleetLeftover{text: other, at: r.say.now}, other
+	r.tick()
+	check("another sender", r, p, 0, other)
+
+	r, p = setup()
+	r.live[0].Status, r.live[0].WaitingFor = "busy", "permission prompt"
+	r.tick()
+	check("dialog", r, p, 0, text)
+	r.live[0].Status, r.live[0].WaitingFor = "idle", ""
+	r.cfg.Routing = false
+	r.tick()
+	check("routing off", r, p, 0, text)
+	r.cfg.Routing = true
+	r.tick()
+	check("free again", r, p, 1, "")
+
+	// The limit of the recovery holds.
+	r, p = setup()
+	p.stuck = true
+	for range 5 {
+		r.tick()
+	}
+	check("stuck", r, p, fleetLeftoverTries, text)
 }
 
 // Only a done or a missing batch drops its message. One that waits, or whose

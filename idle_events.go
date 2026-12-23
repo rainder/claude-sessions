@@ -1067,6 +1067,10 @@ func (d *idleDeps) logGateLocked(key string) bool {
 // that refuses the event tag. code is "sent" or the refusal code; tmux names
 // the target row when one was resolved.
 func (s *server) idleDeliver(target, text string) (code, tmux string) {
+	return s.idleDeliverAs(target, text, fleetSayIdle)
+}
+
+func (s *server) idleDeliverAs(target, text string, who fleetSayWho) (code, tmux string) {
 	f := &s.fleet
 	f.sayMu.Lock()
 	defer f.sayMu.Unlock()
@@ -1106,7 +1110,6 @@ func (s *server) idleDeliver(target, text string) (code, tmux string) {
 	if res := s.fleetSayGateLocked(key); res != nil {
 		return res.Code, tmux
 	}
-	who := fleetSayIdle
 	who.logGate = func(code string) bool { return s.idle.logGateLocked("say:" + code) }
 	if res := s.fleetTypeInto(row, text, who); !res.OK {
 		return res.Code, tmux

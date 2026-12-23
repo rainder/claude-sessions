@@ -213,10 +213,9 @@ func (l *batchLedger) ownRow(b *ticketBatch, sessions []Session) int {
 
 // onlyRow is the place of the one row in the batch's tmux session, -1 when
 // there are more, or when another open batch records it. A batch that records
-// the same session as b is no other one: a session can work on two. Nor is one
-// whose session id had the row's PID in pids (followSessions; nil elsewhere):
-// it follows a /clear of that session earlier or later than b.
-func (l *batchLedger) onlyRow(b *ticketBatch, sessions []Session, pids map[string]int) int {
+// the same session as b is no other one: a session can work on two, and moves
+// tells when one of them followed a /clear before the other.
+func (l *batchLedger) onlyRow(b *ticketBatch, sessions []Session, moves sessionMoves) int {
 	name, at := tmuxSessionPart(b.Tmux), -1
 	for i, s := range sessions {
 		if name == "" || tmuxSessionPart(s.Tmux) != name {
@@ -228,8 +227,7 @@ func (l *batchLedger) onlyRow(b *ticketBatch, sessions []Session, pids map[strin
 		at = i
 	}
 	if at >= 0 && slices.ContainsFunc(l.Batches, func(o ticketBatch) bool {
-		pid := pids[o.SessionID]
-		same := tmuxSessionPart(o.Tmux) == name && (o.SessionID == b.SessionID || pid != 0 && pid == sessions[at].PID)
+		same := tmuxSessionPart(o.Tmux) == name && moves.current(o.SessionID) == moves.current(b.SessionID)
 		return o.ID != b.ID && o.Stage != batchDone && !same && o.records(sessions[at])
 	}) {
 		return -1
