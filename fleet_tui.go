@@ -919,7 +919,7 @@ func fleetLoopTimeout(st *fleetViewState, pollAt, now time.Time) time.Duration {
 // loop also checks them on every pass, so a job without a pipe still lands.
 // attach runs the terminal handoff for the a key (srv nil: this host); nil
 // turns the key off. usage is the header's account line, read before every
-// frame (nil: no bar).
+// frame; it may return nil (no bar).
 func runFleetView(src *fleetLocal, wakes []wakeFD, usage func() *accountUsageLine, attach func(srv *ServerConfig, tmux string) error) {
 	fd := int(os.Stdin.Fd())
 	dec := newInputDecoder()
