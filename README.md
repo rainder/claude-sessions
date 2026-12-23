@@ -37,6 +37,7 @@ go install github.com/rainder/claude-sessions@latest
 # or, from a clone:
 make build          # cross-compiles all archs into ./bin
 make install        # copies the current-host binary to ~/.local/bin
+make update         # git pull, then make install if there were new commits
 ```
 
 `make build` always produces all three target binaries in `./bin/`:
