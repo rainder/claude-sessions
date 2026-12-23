@@ -53,6 +53,9 @@ type clickupConfig struct {
 	PollSeconds int      `json:"pollSeconds"`
 	Cu          string   `json:"cu"`
 	Args        []string `json:"args"`
+	// EventPollSeconds replaces PollSeconds while the webhook reader is alive.
+	// 0 = off.
+	EventPollSeconds int `json:"eventPollSeconds"`
 }
 
 func defaultClickupConfig() clickupConfig {
@@ -79,6 +82,9 @@ func parseClickupConfig(data []byte) (clickupConfig, error) {
 	}
 	if c.PollSeconds < 30 || c.PollSeconds > 3600 {
 		return clickupConfig{}, errors.New("pollSeconds must be 30..3600")
+	}
+	if c.EventPollSeconds != 0 && (c.EventPollSeconds < 60 || c.EventPollSeconds > 3600) {
+		return clickupConfig{}, errors.New("eventPollSeconds must be 0 or 60..3600")
 	}
 	if c.Cu != "" && (!filepath.IsAbs(c.Cu) || filepath.Clean(c.Cu) != c.Cu) {
 		return clickupConfig{}, errors.New("cu must be an absolute, clean path")
@@ -659,6 +665,7 @@ func (s *server) clickupTick() (cuOK bool) {
 	if !cfg.Enabled {
 		return false
 	}
+	asked := d.clock()
 	tickets, err := d.fetchLocked(cfg)
 	if err != nil {
 		code := clickupFailCode(err)
@@ -668,6 +675,10 @@ func (s *server) clickupTick() (cuOK bool) {
 		return false
 	}
 	cuOK = true
+	// For the ticket batches. The events do not need it, so they go on.
+	if err := saveBatchSnapshot(asked, tickets); err != nil && d.logGateLocked("snapshot:"+err.Error()) {
+		d.clickupLog("snapshot error: %v", err)
+	}
 	now := d.clock()
 	_, statePath, _ := d.paths()
 	st, missing, err := loadClickupState(statePath)
@@ -795,6 +806,9 @@ func (s *server) runClickupEvents() {
 		}
 		if poll <= 0 {
 			poll = clickupDefaultPoll
+		}
+		if cfg.EventPollSeconds > 0 && clickupEventsAlive(d.clock()) {
+			poll = cfg.EventPollSeconds
 		}
 		sleep(time.Duration(poll) * time.Second)
 	}

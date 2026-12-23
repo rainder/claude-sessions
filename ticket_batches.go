@@ -714,7 +714,8 @@ func (s batchSnapshot) ticket(ticketID, filedBy string, now time.Time) batchTick
 // batchPolicy is what the batches use of FLEET's policy file. FLEET owns the
 // file, so other keys are fine.
 type batchPolicy struct {
-	PausedCreators []string `json:"pausedCreators"`
+	PausedCreators []string       `json:"pausedCreators"`
+	ExcludedLists  map[string]any `json:"excludedLists"` // by ClickUp list id; the value is its name
 }
 
 // loadBatchPolicy reads the policy. A missing file is a zero value.

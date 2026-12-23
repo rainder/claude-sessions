@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -63,11 +64,13 @@ type batchDeps struct {
 
 	// The rest is the server loop's (batch_worker.go).
 	sleep func(time.Duration)      // nil = time.Sleep
+	logMu sync.Mutex               // guards logAt: the filing runs beside the tick
 	logAt map[string]time.Time     // last log line per key
 	sent  []batchMessage           // typed, but still in the ledger
 	pids  map[string]int           // session id -> its PID when the loop last saw it
 	moves sessionMoves             // the ids that the loop replaced
 	stuck map[string]fleetLeftover // target -> the message whose Enter did not take
+	filer batchFiler               // batch_filer.go
 }
 
 func (d *batchDeps) loadConfig() (batchConfig, error) {

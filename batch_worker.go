@@ -38,6 +38,8 @@ func (d *batchDeps) logf(format string, args ...any) {
 // idleLogEvery.
 func (d *batchDeps) logOnce(key, format string, args ...any) {
 	now := d.store.clock()
+	d.logMu.Lock()
+	defer d.logMu.Unlock()
 	if at, ok := d.logAt[key]; ok && now.Sub(at) < idleLogEvery {
 		return
 	}

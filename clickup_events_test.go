@@ -36,6 +36,8 @@ func newClickupRig(t *testing.T, cfg string) *clickupRig {
 	rig := &clickupRig{dir: t.TempDir(), now: time.Date(2026, 10, 14, 9, 0, 0, 0, time.UTC), out: "[]"}
 	rig.s = fleetTestServer(t, nil)
 	rig.useDir(rig.s)
+	swapBatchPath(t, &batchSnapshotPath, filepath.Join(rig.dir, "state", "batch-backlog.json"))
+	swapBatchPath(t, &batchEventsPath, filepath.Join(rig.dir, "clickup-events"))
 	if cfg != "" {
 		rig.writeConfig(t, cfg)
 	}

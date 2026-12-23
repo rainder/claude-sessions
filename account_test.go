@@ -74,6 +74,8 @@ func TestMain(m *testing.M) {
 	batchSnapshotPath = isolatedBatchPath(realHome, batchSnapshotPathDefault)
 	batchPolicyPath = isolatedBatchPath(realHome, batchPolicyPathDefault)
 	batchLogPath = isolatedBatchPath(realHome, batchLogPathDefault)
+	batchEventsPath = isolatedBatchPath(realHome, batchEventsPathDefault)
+	batchTextPath = isolatedBatchPath(realHome, batchTextPathDefault)
 	batchTmuxExists = func(string) bool { return false }
 	batchCurrentTmux = func() string { return "" }
 	_ = os.Unsetenv("GROK_HOME")
