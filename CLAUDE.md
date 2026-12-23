@@ -265,9 +265,11 @@ types into panes. Spec and plan: `docs/superpowers/`.
   the list only: `kind` still decides confirmation, `R`, `A` and push, and an
   INBOX approval draws a red `!`. Not in `cardHash`. `fleet-state.py` refuses
   an unknown value.
-- **TUI header usage** (fleet_usage_line.go): the live account's 7-day bar at
-  the right of the header row, from the main screen's hubs, never a fetch;
-  none on Vertex or Bedrock. Narrow: reset, name, then bar cells go first.
+- **TUI header usage** (fleet_usage_line.go): the 7-day bar, at the right
+  of the header row, of the account live on the host FLEET runs on
+  (`fleetHostUsageLine`; not the TUI's host): that host names the account, the
+  newest reading any hub holds for that email gives the numbers, never a
+  fetch. None when unknown or that host is on Vertex or Bedrock. Narrow: reset, name, then bar cells go first.
 - **Start FLEET:** a mutex across the handler, a 60s gap, a fresh collect,
   and a pending start blocks a second spawn (two taps must not make two
   FLEETs).

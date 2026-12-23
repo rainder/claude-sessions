@@ -17,9 +17,10 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   INBOX keeps its red mark and its confirmation. The main screen's FLEET badge
   and the page's Decide count include it.
 
-- Fleet view (TUI): the header row shows the live Claude account's 7-day usage
-  bar, from the main screen's own readings, in place of the `N approve · N
-  decide · N sent` counts. No bar while Claude runs on Vertex or Bedrock.
+- Fleet view (TUI): the header row shows the 7-day usage bar of the Claude
+  account live on the host FLEET runs on, from the main screen's own readings,
+  in place of the `N approve · N decide · N sent` counts. No bar while that
+  host runs Claude on Vertex or Bedrock.
 
 - FLEET holds: `/fleet/state` gains `holds`, the model families Andy put on
   hold with a one-line reason each, cleaned from state.json's `holds` (which

@@ -1226,16 +1226,22 @@ func RunTUI(interval time.Duration) error {
 				// The badge's poll shares fleetLocal's lock with the view's
 				// jobs; paused, it never holds that lock ahead of a send.
 				fleetBadgeHub.Pause()
-				runFleetView(fleetSrc, modalWakes, func() *accountUsageLine {
-					// The main screen's own readings: no call of its own.
-					if p := claudeProviderHub.Snapshot(); p != nil && p.Provider != "" {
-						return nil // the account does not pay for this host
+				runFleetView(fleetSrc, modalWakes, func(host string) *accountUsageLine {
+					// The main screen's own readings, no call of its own. The
+					// hubs keep polling while the view is open; `remotes` does
+					// not move, so the hosts are read again here.
+					var local AccountUsage
+					if au := usageHub.Snapshot(); au != nil {
+						local = *au
 					}
-					au := usageHub.Snapshot()
-					if au == nil {
-						return nil
+					var provider claudeProviderInfo
+					if p := claudeProviderHub.Snapshot(); p != nil {
+						provider = *p
 					}
-					return fleetLiveUsageLine(dedupeAccounts(*au, nil, remotes))
+					hosts := sortRemotes(hub.Snapshot(), sortMode, groupSortOn)
+					hosts = overlayRemoteUsage(hosts, remoteUsageHub.Snapshot())
+					hosts = overlayRemoteCachedUsage(hosts, remoteUsageHub.CachedSnapshot())
+					return fleetHostUsageLine(host, provider, local, derefKnownAccounts(knownAccountsHub.Snapshot()), hosts, time.Now())
 				}, func(srv *ServerConfig, tmux string) error {
 					ctx := makeCtx()
 					ctx.pause, ctx.resume = pauseHubs, resumeHubs

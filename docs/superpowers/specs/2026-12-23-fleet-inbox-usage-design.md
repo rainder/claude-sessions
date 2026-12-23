@@ -56,7 +56,8 @@ themselves show the cards):
 
     FLEET ● idle  state 2m ago                     work 7d ██████████░░░░░░░░░░ 48% 3d
 
-- The live Claude account of the machine that runs the TUI, from the numbers
+- The live Claude account of the host FLEET runs on (Andy, after the first
+  release; it was the TUI's machine), from the numbers
   the main screen already holds. Same colors and stale marker as there.
 - No numbers, or Claude runs on Vertex or Bedrock: no bar.
 - Narrow terminal: drop the reset time, then the account name, then shrink the
