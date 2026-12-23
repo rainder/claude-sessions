@@ -20,12 +20,12 @@ func TestSessionTickets(t *testing.T) {
 		{Session{Tmux: "spawn-dr-5187-ad-terminates-ref-30477b:0.0"}, []string{"DR-5187"}},
 		{Session{Tmux: "spawn-dr-4974-x:0.0", CWD: "/home/a/repo/.claude/worktrees/DR-5158"}, []string{"DR-4974", "DR-5158"}},
 		{Session{Tmux: "spawn-dr-5100-dr-5101-slug:1.2"}, []string{"DR-5100", "DR-5101"}},
-		// A 4-digit group after an id is another id. A 3-digit or 5-digit
-		// group is not. The hex tail is not an id. The worktree id is kept.
+		// A group of 4 or 5 digits after an id is another id. One of 3 or 6
+		// is not. The hex tail is not an id. The worktree id is kept.
 		{Session{Tmux: "spawn-dr-5241-5243-5242-extraction-tail-fc8477:0.0"}, []string{"DR-5241", "DR-5243", "DR-5242"}},
 		{Session{Tmux: "spawn-dr-5241-5243:0.0", WorktreeName: "DR-5244"}, []string{"DR-5241", "DR-5243", "DR-5244"}},
 		{Session{Tmux: "spawn-dr-5241-524-x:0.0"}, []string{"DR-5241"}},
-		{Session{Tmux: "spawn-dr-5241-52435-x:0.0"}, []string{"DR-5241"}},
+		{Session{Tmux: "spawn-dr-5241-524351-x:0.0"}, []string{"DR-5241"}},
 		{Session{Tmux: "spawn-dr-5241-5243-dr-9:0.0"}, []string{"DR-5241", "DR-5243", "DR-9"}},
 		// Order: tmux, worktree name, cwd, name; once each.
 		{Session{Tmux: "w:0.0", WorktreeName: "DR-2", CWD: "/x/dr-1", Name: "DR-2 and DR-3"}, []string{"DR-2", "DR-1", "DR-3"}},

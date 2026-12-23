@@ -60,6 +60,11 @@ type batchDeps struct {
 	store  batchStore
 	config func() (batchConfig, error)                             // nil = loadBatchConfig
 	resume func(tool, sessionID, cwd, tmux string) (string, error) // nil = resumeSessionAt
+
+	// The rest is the server loop's (batch_worker.go).
+	sleep func(time.Duration)  // nil = time.Sleep
+	logAt map[string]time.Time // last log line per key
+	sent  []batchMessage       // typed, but still in the ledger
 }
 
 // decide is decideLaunch with the host's config. Only a pickup reads it.
@@ -450,10 +455,7 @@ func (l *batchLedger) joinLive(b *ticketBatch, s Session, unfiled bool, q launch
 	if tmux == "" {
 		return batchLaunch{}, alreadyIn(q.ids[0], s)
 	}
-	b.Tmux = tmux
-	if s.SessionID != "" { // a session that just came up has none yet
-		b.SessionID, b.Tool, b.CWD = s.SessionID, s.Tool, s.CWD
-	}
+	b.record(s)
 	if b.Stage == batchWaiting {
 		// It works on the tickets in its name, and never registered.
 		b.Stage, b.ClaimedAt = batchWorking, q.now
@@ -560,6 +562,7 @@ func finishLaunch(store *batchStore, l batchLaunch, tmux string, err error) erro
 				}
 			} else {
 				b.Stage, b.Tmux, b.ClaimedAt = batchWaiting, "", time.Time{}
+				b.SessionID, b.Tool, b.CWD = "", "", "" // the server loop may have seen the session
 				for i := range b.Tickets {
 					b.Tickets[i].Joined = false
 				}

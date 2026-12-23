@@ -1,0 +1,245 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+)
+
+// The server's batch loop. Each tick writes into the ledger what the live
+// sessions of the started batches are called now, and types the waiting
+// messages into them. The messages live in the ledger's outbox, so a restart
+// loses none.
+
+const batchTickEvery = 15 * time.Second
+
+// batchLogPath is a seam like the four paths in ticket_batches.go.
+var batchLogPath = batchLogPathDefault
+
+func batchLogPathDefault() string {
+	if dir := claudeSessionsStateDir(); dir != "" {
+		return filepath.Join(dir, "ticket-batches.log")
+	}
+	return ""
+}
+
+// logf appends one line to the batch log: batch ids and codes only.
+func (d *batchDeps) logf(format string, args ...any) {
+	if path := batchLogPath(); path != "" {
+		appendFleetSayLog(path, d.store.clock().UTC().Format(time.RFC3339)+" "+fmt.Sprintf(format, args...)+"\n")
+	}
+}
+
+// logOnce is logf for what every tick would repeat: one line per key per
+// idleLogEvery.
+func (d *batchDeps) logOnce(key, format string, args ...any) {
+	now := d.store.clock()
+	if at, ok := d.logAt[key]; ok && now.Sub(at) < idleLogEvery {
+		return
+	}
+	if d.logAt == nil {
+		d.logAt = map[string]time.Time{}
+	}
+	d.logAt[key] = now
+	d.logf(format, args...)
+}
+
+// runBatches ticks forever; started by cmdServer. A panic in one tick is
+// logged and the loop goes on: it must never take the server down.
+func (s *server) runBatches() {
+	sleep := s.batches.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	for {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "ticket batches: tick failed: %v\n", r)
+				}
+			}()
+			s.batchTick()
+		}()
+		sleep(batchTickEvery)
+	}
+}
+
+// batchTick is one pass. Only runBatches calls it, one at a time. Without a
+// started batch or a message it costs one read of the ledger, and a tick that
+// changes nothing writes nothing.
+func (s *server) batchTick() {
+	d := &s.batches
+	// Read before the session list: see followSessions.
+	seen, err := d.store.Load()
+	if err != nil {
+		d.logOnce("ledger", "ledger: %v", oneLine(err))
+		return
+	}
+	if len(seen.Outbox) == 0 && !slices.ContainsFunc(seen.Batches, func(b ticketBatch) bool { return b.started() }) {
+		return
+	}
+	sessions, err := s.collectLocal()
+	if err != nil {
+		d.logOnce("list", "session list failed")
+		return
+	}
+
+	now := seen
+	// update runs change under the lock and leaves the new ledger in now.
+	update := func(change func(l *batchLedger) bool) bool {
+		err := d.store.Update(func(l *batchLedger) error {
+			change(l)
+			now = *l
+			return nil
+		})
+		if err != nil {
+			d.logOnce("ledger", "ledger: %v", oneLine(err))
+		}
+		return err == nil
+	}
+	settle := func(l *batchLedger) bool {
+		followed := l.followSessions(seen, sessions)
+		return l.dropMessages(d.sent) || followed
+	}
+	if settle(&now) && !update(settle) {
+		return // nothing is sent while the ledger cannot be written
+	}
+	d.sent = nil
+
+	told := map[string]bool{}
+	for {
+		m, target, ok := now.nextMessage(sessions, told)
+		if !ok {
+			return
+		}
+		// Outside the lock: this can take seconds.
+		code, _ := s.idleDeliver(target, m.Text)
+		if code != "sent" && code != "not_submitted" {
+			d.logOnce("refused:"+code, "refused code=%s batch=%s", code, orDash(m.BatchID))
+			continue
+		}
+		// not_submitted counts as sent: the text is in the box, and typing it
+		// again would double it.
+		d.logf("%s batch=%s", code, orDash(m.BatchID))
+		d.sent = []batchMessage{m}
+		if !update(func(l *batchLedger) bool { return l.dropMessages(d.sent) }) {
+			return // the next tick drops it before it sends anything
+		}
+		d.sent = nil
+		s.fleetPaneSeams().sleep(fleetSayGap) // the next send has to keep it
+	}
+}
+
+// started: a session works on the batch, or did.
+func (b *ticketBatch) started() bool { return b.Stage != batchWaiting && b.Stage != batchDone }
+
+// record stores which session works on the batch. What the row cannot tell
+// stays: a new session has no id yet, and tmux may not have answered.
+func (b *ticketBatch) record(s Session) {
+	if tmux := tmuxSessionPart(s.Tmux); tmux != "" {
+		b.Tmux = tmux
+	}
+	if s.SessionID != "" {
+		b.SessionID, b.Tool, b.CWD = s.SessionID, s.Tool, s.CWD
+	}
+}
+
+// followSessions records the live session of each started batch: a rename or a
+// migrate changes its tmux name, a /clear its id. A batch that changed after
+// seen was loaded is left for the next tick: the session list, read right after
+// seen, may be older than what the batch says now.
+func (l *batchLedger) followSessions(seen batchLedger, sessions []Session) (changed bool) {
+	for i := range l.Batches {
+		b := &l.Batches[i]
+		was := seen.batchByID(b.ID)
+		if !b.started() || was == nil || !was.UpdatedAt.Equal(b.UpdatedAt) {
+			continue
+		}
+		s, live := b.recordedSession(sessions)
+		if !live {
+			continue
+		}
+		stage, tmux, id, tool, cwd := b.Stage, b.Tmux, b.SessionID, b.Tool, b.CWD
+		b.record(s)
+		if b.Stage == batchStarting { // the launch may never have reported back
+			b.Stage = batchWorking
+		}
+		if b.Stage != stage || b.Tmux != tmux || b.SessionID != id || b.Tool != tool || b.CWD != cwd {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// dropMessages removes the sent messages, once each, and those for a batch that
+// is done or missing.
+func (l *batchLedger) dropMessages(sent []batchMessage) (changed bool) {
+	for _, m := range sent {
+		// A handover may have given it to another batch since.
+		if i := slices.IndexFunc(l.Outbox, func(o batchMessage) bool { return o.At.Equal(m.At) && o.Text == m.redirected(o.BatchID).Text }); i >= 0 {
+			l.Outbox = slices.Delete(l.Outbox, i, i+1)
+			changed = true
+		}
+	}
+	before := len(l.Outbox)
+	l.Outbox = slices.DeleteFunc(l.Outbox, func(m batchMessage) bool {
+		b := l.batchByID(m.BatchID)
+		return m.BatchID != "" && (b == nil || b.Stage == batchDone)
+	})
+	return changed || len(l.Outbox) != before
+}
+
+// nextMessage is the oldest message for a live session that is not in told,
+// and adds that session to told. target is for idleDeliver, where "" is FLEET:
+// so a session without an id and a tmux name is never one.
+func (l *batchLedger) nextMessage(sessions []Session, told map[string]bool) (m batchMessage, target string, ok bool) {
+	for _, m := range l.Outbox {
+		target, key := "", ""
+		if m.BatchID != "" {
+			b := l.batchByID(m.BatchID)
+			if b == nil || !b.started() {
+				continue
+			}
+			s, live := b.recordedSession(sessions)
+			if target = s.SessionID; target == "" {
+				target = tmuxSessionPart(s.Tmux)
+			}
+			if !live || target == "" {
+				continue
+			}
+			key = idleKey(s)
+		}
+		if !told[key] {
+			told[key] = true
+			return m, target, true
+		}
+	}
+	return batchMessage{}, "", false
+}
+
+// overlayTickets sets each row's Tickets from the ledger: the joined tickets of
+// the open batches it works on. A ledger that cannot be read gives none; the
+// loop logs why.
+func (s *server) overlayTickets(sessions []Session) {
+	l, err := s.batches.store.Load()
+	if err != nil {
+		return
+	}
+	for i := range l.Batches {
+		b := &l.Batches[i]
+		if b.Stage == batchDone {
+			continue
+		}
+		at := b.recordedIndex(sessions)
+		if at < 0 {
+			continue
+		}
+		for _, t := range b.Tickets {
+			if t.Joined && batchTicketRe.MatchString(t.ID) {
+				sessions[at].Tickets = append(sessions[at].Tickets, t.ID)
+			}
+		}
+	}
+}

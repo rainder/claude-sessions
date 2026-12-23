@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1041,7 +1042,7 @@ func TestKillHandlerAttestsAGrokRowAgainstItsOwnRegistry(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.kill(rec, killRequest(t, 55, `{"session_id":"grok-sess"}`))
 
-	if got != live {
+	if !reflect.DeepEqual(got, live) {
 		t.Fatalf("terminated %#v, want %#v", got, live)
 	}
 	if r := decodeAction(t, rec); !r.OK || r.Code != "" {

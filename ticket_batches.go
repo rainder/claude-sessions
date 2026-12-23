@@ -181,14 +181,19 @@ func (l *batchLedger) batchSession(b *ticketBatch, sessions []Session) (Session,
 // else by tmux session name (migrate and resume change the name, a /clear
 // changes the id).
 func (b *ticketBatch) recordedSession(sessions []Session) (Session, bool) {
-	name := tmuxSessionPart(b.Tmux)
-	if i := slices.IndexFunc(sessions, func(s Session) bool { return b.SessionID != "" && s.SessionID == b.SessionID }); i >= 0 {
-		return sessions[i], true
-	}
-	if i := slices.IndexFunc(sessions, func(s Session) bool { return name != "" && tmuxSessionPart(s.Tmux) == name }); i >= 0 {
+	if i := b.recordedIndex(sessions); i >= 0 {
 		return sessions[i], true
 	}
 	return Session{}, false
+}
+
+// recordedIndex is recordedSession's place in the list, -1 for none.
+func (b *ticketBatch) recordedIndex(sessions []Session) int {
+	if i := slices.IndexFunc(sessions, func(s Session) bool { return b.SessionID != "" && s.SessionID == b.SessionID }); i >= 0 {
+		return i
+	}
+	name := tmuxSessionPart(b.Tmux)
+	return slices.IndexFunc(sessions, func(s Session) bool { return name != "" && tmuxSessionPart(s.Tmux) == name })
 }
 
 // namedSession finds a live session named after the ticket. One that an open
@@ -299,16 +304,20 @@ func (b *ticketBatch) fillTiers(snap batchSnapshot) {
 // redirectMessages sends what still waits for a closed batch to the batch that
 // has its tickets now.
 func (l *batchLedger) redirectMessages(fromID, toID string) {
-	for i := range l.Outbox {
-		m := &l.Outbox[i]
-		if m.BatchID != fromID {
-			continue
+	for i, m := range l.Outbox {
+		if m.BatchID == fromID {
+			l.Outbox[i] = m.redirected(toID)
 		}
-		m.BatchID = toID
-		// Only the ids that batchJoinText wrote: a note may name a batch too.
-		m.Text = strings.Replace(m.Text, "Batch "+fromID+":", "Batch "+toID+":", 1)
-		m.Text = strings.Replace(m.Text, "batch show "+fromID, "batch show "+toID, 1)
 	}
+}
+
+// redirected is the message for another batch.
+func (m batchMessage) redirected(toID string) batchMessage {
+	// Only the ids that batchJoinText wrote: a note may name a batch too.
+	m.Text = strings.Replace(m.Text, "Batch "+m.BatchID+":", "Batch "+toID+":", 1)
+	m.Text = strings.Replace(m.Text, "batch show "+m.BatchID, "batch show "+toID, 1)
+	m.BatchID = toID
+	return m
 }
 
 // newBatch adds a waiting batch. The returned pointer, and any other one into

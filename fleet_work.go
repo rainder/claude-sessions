@@ -32,21 +32,24 @@ const (
 	fleetEndedGrace = 15 * time.Second
 )
 
-// sessionTicketRe matches one DR id, plus a run of exact 4-digit groups
+// sessionTicketRe matches one DR id, plus a run of 4 or 5 digit groups
 // after it. A tmux name is often lower case. spawn-dr-5241-5243-5242-slug
 // is DR-5241, DR-5243 and DR-5242. A word after the id (spawn-dr-5187-slug)
 // does not continue the run. The first id is 1 to 6 digits. Only a following
-// group of exactly 4 digits is another id.
-var sessionTicketRe = regexp.MustCompile(`(?i)\bDR-\d{1,6}(?:-\d{4})*\b`)
+// group of 4 or 5 digits is another id.
+var sessionTicketRe = regexp.MustCompile(`(?i)\bDR-\d{1,6}(?:-\d{4,5})*\b`)
 
 // sessionTickets lists the ticket ids a session names, in first-seen order
-// over its tmux session name, worktree name, cwd and name; upper case, once
-// each.
+// over its tmux session name, worktree name, cwd and name, then those of its
+// ticket batches where the row has them; upper case, once each.
 func sessionTickets(s Session) []string {
 	out := []string{}
 	seen := map[string]bool{}
 	for _, src := range []string{tmuxSessionPart(s.Tmux), s.WorktreeName, s.CWD, s.Name} {
 		out = appendTickets(out, seen, src)
+	}
+	for _, id := range s.Tickets {
+		out = appendTickets(out, seen, id)
 	}
 	return out
 }
@@ -210,6 +213,7 @@ func (s *server) fleetRowsOf(list []Session, now time.Time) []fleetWorkRow {
 	if list == nil {
 		return nil
 	}
+	s.overlayTickets(list) // a copy of the shared list, made by the filter
 	rows := make([]fleetWorkRow, 0, len(list))
 	for _, sess := range list {
 		r := fleetWorkRow{

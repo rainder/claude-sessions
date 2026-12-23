@@ -1157,6 +1157,7 @@ func (s *server) sessions(w http.ResponseWriter, r *http.Request) {
 	if s.flags != nil {
 		s.flags.Overlay(sessions)
 	}
+	s.overlayTickets(sessions)
 	hostUsage := HostUsage{}
 	if s.hostSnapshot != nil {
 		hostUsage = s.hostSnapshot()
@@ -2717,6 +2718,9 @@ func cmdServer(args []string) int {
 	// ClickUp ticket events for FLEET: off until clickup-events.json enables
 	// them; same one-stat cost while off.
 	go s.runClickupEvents()
+	// Ticket batches: follows their live sessions and types the waiting
+	// messages. A tick without a ledger is one failed open.
+	go s.runBatches()
 	// Permission-prompt events for FLEET: off until blocked-events.json
 	// enables them; same one-stat cost while off.
 	go s.runBlockedEvents()
