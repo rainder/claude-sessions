@@ -443,23 +443,29 @@ func (c batchCaller) others() []Session {
 // checkFree refuses when another live session works on the ticket. b is its
 // open batch, or nil.
 func (l *batchLedger) checkFree(ticketID string, b *ticketBatch, caller batchCaller, now time.Time) error {
-	if b == nil || b.Stage == batchWaiting {
-		// No batch says who works on it, but a session's name may.
-		batchID := ""
-		if b != nil {
-			batchID = b.ID
-		}
+	// No batch says who works on a ticket that is not joined, but a session's
+	// name may.
+	unregistered := func(batchID string) error {
 		if s, ok := l.namedSession(ticketID, batchID, caller.others()); ok {
 			return refuseBatch("%s is held by the live session %s", ticketID, orDash(tmuxSessionPart(s.Tmux)))
 		}
 		return nil
 	}
+	switch {
+	case b == nil:
+		return unregistered("")
+	case b.Stage == batchWaiting:
+		return unregistered(b.ID)
+	}
 	holder, held := tmuxSessionPart(b.Tmux), false
 	if s, ok := b.recordedSession(caller.sessions); ok {
 		holder, held = tmuxSessionPart(s.Tmux), true
 	}
-	if holder == caller.tmux {
-		return nil // the caller's own
+	if holder == caller.tmux { // the caller's own
+		if slices.ContainsFunc(b.Tickets, func(t batchTicket) bool { return t.ID == ticketID && t.Joined }) {
+			return nil
+		}
+		return unregistered(b.ID)
 	}
 	if !held && !b.claimIsFresh(now) {
 		// An orphan. A session that never registered may still work on it.

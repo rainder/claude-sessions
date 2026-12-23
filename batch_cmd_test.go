@@ -708,6 +708,18 @@ func TestBatchBeginHeldByUnregisteredSession(t *testing.T) {
 	r.ok("begin", "DR-1001", "--tmux", "d")
 }
 
+// The same for a ticket that is in the caller's own batch but not joined yet.
+func TestBatchBeginOwnBatchTicketHeldByName(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "c", SessionID: "s1", Tickets: []batchTicket{joined("DR-2"), filed("DR-1")}})
+	r.live = []Session{{SessionID: "s1", Tmux: "c:0.0"}, {SessionID: "s2", Tmux: "DR-1-look:0.0"}, {SessionID: "s3", Tmux: "DR-2-look:0.0"}}
+	r.refused(1, "DR-1 is held by the live session DR-1-look", "begin", "DR-1", "--tmux", "c")
+	r.ok("begin", "DR-2", "--tmux", "c") // joined: still a no-op
+	r.live = r.live[:1]
+	r.ok("begin", "DR-1", "--tmux", "c")
+	r.want("b1", batchWorking, "DR-2+ DR-1+")
+}
+
 func TestBatchBeginFreshClaimWithoutSessionList(t *testing.T) {
 	r := newBatchRig(t)
 	r.seed(ticketBatch{Stage: batchStarting, Tmux: "a", ClaimedAt: r.now, Tickets: []batchTicket{joined("DR-1")}})
