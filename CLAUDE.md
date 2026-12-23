@@ -451,6 +451,28 @@ status` prints them.
   before anything is sent. On agent-workstation `cu` points at
   `~/.local/bin/cu-with-token`.
 
+### Ticket batches (ticket_batches.go, batch_*.go)
+
+One session, one worktree and one PR for tickets that belong together. Design:
+`docs/superpowers/specs/2026-12-23-ticket-batches-design.md`.
+
+- **Files:** `ticket_batches.go` ledger, config, snapshot; `batch_cmd.go`
+  the `batch` commands; `batch_launch.go` the launch check; `batch_worker.go`
+  the 15 s tick; `batch_filer.go` finds and reads new tickets; `batch_run.go`
+  the headless run that files them; `batch_trial.go` `batch trial`.
+- **Switches** in `~/.config/claude-sessions/ticket-batches.json`, both off by
+  default: `filing` (the run) and `routing` (launch check, messages, prune).
+  Filing works without routing, but then tells FLEET nothing.
+- **The ledger** (`~/.claude/fleet/batches.json`) is written only by this
+  program, in one locked `Update` per step. Never call `Update` inside
+  `Update`: it waits for its own lock. A ledger or config error never blocks a
+  launch.
+- **Messages come from the ledger's outbox.** Queue one with `queueMessage` in
+  the Update that changes the batch; the tick types it. Never type directly.
+- **Each filing run costs money.** A failure holds filing for 1, 5, then 15
+  minutes. The answer is untrusted: it is checked, scrubbed and stored, never
+  used as a path or a command.
+
 ### Usage polling (usage*.go, known_accounts.go, account_cache.go)
 
 - Identity (which accounts, emails, which is live) is free disk reads and is
@@ -548,9 +570,9 @@ status` prints them.
 ### Test seams
 
 `keychainRead`, `keychainWrite`, `usageInfoFetch`, `profileEmailFetch`,
-`vertexAccessToken` and `vertexMonitoringGet`
-panic in `TestMain`; every test installs a fake. Never run the real
-`security` command in a test. Never type into real tmux in a test:
+`vertexAccessToken`, `vertexMonitoringGet`, `batchRunClaude` and
+`batchTrialServer` panic in `TestMain`; every test installs a fake. Never run
+the real `security` command in a test. Never type into real tmux in a test:
 send-keys tests stub `sendKeysTmux` and `sendKeysPaneInMode`; FLEET say
 rigs stub `fleetDeps.typeText` (it gets the whole text, all lines),
 `pressEnter`, `capture` and `paneInMode`.
