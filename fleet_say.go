@@ -59,7 +59,7 @@ type fleetSayResult struct {
 // fleetDeps.leftover, guarded by sayMu.
 type fleetLeftover struct {
 	text  string
-	box   string // what the box showed when the send failed, "" = not our text
+	box   string // what the box showed when the send failed, "" = nothing of our text
 	at    time.Time
 	tries int // recovery Enters pressed on it so far (fleetLeftoverTries)
 }
@@ -241,17 +241,19 @@ func fleetTextLandedFor(row Session, box, sent string) bool {
 var fleetPastedRe = regexp.MustCompile(`\[Pasted text #\d+[^\]]*\]`)
 
 // matches is the stricter check before Enter is pressed on a box this send
-// did not just type into: a person may have changed the text since. The box
-// must show exactly what it showed when the send failed, whitespace ignored.
-// That must be a contiguous piece of our text, and either the whole text or at
-// least fleetLeftoverMinRunes long. A "[Pasted text" placeholder never
-// matches: anyone's paste looks like that.
+// did not just type into: a person may have changed the text since. Whitespace
+// is ignored. The box must show our whole text, at least fleetLeftoverMinRunes
+// long: the text may have been drawn only after the send gave up. Or it must
+// show exactly what it showed when the send failed, a contiguous piece of our
+// text that is the whole of it or at least that long. A "[Pasted text"
+// placeholder never matches: anyone's paste looks like that.
 func (lo fleetLeftover) matches(box string) bool {
 	b, t := stripSpace(box), stripSpace(lo.text)
-	if b == "" || b != stripSpace(lo.box) || !strings.Contains(t, b) {
+	if b == "" || !strings.Contains(t, b) {
 		return false
 	}
-	return b == t || utf8.RuneCountInString(b) >= fleetLeftoverMinRunes
+	long, same := utf8.RuneCountInString(b) >= fleetLeftoverMinRunes, b == stripSpace(lo.box)
+	return b == t && (long || same) || long && same
 }
 
 func stripSpace(s string) string {
@@ -610,7 +612,8 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 		if f.leftover == nil {
 			f.leftover = map[string]fleetLeftover{}
 		}
-		// A box that does not hold our text is a person's: nothing to submit.
+		// A box that does not show our text says nothing about a later one: then
+		// only the whole text is submitted.
 		box, _ := paneInputTextFor(row, screen)
 		if !fleetTextLandedFor(row, box, text) {
 			box = ""
@@ -703,11 +706,12 @@ func (s *server) fleetVerifyEnter(row Session, pane, landed string, retry bool, 
 // fleetRecoverLeftover submits a text this server typed into the session
 // under key earlier and could not submit, when the box (box) still holds it:
 // one Enter, then fleetVerifyEnter with no retry. It never presses Enter on
-// a box that is in copy mode or shows anything but what it showed when the send
-// failed (fleetLeftover.matches), and never more than fleetLeftoverTries times per
-// leftover, across every call. ok means our text left the box (memory
-// dropped, one say-log line); text is the leftover's text, so the caller
-// can tell a resend of the same text from a new one. Caller holds sayMu.
+// a box that is in copy mode or shows anything but the whole text or what it
+// showed when the send failed (fleetLeftover.matches), and never more than
+// fleetLeftoverTries times per leftover, across every call. ok means our text
+// left the box (memory dropped, one say-log line); text is the leftover's text,
+// so the caller can tell a resend of the same text from a new one. Caller holds
+// sayMu.
 func (s *server) fleetRecoverLeftover(row Session, pane, key, box string, sc fleetPaneSeams) (text string, ok bool) {
 	f := &s.fleet
 	lo, ok := f.leftover[key]

@@ -387,8 +387,8 @@ func TestFleetLeftoverMatches(t *testing.T) {
 		if got := (fleetLeftover{text: sent, box: box}).matches(box); got != want {
 			t.Errorf("%q: %v, want %v", box, got, want)
 		}
-		if other := (fleetLeftover{text: sent, box: "x"}); other.matches(box) {
-			t.Errorf("%q matches another box", box)
+		if other := (fleetLeftover{text: sent, box: "x"}); other.matches(box) != (box == sent) {
+			t.Errorf("%q with another box at the failure: %v", box, box != sent)
 		}
 	}
 	if !(fleetLeftover{text: "ok", box: "ok"}).matches("ok") {

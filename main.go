@@ -159,8 +159,10 @@ subcommands:
                                   batches that claimed it earlier
   batch handover bN --to bM --note TEXT | leave DR-n --reason TEXT [--to bM] |
         move DR-n --to bM|new     move all tickets, or one, to another batch
-  batch model bN Fable|Opus|Sonnet|none | stage bN working|review|done [--pr N]
-                                  set the batch's model or its stage
+  batch model bN Fable|Opus|Sonnet|none | stage bN working|review|done
+        [--tickets DR-1,DR-2] [--pr N]
+                                  set the batch's model or its stage; review and
+                                  done need the tickets that were worked on
   batch trial --out FILE [--limit N] [--model M] [--effort E] [--force]
                                   group the newest unfiled tickets with a paid
                                   headless run and write a report; files nothing
