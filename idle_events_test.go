@@ -122,6 +122,29 @@ func TestIdleEventsGroupedOpenTicketStaysIdle(t *testing.T) {
 	}
 }
 
+// The session's name has one ticket and its batch another: it is finished only
+// when both are.
+func TestIdleEventsBatchTicketStaysOpen(t *testing.T) {
+	for st, want := range map[string]string{"in development": fleetEventTag + " idle idle: 11 ", "testing": fleetEventTag + " idle finished: 11 "} {
+		rig := newIdleRig(t, `{"enabled":true}`)
+		store := batchTestStore(t)
+		rig.s.batches.store = *store
+		batchTestUpdate(t, store, func(l *batchLedger) error {
+			b := l.newBatch("", nil, joined("DR-1"), joined("DR-2"))
+			b.Stage, b.Tmux, b.SessionID = batchWorking, "spawn-dr-1-x", "s1"
+			return nil
+		})
+		rig.s.idle.ticketStatus = func(id string) string { return map[string]string{"DR-1": "testing", "DR-2": st}[id] }
+		rig.rows = []Session{{PID: 11, SessionID: "s1", Status: "idle", Tmux: "spawn-dr-1-x:0.0"}, fleetRow()}
+		rig.tick(0)
+		rig.tick(time.Hour)
+		rig.tick(time.Hour)
+		if len(rig.typed) == 0 || !strings.HasPrefix(rig.typed[0], want) {
+			t.Errorf("DR-2 %s: typed %q, want %q", st, rig.typed, want)
+		}
+	}
+}
+
 func TestIdleEventsGroupedFinishedSendsOnce(t *testing.T) {
 	rig := newIdleRig(t, idleCfgOn)
 	rig.s.idle.lastMessage = func(Session) (string, bool) { return "msg-1", true }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -119,7 +120,7 @@ func parseIdleConfig(data []byte) (idleConfig, error) {
 // MsgID is the last message this line is about. Reminder marks a repeat of
 // a message already sent; First is that message's first delivery, so the
 // line can say how long it has been the same. Status, Tmux and Label are already sanitized.
-// Tickets are the row's own ticket ids (sessionOwnTickets); the send looks
+// Tickets are the row's own ticket ids (idleOwnTickets); the send looks
 // their ClickUp status up then, and checks their shape again.
 type idleEvent struct {
 	Key      string    `json:"key"`
@@ -908,8 +909,17 @@ func (d *idleDeps) liveBatchLocked() []idleEvent {
 // event line.
 func idleTickets(row Session) []string { return keepTicketShape(sessionTickets(row)) }
 
-// idleOwnTickets is sessionOwnTickets kept to that shape.
-func idleOwnTickets(row Session) []string { return keepTicketShape(sessionOwnTickets(row)) }
+// idleOwnTickets is sessionOwnTickets and the row's batch tickets, once each,
+// kept to that shape.
+func idleOwnTickets(row Session) []string {
+	out := sessionOwnTickets(row)
+	for _, t := range row.Tickets {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return keepTicketShape(out)
+}
 
 func keepTicketShape(in []string) []string {
 	var out []string
@@ -1216,6 +1226,7 @@ func (s *server) idleTick() {
 	if sessions == nil {
 		sessions = []Session{}
 	}
+	s.overlayTickets(sessions)
 	// The page's ended tracker sees this fresh list too, so a session that
 	// ends while nobody has the page open is still caught.
 	s.fleetObserveWork(sessions, now)

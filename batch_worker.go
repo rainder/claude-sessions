@@ -248,6 +248,9 @@ func (l *batchLedger) nextMessage(sessions []Session, told map[string]bool) (m b
 // the open batches it works on. A ledger that cannot be read gives none; the
 // loop logs why.
 func (s *server) overlayTickets(sessions []Session) {
+	for i := range sessions {
+		sessions[i].Tickets = nil // a second overlay must not add them twice
+	}
 	l, err := s.batches.store.Load()
 	if err != nil {
 		return
