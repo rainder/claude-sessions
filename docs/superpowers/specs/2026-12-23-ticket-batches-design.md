@@ -21,7 +21,7 @@ Measure: merged tickets per merged PR in trecs-brain, two weeks before and after
 
 ## Non-goals
 
-- No change to `cu`. It runs on Andy's Mac and stays as it is.
+- No grouping logic in `cu`. Whether its display changes is open question 2.
 - No grouping on other hosts. A launch to `delta` starts as today.
 - No grouping across repositories. A batch holds trecs-brain tickets only.
 - No ClickUp marker for a batch. ClickUp links mean "see also" and are not read as membership.
@@ -54,7 +54,7 @@ FLEET, /spawn, by hand on the workstation -> claude-sessions new (local path) --
                                                      shared launch check, under a file lock
         batch live and open       -> add the ticket, tell the session   "joined DR-10346"
         batch waiting             -> start one session for all of it    "started 3 tickets"
-        batch in review or done   -> start the next batch               "started DR-10509"
+        its own PR is in review   -> refuse, name the session           "DR-10509 is in review"
         not filed / ledger error  -> start alone, as today              "started DR-10509"
 ```
 
@@ -74,13 +74,14 @@ A ticket is in at most one open batch. A batch of one is normal.
 | `waiting` | filed, no session | yes |
 | `starting` | claimed by a launch, session not up yet | yes |
 | `working` | session live, no PR yet | yes |
-| `review` | PR open | no: next batch |
+| `review` | PR open | no: a new ticket for the area is filed into the next batch |
 | `done` | PR merged, or batch dropped | no |
 
 - The claim (`waiting` to `starting`) is written before the session starts. A failed start puts the
   batch back to `waiting`.
-- A `starting` or `working` batch with no live session is an orphan. The next launch of one of its
-  tickets starts the batch again. FLEET lists orphans in its scan.
+- A `starting`, `working` or `review` batch with no live session is an orphan. The next launch of one of
+  its tickets resumes the old conversation when the session id is known, because it holds the findings,
+  the worktree and Andy's go. Otherwise it starts fresh. FLEET lists orphans in its scan.
 - `migrate` and resume change the tmux name, so a session is live when its tmux name **or** its session
   id matches.
 
@@ -88,23 +89,31 @@ A ticket is in at most one open batch. A batch of one is normal.
 
 - It applies only when the prompt is a pickup: a bare `DR-n`, or `/pickup-next-ticket` followed by one
   or more `DR-n` and any further text. Any other prompt starts as today. `cu` sends a bare `DR-n`.
+  `spawn.sh` puts "New worktree." before every prompt, so the match must allow that line.
+- **Eligibility is checked again at launch and at join**, not only when FLEET files the ticket. A member
+  that is no longer in `backlog`, no longer Andy's, blocked, parked, or by a paused creator stays behind
+  in a waiting batch. The ticket that the caller named follows today's rules for a named ticket.
 - The HTTP path and the local path call the same function. They are separate today
   (`spawnSession` in `server.go`, `cmdNewLocal` in `commands.go`).
 - It keeps the `request_id` behaviour: a retried request replays its first answer.
 - A batch start uses the prompt `/pickup-next-ticket DR-a DR-b DR-c`, plus any further text of the call.
-- **Model [proposed].** A batch runs on the highest tier of its tickets. The check never changes the
-  program the caller chose (Claude or Grok). It only raises the model or effort within it.
+- **Model [proposed].** A batch runs on the highest tier of its tickets, unless FLEET stored a model on
+  the batch. FLEET does that when a `cx:high` ticket has a known cause and Opus is enough. A join never
+  switches the model of a live session. A Grok launch of a batch with Claude work is open question 1.
 - `--alone` skips the check. The ticket leaves its waiting batch and gets a batch of its own. It is
   refused, with the session name, when another live session already works on that ticket.
-- The answer text says what happened, so `cu` can show it as its launch notice.
+- The answer says what happened, in a new field. The tmux name stays alone on stdout, because `spawn.sh`
+  reads it as a name.
 - **Off by default**, switched on by a config file, like the other FLEET features here. Any ledger
   error starts the session as today and logs the reason. A broken ledger never blocks a launch.
 
 ### Joining a live session
 
 1. The ticket is written to the batch. The ledger is the truth; the message is only a nudge.
-2. A one-line message goes to the session through the existing guarded send path. It never types into a
-   person's draft or an open question dialog. It waits in the queue until the box is free.
+2. A one-line message goes to the session. It never types into a person's draft or an open question
+   dialog, and waits until the box is free. No Go path does this for ordinary sessions today: the
+   FLEET outbox serves FLEET only, in memory, for 60 minutes. The server needs a queue that survives a
+   restart, and a local launch hands the message to the server.
 3. The session reads its batch again right before it opens the PR, so a late message loses nothing.
 
 ### FLEET files tickets
@@ -115,9 +124,13 @@ A ticket is in at most one open batch. A batch of one is normal.
   another in the same area. The same engine is a tie-breaker (it saves a re-read), not a reason.
 - **[Andy]** No limit on the number of tickets. Tiers can be mixed. This replaces "up to 3 tickets",
   "same model tier" and "each ticket gets its own PR" in FLEET's `standing-rules.md`.
-- Not filed: BIPs, tickets for other repositories, date tickets (Ruslan), and `parked` or `blocked`.
+- Not filed: BIPs, tickets for other repositories, date tickets (Ruslan), `parked` or `blocked` tickets,
+  and `follow-up` tickets below urgent (Andy, 2026-12-17). Batching does not loosen that rule.
 - The backlog fill ranks batches, not tickets, by the best-ranked ticket in each. A batch uses one slot.
   A join uses none.
+- `slots.py` and `fleet_work.go` read ticket ownership from session names. They must read the ledger
+  too, or the other members look unowned and are offered again. The name pattern in `fleet_work.go`
+  also accepts only 4-digit ids after the first, so it misses five-digit tickets.
 
 ### Pickup works a batch
 
@@ -147,7 +160,9 @@ command, so the rule still holds.
 |---|---|
 | `Ctrl+R` on three filed, related tickets | First press starts all three. The next two say "already in the DR-10346 session". |
 | `Ctrl+R` on related tickets that FLEET has not filed | Each starts alone. The later session finds the earlier one before code and hands over. |
-| `Ctrl+R` on a ticket whose batch is in review | A new session starts and opens the next batch. |
+| `Ctrl+R` on a ticket whose own PR is in review | Nothing starts. The answer names the session. A dead session is resumed. |
+| `Ctrl+R` on a new ticket for an area whose PR is in review | A new session starts with the next batch. |
+| One member is blocked or stale at launch | It stays behind. The rest start. |
 | FLEET is down | Filed tickets still group. New ones start alone. |
 | The workstation is down | The launch fails, as today. |
 
@@ -158,7 +173,15 @@ command, so the rule still holds.
 3. FLEET files the current backlog. Andy looks over the batches once.
 4. Switch on. Turning the switch off restores today's launches.
 
-The skills live in `~/.claude/skills` on the workstation. The Mac needs no change.
+The skills live in `~/.claude/skills` on the workstation. Mac changes depend on open question 2.
+
+## Open questions for Andy
+
+1. May the check switch a Grok launch to Claude when the batch holds a `cx:high` ticket or prompt work?
+   Proposed: yes. FLEET's rules already send prompt work to Fable.
+2. May `cu` and `claude-sessions` on the Mac get a small display update? Without it, `cu` can only say
+   "Session '<name>' started", also for a join, and marks the other tickets of a batch as in development
+   with no session. Proposed: yes.
 
 ## Left to the builder
 
