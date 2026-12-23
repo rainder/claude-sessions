@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -25,6 +27,8 @@ import (
 const (
 	batchLedgerVersion = 1
 	batchDoneKeep      = 14 * 24 * time.Hour // a done batch untouched this long is dropped
+	batchLockWait      = 3 * time.Second     // then Update gives up
+	batchLockRetry     = 10 * time.Millisecond
 )
 
 type batchStage string
@@ -133,10 +137,71 @@ func (l *batchLedger) checkOneOpenBatch() error {
 	return nil
 }
 
+var batchIDRe = regexp.MustCompile(`^b([1-9][0-9]{0,8})$`)
+
+// batchNumber is the counter in a batch id, 0 for anything that is not one.
+func batchNumber(id string) int {
+	m := batchIDRe.FindStringSubmatch(id)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
+
+// checkIDs refuses a ledger whose ids are not unique, or whose counter would
+// give out a used id again. The odd id itself is not in the error: it came
+// from the file, and errors are logged.
+func (l *batchLedger) checkIDs() error {
+	seen := map[int]bool{}
+	for _, b := range l.Batches {
+		n := batchNumber(b.ID)
+		switch {
+		case n == 0:
+			return errors.New("batch ledger: a batch id is not b<number>")
+		case seen[n]:
+			return fmt.Errorf("batch ledger: two batches have the id %s", b.ID)
+		case n >= l.NextID:
+			return fmt.Errorf("batch ledger: nextId is not above %s", b.ID)
+		}
+		seen[n] = true
+	}
+	return nil
+}
+
+// fillEmpty makes every nil list an empty one, so the file and --json never
+// say null, and a nil list never counts as a change.
+func (l *batchLedger) fillEmpty() {
+	l.Batches = notNil(l.Batches)
+	l.Outbox = notNil(l.Outbox)
+	for i := range l.Batches {
+		b := &l.Batches[i]
+		b.Files = notNil(b.Files)
+		b.Tickets = notNil(b.Tickets)
+		for j := range b.Tickets {
+			b.Tickets[j].Tags = notNil(b.Tickets[j].Tags)
+		}
+	}
+}
+
+func notNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+// decodeBatchLedger is strict: a key this build does not know comes from a
+// newer one, and the next Update would erase it.
 func decodeBatchLedger(data []byte) (batchLedger, error) {
 	var l batchLedger
-	if err := json.Unmarshal(data, &l); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&l); err != nil {
 		return batchLedger{}, fmt.Errorf("batch ledger: not valid JSON: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return batchLedger{}, errors.New("batch ledger: trailing data after the JSON object")
 	}
 	if l.Version != batchLedgerVersion {
 		return batchLedger{}, fmt.Errorf("batch ledger: version %d, want %d", l.Version, batchLedgerVersion)
@@ -145,12 +210,18 @@ func decodeBatchLedger(data []byte) (batchLedger, error) {
 	if l.NextID < 1 {
 		return batchLedger{}, errors.New("batch ledger: nextId is missing")
 	}
+	if err := l.checkIDs(); err != nil {
+		return batchLedger{}, err
+	}
+	l.fillEmpty()
 	return l, nil
 }
 
 type batchStore struct {
 	path string           // "" = the default ledger path
 	now  func() time.Time // nil = time.Now
+
+	lockWait time.Duration // how long Update waits for the lock; 0 = batchLockWait
 }
 
 func (s *batchStore) file() (string, error) {
@@ -181,7 +252,9 @@ func (s *batchStore) Load() (batchLedger, error) {
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return batchLedger{Version: batchLedgerVersion, NextID: 1}, nil
+		l := batchLedger{Version: batchLedgerVersion, NextID: 1}
+		l.fillEmpty()
+		return l, nil
 	}
 	if err != nil {
 		return batchLedger{}, err
@@ -189,12 +262,35 @@ func (s *batchStore) Load() (batchLedger, error) {
 	return decodeBatchLedger(data)
 }
 
+// lock takes the exclusive lock on f, and gives up after lockWait: a stuck
+// process that holds it must never hang a launch.
+func (s *batchStore) lock(f *os.File) error {
+	wait := s.lockWait
+	if wait == 0 {
+		wait = batchLockWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+			return fmt.Errorf("batch ledger: lock: %w", err)
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("batch ledger: another process held the lock for %v", wait)
+		}
+		time.Sleep(batchLockRetry)
+	}
+}
+
 // Update runs fn on a fresh ledger under the exclusive lock and writes the
-// result. An error from fn, a bad ledger file, or a ticket left in two open
-// batches writes nothing.
+// result. An error from fn, a bad ledger file, a lock that stays taken, bad
+// batch ids, or a ticket left in two open batches writes nothing.
 //
-// Never call Update from inside fn: the second flock waits for the first one
-// forever. Keep fn short and off tmux and the network; every other writer
+// Never call Update from inside fn: the second lock waits for the first one
+// and fails. Keep fn short and off tmux and the network; every other writer
 // waits for it.
 func (s *batchStore) Update(fn func(*batchLedger) error) error {
 	path, err := s.file()
@@ -212,7 +308,7 @@ func (s *batchStore) Update(fn func(*batchLedger) error) error {
 		return err
 	}
 	defer f.Close()
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+	if err := s.lock(f); err != nil {
 		return err
 	}
 	defer func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) }()
@@ -229,9 +325,10 @@ func (s *batchStore) Update(fn func(*batchLedger) error) error {
 	if err := fn(&l); err != nil {
 		return err
 	}
-	if err := l.checkOneOpenBatch(); err != nil {
+	if err := errors.Join(l.checkIDs(), l.checkOneOpenBatch()); err != nil {
 		return err
 	}
+	l.fillEmpty()
 	l.touchAndPrune(old, s.clock().UTC())
 	data, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
@@ -247,7 +344,7 @@ func (l *batchLedger) touchAndPrune(old batchLedger, now time.Time) {
 	for _, b := range old.Batches {
 		before[b.ID] = b
 	}
-	var kept []ticketBatch
+	kept := []ticketBatch{}
 	for _, b := range l.Batches {
 		if was, ok := before[b.ID]; !ok || !reflect.DeepEqual(was, b) {
 			b.UpdatedAt = now

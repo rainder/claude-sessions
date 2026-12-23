@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func batchTestStore(t *testing.T) *batchStore {
@@ -182,6 +184,11 @@ func TestBatchStoreCorruptFileIsKept(t *testing.T) {
 		"null":          `null`,
 		"other version": `{"version":2,"nextId":1}`,
 		"no next id":    `{"version":1}`,
+		"same id twice": `{"version":1,"nextId":2,"batches":[{"id":"b1"},{"id":"b1"}]}`,
+		"id in use":     `{"version":1,"nextId":2,"batches":[{"id":"b2"}]}`,
+		"odd id":        `{"version":1,"nextId":2,"batches":[{"id":"x1"}]}`,
+		"newer key":     `{"version":1,"nextId":2,"batches":[{"id":"b1","owner":"x"}]}`,
+		"trailing data": `{"version":1,"nextId":1} {}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := batchTestStore(t)
@@ -200,6 +207,102 @@ func TestBatchStoreCorruptFileIsKept(t *testing.T) {
 				t.Errorf("file = %q, want %q", got, text)
 			}
 		})
+	}
+}
+
+// A stuck process that holds the lock must not hang a launch.
+func TestBatchStoreLockWaitIsBounded(t *testing.T) {
+	s := batchTestStore(t)
+	batchTestUpdate(t, s, func(*batchLedger) error { return nil })
+	before := batchTestBytes(t, s.path)
+	f, err := os.Open(s.path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	s.lockWait = 50 * time.Millisecond
+	start := time.Now()
+	err = s.Update(func(*batchLedger) error {
+		t.Error("fn ran without the lock")
+		return nil
+	})
+	if err == nil || time.Since(start) < s.lockWait {
+		t.Fatalf("err = %v after %v, want an error after the wait", err, time.Since(start))
+	}
+	if !bytes.Equal(before, batchTestBytes(t, s.path)) {
+		t.Fatal("the file changed")
+	}
+	// The wait ends as soon as the lock is free.
+	s.lockWait = 10 * time.Second
+	freed := make(chan error, 1)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		freed <- unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	}()
+	batchTestUpdate(t, s, func(*batchLedger) error { return nil })
+	if err := <-freed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What Update writes, Load must accept.
+func TestBatchStoreRefusesToWriteBadIDs(t *testing.T) {
+	s := batchTestStore(t)
+	err := s.Update(func(l *batchLedger) error {
+		l.newBatch("", nil)
+		l.Batches = append(l.Batches, l.Batches[0])
+		return nil
+	})
+	if err == nil {
+		t.Fatal("two batches with one id were written")
+	}
+	if _, err := os.Stat(s.path); !os.IsNotExist(err) {
+		t.Fatalf("a file was written: %v", err)
+	}
+}
+
+func TestBatchStoreWritesEmptyArrays(t *testing.T) {
+	s := batchTestStore(t)
+	batchTestUpdate(t, s, func(*batchLedger) error { return nil })
+	batchTestUpdate(t, s, func(l *batchLedger) error {
+		l.newBatch("", nil)
+		l.newBatch("", nil, batchTicket{ID: "DR-1"})
+		return nil
+	})
+	if data := string(batchTestBytes(t, s.path)); strings.Contains(data, "null") {
+		t.Fatalf("null in the ledger:\n%s", data)
+	}
+	empty := batchTestStore(t)
+	batchTestUpdate(t, empty, func(*batchLedger) error { return nil })
+	if data := string(batchTestBytes(t, empty.path)); strings.Contains(data, "null") {
+		t.Fatalf("null in an empty ledger:\n%s", data)
+	}
+}
+
+func TestBatchStoreNestedEditUpdatesUpdatedAt(t *testing.T) {
+	s := batchTestStore(t)
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	batchTestUpdate(t, s, func(l *batchLedger) error {
+		l.newBatch("", nil, batchTicket{ID: "DR-1"})
+		l.newBatch("", nil, batchTicket{ID: "DR-2"})
+		return nil
+	})
+	first := now
+	now = now.Add(time.Hour)
+	batchTestUpdate(t, s, func(l *batchLedger) error {
+		l.Batches[0].Tickets[0].Joined = true
+		return nil
+	})
+	l := batchTestLoad(t, s)
+	if got := l.Batches[0].UpdatedAt; !got.Equal(now) {
+		t.Errorf("edited batch: updatedAt = %v, want %v", got, now)
+	}
+	if got := l.Batches[1].UpdatedAt; !got.Equal(first) {
+		t.Errorf("other batch: updatedAt = %v, want %v", got, first)
 	}
 }
 
