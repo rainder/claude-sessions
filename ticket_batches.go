@@ -445,6 +445,27 @@ func notNil[T any](s []T) []T {
 	return s
 }
 
+// batchKeyError is a key that this build does not know. Its text does not hold
+// the key: only a person who typed a batch command sees that.
+type batchKeyError string
+
+func (e batchKeyError) Error() string { return "unknown key" }
+
+// batchJSONError says in fixed words what is wrong with a file. The decoder's
+// own text quotes the file, and these errors reach stderr and logs.
+func batchJSONError(file string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if key, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+		if s, err := strconv.Unquote(key); err == nil {
+			key = s
+		}
+		return fmt.Errorf("%s: %w", file, batchKeyError(key))
+	}
+	return errors.New(file + ": not valid JSON")
+}
+
 // decodeBatchLedger is strict: a key this build does not know comes from a
 // newer one, and the next Update would erase it.
 func decodeBatchLedger(data []byte) (batchLedger, error) {
@@ -452,13 +473,13 @@ func decodeBatchLedger(data []byte) (batchLedger, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&l); err != nil {
-		return batchLedger{}, fmt.Errorf("batch ledger: not valid JSON: %w", err)
+		return batchLedger{}, batchJSONError("batch ledger", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return batchLedger{}, errors.New("batch ledger: trailing data after the JSON object")
 	}
 	if l.Version != batchLedgerVersion {
-		return batchLedger{}, fmt.Errorf("batch ledger: version %d, want %d", l.Version, batchLedgerVersion)
+		return batchLedger{}, fmt.Errorf("batch ledger: version is not %d", batchLedgerVersion)
 	}
 	// Without the counter a new batch would reuse the id of an old one.
 	if l.NextID < 1 {
@@ -632,23 +653,23 @@ func parseBatchConfig(data []byte) (batchConfig, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
-		return batchConfig{}, fmt.Errorf("not valid JSON: %v", err)
+		return batchConfig{}, batchJSONError("batch config", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return batchConfig{}, errors.New("trailing data after the JSON object")
+		return batchConfig{}, errors.New("batch config: trailing data after the JSON object")
 	}
 	c.Dir = expandTilde(c.Dir)
 	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
-		return batchConfig{}, errors.New("dir must be an absolute, clean path")
+		return batchConfig{}, errors.New("batch config: dir must be an absolute, clean path")
 	}
 	if !clarifyModelOK(c.Model) {
-		return batchConfig{}, errors.New("model must be a plain model name")
+		return batchConfig{}, errors.New("batch config: model must be a plain model name")
 	}
 	if !batchEffortOK(c.Effort) {
-		return batchConfig{}, errors.New("effort must be low, medium, high, xhigh or max")
+		return batchConfig{}, errors.New("batch config: effort must be low, medium, high, xhigh or max")
 	}
 	if c.SettleSeconds < 5 || c.SettleSeconds > 600 {
-		return batchConfig{}, errors.New("settleSeconds must be 5..600")
+		return batchConfig{}, errors.New("batch config: settleSeconds must be 5..600")
 	}
 	return c, nil
 }
@@ -666,11 +687,7 @@ func loadBatchConfig() (batchConfig, error) {
 	} else if err != nil {
 		return batchConfig{}, fmt.Errorf("batch config: %w", err)
 	}
-	c, err := parseBatchConfig(data)
-	if err != nil {
-		return batchConfig{}, fmt.Errorf("batch config: %w", err)
-	}
-	return c, nil
+	return parseBatchConfig(data)
 }
 
 // batchSnapshot is the newest good answer of the backlog poll.
@@ -690,7 +707,7 @@ func loadBatchSnapshot() (batchSnapshot, error) {
 	}
 	var s batchSnapshot
 	if err := json.Unmarshal(data, &s); err != nil {
-		return batchSnapshot{}, fmt.Errorf("batch snapshot: not valid JSON: %w", err)
+		return batchSnapshot{}, batchJSONError("batch snapshot", err)
 	}
 	return s, nil
 }
@@ -733,7 +750,7 @@ func loadBatchPolicy() (batchPolicy, error) {
 	}
 	var p batchPolicy
 	if err := json.Unmarshal(data, &p); err != nil {
-		return batchPolicy{}, fmt.Errorf("fleet policy: not valid JSON: %w", err)
+		return batchPolicy{}, batchJSONError("fleet policy", err)
 	}
 	return p, nil
 }

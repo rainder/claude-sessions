@@ -659,6 +659,15 @@ func TestBatchUsageAndBadLedger(t *testing.T) {
 	}
 }
 
+// A person who typed the command may see which key is wrong, scrubbed.
+func TestBatchNamesTheUnknownKey(t *testing.T) {
+	r := newBatchRig(t)
+	batchTestWrite(t, r.store.path, `{"version":1,"nextId":1,"ow\u001bner":1}`)
+	if code, _, errOut := r.run("list"); code != 3 || errOut != "batch: batch ledger: unknown key: ow ner\n" {
+		t.Errorf("list = %d, %q", code, errOut)
+	}
+}
+
 // A new session that is named after the ticket, after the first one crashed:
 // the batch must not keep the dead session's id.
 func TestBatchBeginTakeoverByNamesake(t *testing.T) {

@@ -672,7 +672,7 @@ func TestBatchOutboxLoneLeftover(t *testing.T) {
 	// Another sender's text is not the loop's to submit.
 	r, p = setup()
 	other := "Andy decides: DR-1 — yes (explicit)."
-	r.say.s.fleet.leftover["a"], p.box = fleetLeftover{text: other, at: r.say.now}, other
+	r.say.s.fleet.leftover["a"], p.box = fleetLeftover{text: other, box: other, at: r.say.now}, other
 	r.tick()
 	check("another sender", r, p, 0, other)
 
@@ -849,6 +849,7 @@ func TestSessionTicketsOnWire(t *testing.T) {
 		ticketBatch{Stage: batchDone, Tmux: "a", Tickets: []batchTicket{joined("DR-4")}},
 	)
 	r.live = []Session{liveSession("s1", "a"), liveSession("s22", "DR-1-look")}
+	r.say.s.batches.config = batchTestRouting
 	get := func(path string) string {
 		req := httptest.NewRequest("GET", path, nil)
 		req.Header.Set("Authorization", "Bearer tok")
@@ -899,5 +900,33 @@ func TestSessionTicketReFiveDigits(t *testing.T) {
 		if got := sessionTickets(Session{Tmux: tmux + ":0.0"}); !reflect.DeepEqual(got, want) {
 			t.Errorf("sessionTickets(%s) = %v, want %v", tmux, got, want)
 		}
+	}
+}
+
+// Switched off, or with a config that cannot be read, the ledger is not even
+// opened: the session list, the working list and the idle events are as they
+// were without batches.
+func TestOverlayTicketsRoutingOff(t *testing.T) {
+	r := newWorkerRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", Tickets: []batchTicket{joined("DR-1")}})
+	for name, set := range map[string]func(){
+		"filing only": func() { r.cfg.Routing, r.cfg.Filing = false, true },
+		"bad config":  func() { r.cfg.Routing, r.cfgErr = true, errors.New("bad") },
+		"no file":     func() { r.say.s.batches.config = nil },
+	} {
+		r.restart()
+		r.cfg, r.cfgErr = batchConfig{Dir: r.cfg.Dir}, nil
+		set()
+		for _, ledger := range []string{"", "{torn"} {
+			if ledger != "" {
+				batchTestWrite(t, r.store.path, ledger)
+			}
+			rows := []Session{liveSession("s1", "a")}
+			rows[0].Tickets = []string{"DR-9"}
+			if !r.say.s.overlayTickets(rows) || rows[0].Tickets != nil {
+				t.Errorf("%s, ledger %q: tickets %v, or not known", name, ledger, rows[0].Tickets)
+			}
+		}
+		batchTestWrite(t, r.store.path, `{"version":1,"nextId":2,"batches":[{"id":"b1","stage":"working","tmux":"a","tickets":[{"id":"DR-1","joined":true}]}]}`)
 	}
 }

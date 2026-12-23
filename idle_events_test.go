@@ -141,6 +141,7 @@ func TestIdleEventsTicketsAtSend(t *testing.T) {
 		rig := newIdleRig(t, `{"enabled":true}`)
 		store := batchTestStore(t)
 		rig.s.batches.store = *store
+		rig.s.batches.config = batchTestRouting
 		batchTestUpdate(t, store, func(l *batchLedger) error {
 			b := l.newBatch("", nil, joined("DR-1"))
 			b.Stage, b.Tmux, b.SessionID = batchWorking, "spawn-dr-1-x", "s1"
@@ -167,6 +168,22 @@ func joinDR2(l *batchLedger) error {
 	return nil
 }
 
+// With routing off an unreadable ledger holds no "finished" line back.
+func TestIdleEventsRoutingOffIgnoresTheLedger(t *testing.T) {
+	rig := newIdleRig(t, `{"enabled":true}`)
+	store := batchTestStore(t)
+	batchTestWrite(t, store.path, "{torn")
+	rig.s.batches.store = *store
+	rig.s.idle.ticketStatus = func(string) string { return "testing" }
+	rig.rows = []Session{{PID: 11, SessionID: "s1", Status: "idle", Tmux: "spawn-dr-1-x:0.0"}, fleetRow()}
+	rig.tick(0)
+	rig.tick(time.Hour)
+	rig.tick(time.Hour)
+	if len(rig.typed) == 0 || !strings.HasPrefix(rig.typed[0], fleetEventTag+" idle finished: 11 ") {
+		t.Errorf("typed %q", rig.typed)
+	}
+}
+
 // The session's name has one ticket and its batch another: it is finished only
 // when both are.
 func TestIdleEventsBatchTicketStaysOpen(t *testing.T) {
@@ -174,6 +191,7 @@ func TestIdleEventsBatchTicketStaysOpen(t *testing.T) {
 		rig := newIdleRig(t, `{"enabled":true}`)
 		store := batchTestStore(t)
 		rig.s.batches.store = *store
+		rig.s.batches.config = batchTestRouting
 		batchTestUpdate(t, store, func(l *batchLedger) error {
 			b := l.newBatch("", nil, joined("DR-1"), joined("DR-2"))
 			b.Stage, b.Tmux, b.SessionID = batchWorking, "spawn-dr-1-x", "s1"

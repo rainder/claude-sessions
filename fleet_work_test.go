@@ -64,6 +64,7 @@ func TestFleetWorkRowsOverlayTheFullList(t *testing.T) {
 	s.fleet.disabled = func(sid string) bool { return sid == "off" }
 	store := batchTestStore(t)
 	s.batches.store = *store
+	s.batches.config = batchTestRouting
 	batchTestUpdate(t, store, func(l *batchLedger) error {
 		b := l.newBatch("", nil, joined("DR-1"))
 		b.Stage, b.Tmux = batchStarting, "main"

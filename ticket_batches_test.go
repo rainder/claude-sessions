@@ -55,6 +55,9 @@ func batchTestBytes(t *testing.T, path string) []byte {
 	return data
 }
 
+// batchTestRouting is a config with routing on.
+func batchTestRouting() (batchConfig, error) { return batchConfig{Routing: true}, nil }
+
 // isolatedBatchPath is TestMain's default for the three path seams: the real
 // path under a temp HOME, or "" (no file) when HOME is still the developer's
 // own, or when XDG_STATE_HOME points out of the temp HOME.
@@ -499,6 +502,45 @@ func TestBatchClaimIsFresh(t *testing.T) {
 		b := ticketBatch{Stage: c.stage, ClaimedAt: now.Add(-c.age)}
 		if got := b.claimIsFresh(now); got != c.want {
 			t.Errorf("%s, %v old: %v, want %v", c.stage, c.age, got, c.want)
+		}
+	}
+}
+
+// An error of a batch file is printed by "new" and the server: it names the
+// file and says what is wrong in fixed words, never what the file holds.
+func TestBatchFileErrorsQuoteNothing(t *testing.T) {
+	dir := t.TempDir()
+	store := &batchStore{path: filepath.Join(dir, "batches.json")}
+	swapBatchPath(t, &batchConfigPath, filepath.Join(dir, "config.json"))
+	swapBatchPath(t, &batchSnapshotPath, filepath.Join(dir, "snapshot.json"))
+	swapBatchPath(t, &batchPolicyPath, filepath.Join(dir, "policy.json"))
+	files := map[string]struct {
+		path string
+		load func() error
+		num  string // a key that holds a number
+	}{
+		"batch ledger":   {store.path, func() error { _, err := store.Load(); return err }, "nextId"},
+		"batch config":   {batchConfigPath(), func() error { _, err := loadBatchConfig(); return err }, "settleSeconds"},
+		"batch snapshot": {batchSnapshotPath(), func() error { _, err := loadBatchSnapshot(); return err }, "at"},
+		"fleet policy":   {batchPolicyPath(), func() error { _, err := loadBatchPolicy(); return err }, "pausedCreators"},
+	}
+	for name, f := range files {
+		bad := map[string]string{
+			"{\"x\":\u00a7}":            name + ": not valid JSON",
+			`{"` + f.num + `":77123.5}`: name + ": not valid JSON",
+			"":                          name + ": not valid JSON",
+		}
+		if name == "batch ledger" || name == "batch config" {
+			bad[`{"DR-1 secret":1}`] = name + ": unknown key"
+		}
+		if name == "batch ledger" {
+			bad[`{"version":77123,"nextId":1}`] = name + ": version is not 1"
+		}
+		for text, want := range bad {
+			batchTestWrite(t, f.path, text)
+			if err := f.load(); err == nil || err.Error() != want {
+				t.Errorf("%s with %q: %v, want %q", name, text, err, want)
+			}
 		}
 	}
 }

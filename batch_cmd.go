@@ -122,7 +122,12 @@ func runBatch(store *batchStore, live func() ([]Session, error), args []string, 
 		fmt.Fprintf(errOut, "batch: %v\n%s\n", err, batchUsage)
 		return 2
 	}
-	fmt.Fprintf(errOut, "batch: %v\n", err)
+	text := err.Error()
+	var key batchKeyError
+	if errors.As(err, &key) {
+		text += ": " + batchText(string(key))
+	}
+	fmt.Fprintf(errOut, "batch: %s\n", text)
 	var refusal batchRefusal
 	if errors.As(err, &refusal) {
 		return 1

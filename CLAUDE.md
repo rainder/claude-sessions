@@ -463,11 +463,14 @@ One session, one worktree and one PR for tickets that belong together. Design:
   for the next; `batch_trial.go` `batch trial`.
 - **Switches** in `~/.config/claude-sessions/ticket-batches.json`, both off by
   default: `filing` (the run) and `routing` (launch check, messages, prune).
-  Filing works without routing, but then tells FLEET nothing.
+  Filing works without routing, but then tells FLEET nothing. With routing
+  off, or a config that cannot be read, nothing reads the ledger but the
+  filing run and the `batch` commands: the session list and the idle events
+  are as without batches.
 - **The ledger** (`~/.claude/fleet/batches.json`) is written only by this
   program, in one locked `Update` per step. Never call `Update` inside
   `Update`: it waits for its own lock. A ledger or config error never blocks a
-  launch.
+  launch, and its text never quotes the file: it reaches stderr and logs.
 - **Messages come from the ledger's outbox.** Queue one with `queueMessage` in
   the Update that changes the batch; the tick types it. Never type directly.
   A message holds ids and stages only, no title, area or reason: a ticket's

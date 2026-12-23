@@ -347,10 +347,14 @@ func (l *batchLedger) nextMessage(sessions []Session, told map[string]bool) (m b
 // overlayTickets sets each row's Tickets from the ledger: the joined tickets of
 // the open batches it works on. sessions is the full list: a filtered one can
 // hide the row that makes a match unsure. A ledger that cannot be read gives
-// none and false; the loop logs why.
-func (s *server) overlayTickets(sessions []Session) bool {
+// none and false; the loop logs why. With routing off, or a config that cannot
+// be read, the ledger says nothing about any session: none, and true.
+func (s *server) overlayTickets(sessions []Session) (known bool) {
 	for i := range sessions {
 		sessions[i].Tickets = nil // a second overlay must not add them twice
+	}
+	if cfg, err := s.batches.loadConfig(); err != nil || !cfg.Routing {
+		return true
 	}
 	l, err := s.batches.store.Load()
 	if err != nil {
