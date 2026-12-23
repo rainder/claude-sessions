@@ -1129,3 +1129,28 @@ func TestLaunchForeignText(t *testing.T) {
 	r.seed(ticketBatch{Stage: batchReview, Tmux: "a\x1b[31m\"b", ClaimedAt: r.now, Tickets: []batchTicket{joined("DR-1")}})
 	r.check(r.launch("DR-1"), "refuse", "DR-1 is in review in a 31m b")
 }
+
+// Someone is in the batch's tmux session, but not its recorded session: no
+// second one starts, and the conversation to resume stays on record.
+func TestLaunchOtherSessionInSameTmux(t *testing.T) {
+	r := newLaunchRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1"), filed("DR-2")}})
+	r.live = []Session{{SessionID: "other", Tmux: "main:1.0", CWD: "/o", Tool: toolGrok}}
+	l := r.launch("DR-2")
+	r.check(l, launchJoined, "DR-2 joined the DR-1 session")
+	if b := r.want("b1", batchWorking, "DR-1+ DR-2+"); l.Tmux != "main" || b.SessionID != "s1" || b.CWD != "/x" || b.Tool != "" || b.Tmux != "main" {
+		t.Errorf("tmux %q, batch %+v", l.Tmux, b)
+	}
+	// Its own session is there: the row beside it does not matter.
+	r.live = append(r.live, Session{SessionID: "s1", Tmux: "main:0.0", CWD: "/y"})
+	r.check(r.launch("DR-2"), launchAlready, "DR-2 is already in the DR-1 session")
+	if b := r.batch("b1"); b.SessionID != "s1" || b.CWD != "/y" {
+		t.Errorf("batch %+v", b)
+	}
+	// Begin registers the caller, whatever was on record.
+	r.live = r.live[:1]
+	r.ok("begin", "DR-1", "--tmux", "main")
+	if b := r.batch("b1"); b.SessionID != "other" || b.CWD != "/o" {
+		t.Errorf("batch %+v", b)
+	}
+}

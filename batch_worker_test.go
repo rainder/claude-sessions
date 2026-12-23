@@ -108,8 +108,102 @@ func TestBatchTickLearnsSessionID(t *testing.T) {
 	}
 }
 
-// A /clear, or another program in the same tmux session, has a new id. A row
-// without an id tells nothing about the conversation.
+// A /clear gives the session a new id. It counts once the old one was missing
+// in two ticks in a row.
+func TestBatchTickClear(t *testing.T) {
+	r := newWorkerRig(t)
+	// The session works on two batches; both follow it.
+	r.seed(
+		ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "old", CWD: "/old", Tickets: []batchTicket{joined("DR-1")}},
+		ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "old", CWD: "/old", Tickets: []batchTicket{joined("DR-2")}},
+	)
+	r.queue("b1", "hello")
+	r.live = []Session{liveSession("new", "a")}
+	r.tick()
+	for _, id := range []string{"b1", "b2"} {
+		if b := r.batch(id); b.SessionID != "old" || b.CWD != "/old" {
+			t.Errorf("one tick replaced the id: %+v", b)
+		}
+	}
+	r.wantTyped()
+	r.tick()
+	for _, id := range []string{"b1", "b2"} {
+		if b := r.batch(id); b.SessionID != "new" || b.CWD != "/x" {
+			t.Errorf("batch = %+v", b)
+		}
+	}
+	r.wantTyped("hello")
+}
+
+// Another session in the same tmux session is not the batch's.
+func TestBatchTickNoTakeoverInSameTmux(t *testing.T) {
+	other := Session{PID: 5, SessionID: "other", Tmux: "main:1.0", CWD: "/o", Status: "idle"}
+	record := func(r *workerRig, id string) string {
+		b := r.batch(id)
+		return b.SessionID + " " + b.Tmux + " " + b.CWD
+	}
+
+	// s1 is gone for one poll, or has just exited.
+	r := newWorkerRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}})
+	r.queue("b1", "hello")
+	r.live = []Session{other}
+	r.tick()
+	if got := record(r, "b1"); got != "s1 main /x" {
+		t.Fatalf("b1 = %q", got)
+	}
+	rows := []Session{other}
+	r.say.s.overlayTickets(rows)
+	if rows[0].Tickets != nil {
+		t.Errorf("other shows %v", rows[0].Tickets)
+	}
+	r.wantTyped()
+	r.live = []Session{other, liveSession("s1", "main")}
+	r.tick()
+	r.wantTyped("hello")
+	r.live = []Session{other}
+	r.tick() // missing in two ticks, but not in a row
+	if got := record(r, "b1"); got != "s1 main /x" {
+		t.Errorf("b1 = %q", got)
+	}
+
+	// Two rows, neither with the id: nobody can tell which is the heir.
+	r.live = []Session{other, liveSession("third", "main")}
+	r.tick()
+	r.tick()
+	r.tick()
+	if got := record(r, "b1"); got != "s1 main /x" {
+		t.Errorf("b1 = %q", got)
+	}
+
+	// The other row is another batch's session.
+	r = newWorkerRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "s1", CWD: "/x", Tickets: []batchTicket{joined("DR-1")}},
+		ticketBatch{Stage: batchWorking, Tmux: "main", SessionID: "other", CWD: "/o", Tickets: []batchTicket{joined("DR-2")}},
+		ticketBatch{Stage: batchStarting, Tmux: "main", Tickets: []batchTicket{joined("DR-3")}},
+	)
+	r.queue("b1", "hello")
+	r.live = []Session{other}
+	r.tick()
+	r.tick()
+	r.tick()
+	if got := record(r, "b1"); got != "s1 main /x" {
+		t.Errorf("b1 = %q", got)
+	}
+	if got := record(r, "b3"); got != " main " {
+		t.Errorf("b3 = %q", got)
+	}
+	r.wantTyped()
+	r.wantOutbox("b1|hello")
+	rows = []Session{other}
+	r.say.s.overlayTickets(rows)
+	if !reflect.DeepEqual(rows[0].Tickets, []string{"DR-2"}) {
+		t.Errorf("other shows %v", rows[0].Tickets)
+	}
+}
+
+// A row without an id tells nothing about the conversation.
 func TestBatchTickNewSessionInSameTmux(t *testing.T) {
 	r := newWorkerRig(t)
 	r.seed(ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "old", Tool: toolGrok, CWD: "/old", Tickets: []batchTicket{joined("DR-1")}})
@@ -119,6 +213,7 @@ func TestBatchTickNewSessionInSameTmux(t *testing.T) {
 		t.Errorf("a row without an id changed the batch: %+v", b)
 	}
 	r.live = []Session{{SessionID: "new", Tmux: "a:0.0", CWD: "/w"}}
+	r.tick()
 	r.tick()
 	if b := r.want("b1", batchReview, "DR-1+"); b.SessionID != "new" || b.CWD != "/w" || b.Tool != "" {
 		t.Errorf("batch = %+v", b)

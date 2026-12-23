@@ -71,6 +71,8 @@ func (s *server) runBatches() {
 // changes nothing writes nothing.
 func (s *server) batchTick() {
 	d := &s.batches
+	lost := d.lost
+	d.lost = nil // only two ticks in a row count
 	// Read before the session list: see followSessions.
 	seen, err := d.store.Load()
 	if err != nil {
@@ -84,6 +86,16 @@ func (s *server) batchTick() {
 	if err != nil {
 		d.logOnce("list", "session list failed")
 		return
+	}
+
+	// A batch whose session id is missing for the second time may get another.
+	gone := map[string]bool{}
+	d.lost = map[string]string{}
+	for i := range seen.Batches {
+		if b := &seen.Batches[i]; b.started() && b.SessionID != "" && !slices.ContainsFunc(sessions, b.hasIDOf) {
+			d.lost[b.ID] = b.SessionID
+			gone[b.ID] = lost[b.ID] == b.SessionID
+		}
 	}
 
 	now := seen
@@ -100,7 +112,7 @@ func (s *server) batchTick() {
 		return err == nil
 	}
 	settle := func(l *batchLedger) bool {
-		followed := l.followSessions(seen, sessions)
+		followed := l.followSessions(seen, sessions, gone)
 		return l.dropMessages(d.sent) || followed
 	}
 	if settle(&now) && !update(settle) {
@@ -147,20 +159,29 @@ func (b *ticketBatch) record(s Session) {
 }
 
 // followSessions records the live session of each started batch: a rename or a
-// migrate changes its tmux name, a /clear its id. A batch that changed after
-// seen was loaded is left for the next tick: the session list, read right after
-// seen, may be older than what the batch says now.
-func (l *batchLedger) followSessions(seen batchLedger, sessions []Session) (changed bool) {
+// migrate changes its tmux name, a /clear its id. gone holds the batches whose
+// stored id may be replaced: the only row in the tmux session is the new one. A
+// batch that changed after seen was loaded is left for the next tick: the
+// session list, read right after seen, may be older than what the batch says
+// now.
+func (l *batchLedger) followSessions(seen batchLedger, sessions []Session, gone map[string]bool) (changed bool) {
+	// All rows first: a batch changed here must not count against the next one.
+	rows := make([]int, len(l.Batches))
 	for i := range l.Batches {
 		b := &l.Batches[i]
+		if gone[b.ID] {
+			rows[i] = l.onlyRow(b, sessions)
+		} else {
+			rows[i] = l.ownRow(b, sessions)
+		}
+	}
+	for i, row := range rows {
+		b := &l.Batches[i]
 		was := seen.batchByID(b.ID)
-		if !b.started() || was == nil || !was.UpdatedAt.Equal(b.UpdatedAt) {
+		if row < 0 || !b.started() || was == nil || !was.UpdatedAt.Equal(b.UpdatedAt) {
 			continue
 		}
-		s, live := b.recordedSession(sessions)
-		if !live {
-			continue
-		}
+		s := sessions[row]
 		stage, tmux, id, tool, cwd := b.Stage, b.Tmux, b.SessionID, b.Tool, b.CWD
 		b.record(s)
 		if b.Stage == batchStarting { // the launch may never have reported back
@@ -202,11 +223,15 @@ func (l *batchLedger) nextMessage(sessions []Session, told map[string]bool) (m b
 			if b == nil || !b.started() {
 				continue
 			}
-			s, live := b.recordedSession(sessions)
+			at := l.ownRow(b, sessions)
+			if at < 0 {
+				continue
+			}
+			s := sessions[at]
 			if target = s.SessionID; target == "" {
 				target = tmuxSessionPart(s.Tmux)
 			}
-			if !live || target == "" {
+			if target == "" {
 				continue
 			}
 			key = idleKey(s)
@@ -232,7 +257,7 @@ func (s *server) overlayTickets(sessions []Session) {
 		if b.Stage == batchDone {
 			continue
 		}
-		at := b.recordedIndex(sessions)
+		at := l.ownRow(b, sessions)
 		if at < 0 {
 			continue
 		}

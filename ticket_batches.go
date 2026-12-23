@@ -181,19 +181,57 @@ func (l *batchLedger) batchSession(b *ticketBatch, sessions []Session) (Session,
 // else by tmux session name (migrate and resume change the name, a /clear
 // changes the id).
 func (b *ticketBatch) recordedSession(sessions []Session) (Session, bool) {
-	if i := b.recordedIndex(sessions); i >= 0 {
+	if i := slices.IndexFunc(sessions, b.hasIDOf); i >= 0 {
+		return sessions[i], true
+	}
+	if i := slices.IndexFunc(sessions, b.records); i >= 0 {
 		return sessions[i], true
 	}
 	return Session{}, false
 }
 
-// recordedIndex is recordedSession's place in the list, -1 for none.
-func (b *ticketBatch) recordedIndex(sessions []Session) int {
-	if i := slices.IndexFunc(sessions, func(s Session) bool { return b.SessionID != "" && s.SessionID == b.SessionID }); i >= 0 {
-		return i
+func (b *ticketBatch) hasIDOf(s Session) bool {
+	return b.SessionID != "" && b.SessionID == s.SessionID
+}
+
+// records: the row has the batch's session id or its tmux session name.
+func (b *ticketBatch) records(s Session) bool {
+	name := tmuxSessionPart(s.Tmux)
+	return b.hasIDOf(s) || name != "" && tmuxSessionPart(b.Tmux) == name
+}
+
+// ownRow is the place of the batch's session in the list, -1 for none. It is
+// stricter than recordedSession, which only says that someone is there: a tmux
+// session can hold another program beside or after the batch's one. A batch
+// with a session id has only the row with that id.
+func (l *batchLedger) ownRow(b *ticketBatch, sessions []Session) int {
+	if b.SessionID == "" {
+		return l.onlyRow(b, sessions)
 	}
-	name := tmuxSessionPart(b.Tmux)
-	return slices.IndexFunc(sessions, func(s Session) bool { return name != "" && tmuxSessionPart(s.Tmux) == name })
+	return slices.IndexFunc(sessions, b.hasIDOf)
+}
+
+// onlyRow is the place of the one row in the batch's tmux session, -1 when
+// there are more, or when another open batch records it. A batch that records
+// the same session as b is no other one: a session can work on two.
+func (l *batchLedger) onlyRow(b *ticketBatch, sessions []Session) int {
+	name, at := tmuxSessionPart(b.Tmux), -1
+	for i, s := range sessions {
+		if name == "" || tmuxSessionPart(s.Tmux) != name {
+			continue
+		}
+		if at >= 0 {
+			return -1
+		}
+		at = i
+	}
+	if at >= 0 && slices.ContainsFunc(l.Batches, func(o ticketBatch) bool {
+		same := o.SessionID == b.SessionID && tmuxSessionPart(o.Tmux) == name
+		return o.ID != b.ID && o.Stage != batchDone && !same && o.records(sessions[at])
+	}) {
+		return -1
+	}
+	return at
 }
 
 // namedSession finds a live session named after the ticket. One that an open
@@ -204,10 +242,8 @@ func (l *batchLedger) namedSession(ticketID, batchID string, sessions []Session)
 		if !slices.Contains(sessionOwnTickets(s), ticketID) {
 			continue
 		}
-		name := tmuxSessionPart(s.Tmux)
 		if !slices.ContainsFunc(l.Batches, func(b ticketBatch) bool {
-			return b.ID != batchID && b.Stage != batchDone &&
-				(b.SessionID != "" && b.SessionID == s.SessionID || name != "" && tmuxSessionPart(b.Tmux) == name)
+			return b.ID != batchID && b.Stage != batchDone && b.records(s)
 		}) {
 			return s, true
 		}

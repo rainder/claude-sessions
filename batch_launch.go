@@ -65,6 +65,7 @@ type batchDeps struct {
 	sleep func(time.Duration)  // nil = time.Sleep
 	logAt map[string]time.Time // last log line per key
 	sent  []batchMessage       // typed, but still in the ledger
+	lost  map[string]string    // batch id -> its session id that the last tick's list did not have
 }
 
 // decide is decideLaunch with the host's config. Only a pickup reads it.
@@ -455,7 +456,10 @@ func (l *batchLedger) joinLive(b *ticketBatch, s Session, unfiled bool, q launch
 	if tmux == "" {
 		return batchLaunch{}, alreadyIn(q.ids[0], s)
 	}
-	b.record(s)
+	b.Tmux = tmux
+	if at := l.ownRow(b, q.sessions); at >= 0 {
+		b.record(q.sessions[at])
+	}
 	if b.Stage == batchWaiting {
 		// It works on the tickets in its name, and never registered.
 		b.Stage, b.ClaimedAt = batchWorking, q.now
