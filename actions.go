@@ -60,6 +60,8 @@ type actCtx struct {
 	// spawnedNotice is what the launch did with the ticket's batch, "" for
 	// nothing. The session above may then be an older one that has the ticket.
 	spawnedNotice string
+	// spawnedWarning is what went wrong with the batches' files meanwhile.
+	spawnedWarning string
 	// batches is the ledger and seams of the ticket batches (batch_launch.go).
 	batches batchDeps
 
@@ -381,20 +383,29 @@ func runTmuxAttach(c *actCtx, sessName string) {
 
 // printSpawned ends the "spawning in" line of a launch with a prompt, and tells
 // the caller which toast to show.
-func (c *actCtx) printSpawned(tmux, notice string) {
-	c.spawnedBackground, c.spawnedNotice = true, notice
+func (c *actCtx) printSpawned(tmux, notice string, logged error) {
+	c.spawnedBackground, c.spawnedNotice, c.spawnedWarning = true, notice, batchWarning(logged)
 	if notice == "" {
 		notice = "running in background"
 	}
-	fmt.Printf("ok → %s (%s)\n", tmux, notice)
+	fmt.Printf("ok → %s (%s%s)\n", tmux, notice, c.spawnedWarning)
+}
+
+// batchWarning is the end of a line that reports a launch, "" for no error.
+func batchWarning(logged error) string {
+	if logged == nil {
+		return ""
+	}
+	return fmt.Sprintf("; ticket batches: %v", logged)
 }
 
 // spawnedToast is the toast after a launch with a prompt.
 func (c *actCtx) spawnedToast() string {
-	if c.spawnedNotice != "" {
-		return c.spawnedNotice
+	notice := c.spawnedNotice
+	if notice == "" {
+		notice = "spawned " + c.spawnedTmux + " in background"
 	}
-	return "spawned " + c.spawnedTmux + " in background"
+	return notice + c.spawnedWarning
 }
 
 // actNew prompts for a cwd (with picker of recent + history) and a command
@@ -457,7 +468,7 @@ func actNew(c *actCtx) {
 	fmt.Printf("\nspawning in %s... ", cwd)
 	live := func() ([]Session, error) { return collectLocal(false) }
 	l := c.batches.decide(live, batchLaunchRequest{CWD: cwd, Prompt: prompt, Preset: preset.Name})
-	tname, err, _ := c.batches.run(l, func(req batchLaunchRequest, suffix string) (string, error) {
+	tname, err, logged := c.batches.run(l, func(req batchLaunchRequest, suffix string) (string, error) {
 		if req.Preset != preset.Name { // raised for the batch
 			if p, ok := findCommandPreset(presets, req.Preset); ok {
 				preset = p
@@ -470,13 +481,13 @@ func actNew(c *actCtx) {
 		return SpawnNewWithSuffix(cwd, "", command, suffix)
 	})
 	if err != nil {
-		fmt.Printf("failed: %v\n", err)
+		fmt.Printf("failed: %v%s\n", err, batchWarning(logged))
 		pauseForKey(c.fd, c.oldState)
 		return
 	}
 	c.spawnedTmux = tname
 	if prompt != "" {
-		c.printSpawned(tname, l.Notice)
+		c.printSpawned(tname, l.Notice, logged)
 		if l.Action == launchAsIs || l.Action == launchStart {
 			go dismissTrustPrompt(tname)
 		}

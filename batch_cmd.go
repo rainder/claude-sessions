@@ -527,7 +527,7 @@ func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot
 	l.mergeAll(b, in, snap)
 	for _, id := range ids {
 		if !slices.Contains(batchTicketIDs(b), id) {
-			b.Tickets = append(b.Tickets, snap.ticket(id, "session"))
+			b.Tickets = append(b.Tickets, snap.ticket(id, "session", now))
 		}
 	}
 	for i := range b.Tickets {

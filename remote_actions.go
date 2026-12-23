@@ -848,7 +848,7 @@ func actNewRemote(c *actCtx, host, defaultCWD string) {
 	c.spawnedHost = host
 	c.spawnedTmux = r.Tmux
 	if prompt != "" {
-		c.printSpawned(r.Tmux, r.Notice)
+		c.printSpawned(r.Tmux, r.Notice, nil)
 		return
 	}
 	fmt.Printf("ok → %s\n", r.Tmux)

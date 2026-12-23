@@ -46,16 +46,17 @@ const (
 )
 
 type batchTicket struct {
-	ID       string   `json:"id"`     // DR-10346
-	TaskID   string   `json:"taskId"` // ClickUp's own id
-	Title    string   `json:"title"`
-	Cx       string   `json:"cx"` // "cx:high" ... or ""
-	Tags     []string `json:"tags"`
-	Priority string   `json:"priority"`
-	FiledBy  string   `json:"filedBy"`
-	Reason   string   `json:"reason"`
-	Flag     bool     `json:"flag"`   // the run was unsure
-	Joined   bool     `json:"joined"` // handed to the batch's session
+	ID       string    `json:"id"`     // DR-10346
+	TaskID   string    `json:"taskId"` // ClickUp's own id
+	Title    string    `json:"title"`
+	Cx       string    `json:"cx"` // "cx:high" ... or ""
+	Tags     []string  `json:"tags"`
+	Priority string    `json:"priority"`
+	FiledBy  string    `json:"filedBy"`
+	Reason   string    `json:"reason"`
+	Flag     bool      `json:"flag"`    // the run was unsure
+	Joined   bool      `json:"joined"`  // handed to the batch's session
+	FiledAt  time.Time `json:"filedAt"` // when it entered the ledger
 }
 
 type ticketBatch struct {
@@ -264,7 +265,8 @@ func (l *batchLedger) leaveBehind(batchID string, named []string, e batchEligibi
 	}
 	if len(left) > 0 {
 		b.Tickets = stay
-		l.newBatch(b.Area, slices.Clone(b.Files), left...)
+		model := b.Model
+		l.newBatch(b.Area, slices.Clone(b.Files), left...).Model = model
 	}
 }
 
@@ -273,7 +275,7 @@ func (l *batchLedger) leaveBehind(batchID string, named []string, e batchEligibi
 func (b *ticketBatch) fillTiers(snap batchSnapshot) {
 	for i := range b.Tickets {
 		if t := &b.Tickets[i]; t.Cx == "" {
-			t.Cx = snap.ticket(t.ID, "").Cx
+			t.Cx = snap.ticket(t.ID, "", t.FiledAt).Cx
 		}
 	}
 }
@@ -629,8 +631,8 @@ func loadBatchSnapshot() (batchSnapshot, error) {
 
 // ticket makes the ledger's entry for a ticket. One that the snapshot does not
 // hold gets its id only. Its text is scrubbed here, before the ledger has it.
-func (s batchSnapshot) ticket(ticketID, filedBy string) batchTicket {
-	t := batchTicket{ID: ticketID, FiledBy: filedBy}
+func (s batchSnapshot) ticket(ticketID, filedBy string, now time.Time) batchTicket {
+	t := batchTicket{ID: ticketID, FiledBy: filedBy, FiledAt: now}
 	for _, c := range s.Tickets {
 		if !strings.EqualFold(c.CustomID, ticketID) {
 			continue
@@ -672,11 +674,12 @@ func loadBatchPolicy() (batchPolicy, error) {
 // batchEligibility says which tickets may start without being named.
 type batchEligibility struct {
 	backlog map[string]clickupTicket // by DR id; nil = no fresh snapshot
+	at      time.Time                // of the snapshot
 	paused  []string
 }
 
 func newBatchEligibility(snap batchSnapshot, policy batchPolicy, now time.Time) batchEligibility {
-	e := batchEligibility{paused: policy.PausedCreators}
+	e := batchEligibility{paused: policy.PausedCreators, at: snap.At}
 	if now.Sub(snap.At) > batchSnapshotFresh {
 		return e
 	}
@@ -688,15 +691,21 @@ func newBatchEligibility(snap batchSnapshot, policy batchPolicy, now time.Time) 
 }
 
 // allows: the ticket is in the backlog, not parked, not blocked, and not by a
-// paused creator. Without a fresh snapshot only the stored tags can tell.
+// paused creator. Without a fresh snapshot, and for a ticket that was filed
+// after it was taken, only the stored tags can tell.
 func (e batchEligibility) allows(t batchTicket) bool {
 	tags := t.Tags
 	if e.backlog != nil {
 		c, ok := e.backlog[t.ID]
-		if !ok || slices.ContainsFunc(e.paused, func(p string) bool { return strings.EqualFold(p, c.Creator) }) {
+		switch {
+		case ok:
+			tags = c.Tags
+		case !t.FiledAt.After(e.at):
 			return false
 		}
-		tags = c.Tags
+		if ok && slices.ContainsFunc(e.paused, func(p string) bool { return strings.EqualFold(p, c.Creator) }) {
+			return false
+		}
 	}
 	return !slices.ContainsFunc(tags, func(tag string) bool {
 		return strings.EqualFold(tag, "parked") || strings.EqualFold(tag, "blocked")

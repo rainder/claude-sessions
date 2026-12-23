@@ -59,7 +59,18 @@ func newLaunchRig(t *testing.T) *launchRig {
 	cfg.Routing, cfg.Dir = true, t.TempDir()
 	r := &launchRig{newBatchRig(t), cfg}
 	swapBatchPath(t, &batchPolicyPath, filepath.Join(t.TempDir(), "policy.json"))
+	r.conversation("s1")
 	return r
+}
+
+// conversation writes a transcript, so the session can be resumed.
+func (r *launchRig) conversation(sid string) {
+	r.t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	batchTestWrite(r.t, filepath.Join(home, ".claude", "projects", "p", sid+".jsonl"), "{}\n")
 }
 
 func (r *launchRig) sessions() ([]Session, error) { return r.live, r.liveErr }
@@ -175,10 +186,57 @@ func TestDecideLaunch(t *testing.T) {
 			r.seed(started(r, batchWorking, "s1", joined("DR-0")))
 			r.live = []Session{live("s1", "a")}
 		}, prompt: "DR-0 DR-1 DR-2", action: "joined", notice: "DR-1, DR-2 joined the DR-0 session", tmux: "a", after: []string{"b1 working DR-0+ DR-1+ DR-2+"}, messages: 1},
-		"live by the lead ticket's name": {setup: func(r *launchRig) {
+		// A name says nothing about the session of a started batch.
+		"dead, another session has the first ticket's name": {setup: func(r *launchRig) {
 			r.seed(started(r, batchWorking, "", joined("DR-0"), joined("DR-1")))
-			r.live = []Session{live("s1", "DR-0-x")}
-		}, prompt: "DR-1", action: "already", notice: "DR-1 is already in the DR-0 session", tmux: "DR-0-x", after: []string{"b1 working DR-0+ DR-1+"}},
+			r.live = []Session{live("s9", "DR-0-look")}
+		}, prompt: "DR-1", action: "refuse", notice: "DR-0 is already in DR-0-look", after: []string{"b1 working DR-0+ DR-1+"}},
+		"resume, another session has the named ticket": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "s1", joined("DR-1"), joined("DR-2")))
+			r.live = []Session{live("s9", "DR-2-look")}
+		}, prompt: "DR-2", action: "refuse", notice: "DR-2 is already in DR-2-look", after: []string{"b1 working DR-1+ DR-2+"}},
+		"resume, another session has a joined ticket": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "s1", joined("DR-1"), joined("DR-2")))
+			r.live = []Session{live("s9", "DR-2-look")}
+		}, prompt: "DR-1", action: "refuse", notice: "DR-2 is already in DR-2-look", after: []string{"b1 working DR-1+ DR-2+"}},
+		"resume, another session has the unfiled ticket": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "s1", joined("DR-1"), joined("DR-2")))
+			r.live = []Session{live("s9", "DR-9-look")}
+		}, prompt: "DR-1 DR-9", action: "refuse", notice: "DR-9 is already in DR-9-look", after: []string{"b1 working DR-1+ DR-2+"}},
+		"restart, another session has a joined ticket": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "", joined("DR-1"), joined("DR-2")))
+			r.live = []Session{live("s9", "DR-2-look")}
+		}, prompt: "DR-1", action: "refuse", notice: "DR-2 is already in DR-2-look", after: []string{"b1 working DR-1+ DR-2+"}},
+		// The session does not work on a ticket that was filed and never joined.
+		"resume, another session has a ticket that is not joined": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "s1", joined("DR-1"), filed("DR-2")))
+			r.live = []Session{live("s9", "DR-2-look")}
+		}, prompt: "DR-1", action: "resume", notice: "resumed the DR-1 session", after: []string{"b1 working DR-1+ DR-2"}},
+		"alone, another session has the ticket of a dead batch": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "s1", joined("DR-1"), joined("DR-2")))
+			r.live = []Session{live("s9", "DR-2-look")}
+		}, prompt: "DR-2", alone: true, action: "refuse", notice: "DR-2 is already in DR-2-look", after: []string{"b1 working DR-1+ DR-2+"}},
+		"alone, in review": {setup: func(r *launchRig) { r.seed(started(r, batchReview, "s1", joined("DR-1"), joined("DR-2"))) },
+			prompt: "DR-1", alone: true, action: "refuse", notice: "DR-1 is in review", after: []string{"b1 review DR-1+ DR-2+"}},
+		"alone, in review with a PR": {setup: func(r *launchRig) {
+			b := started(r, batchReview, "s1", joined("DR-1"))
+			b.PR = 5
+			r.seed(b)
+		}, prompt: "DR-1", alone: true, action: "refuse", notice: "DR-1 is in review in PR 5", after: []string{"b1 review DR-1+"}},
+		"conversation gone": {setup: func(r *launchRig) { r.seed(started(r, batchWorking, "gone", joined("DR-1"), joined("DR-2"))) },
+			prompt: "DR-2", action: "start", notice: "started 2 tickets", send: "/pickup-next-ticket DR-1 DR-2", after: []string{"b1 starting DR-1+ DR-2+"}},
+		"conversation gone, in review": {setup: func(r *launchRig) { r.seed(started(r, batchReview, "gone", joined("DR-1"))) },
+			prompt: "DR-1", action: "start", notice: "started DR-1", send: "/pickup-next-ticket DR-1", after: []string{"b1 review DR-1+"}},
+		"joined, extra text": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "s1", joined("DR-1"), filed("DR-2")))
+			r.live = []Session{live("s1", "a")}
+		}, prompt: "/pickup-next-ticket DR-2\nrules", action: "joined", notice: "DR-2 joined the DR-1 session; extra text not passed on", tmux: "a", after: []string{"b1 working DR-1+ DR-2+"}, messages: 1},
+		"already, extra text": {setup: func(r *launchRig) {
+			r.seed(started(r, batchWorking, "s1", joined("DR-1")))
+			r.live = []Session{live("s1", "a")}
+		}, prompt: "/pickup-next-ticket DR-1 rules", action: "already", notice: "DR-1 is already in the DR-1 session; extra text not passed on", tmux: "a", after: []string{"b1 working DR-1+"}},
+		"resume, extra text": {setup: func(r *launchRig) { r.seed(started(r, batchWorking, "s1", joined("DR-1"))) },
+			prompt: "New worktree.\n/pickup-next-ticket DR-1\nrules", action: "resume", notice: "resumed the DR-1 session; extra text not passed on", after: []string{"b1 working DR-1+"}},
 		"live, but another session has the ticket": {setup: func(r *launchRig) {
 			r.seed(started(r, batchWorking, "s1", joined("DR-0"), filed("DR-1")))
 			r.live = []Session{live("s1", "a"), live("s2", "DR-1-x")}
@@ -304,7 +362,7 @@ func TestLaunchAfterStaleSessionList(t *testing.T) {
 func TestResumeOnceAndRestore(t *testing.T) {
 	r := newLaunchRig(t)
 	claimed := r.now.Add(-time.Hour)
-	r.seed(ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "s1", Tool: toolGrok, CWD: "/repo/x", PR: 5, ClaimedAt: claimed, Tickets: []batchTicket{joined("DR-1")}})
+	r.seed(ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "s1", CWD: "/repo/x", PR: 5, ClaimedAt: claimed, Tickets: []batchTicket{joined("DR-1")}})
 	first := r.launch("DR-1")
 	r.check(first, "resume", "resumed the DR-1 session")
 	if b := r.batch("b1"); b.Tmux != "x-s1" || b.SessionID != "s1" {
@@ -338,10 +396,180 @@ func TestSpawnedToast(t *testing.T) {
 		"DR-2 joined the DR-1 session": {"ok → a (DR-2 joined the DR-1 session)\n", "DR-2 joined the DR-1 session"},
 	} {
 		c := &actCtx{spawnedTmux: "a"}
-		out := captureStdout(t, func() { c.printSpawned("a", notice) })
+		out := captureStdout(t, func() { c.printSpawned("a", notice, nil) })
 		if out != want[0] || c.spawnedToast() != want[1] || !c.spawnedBackground {
 			t.Errorf("%q: line %q, toast %q", notice, out, c.spawnedToast())
 		}
+	}
+}
+
+// The interactive screen says what the CLI says on stderr.
+func TestSpawnedToastWarns(t *testing.T) {
+	c := &actCtx{spawnedTmux: "a"}
+	out := captureStdout(t, func() { c.printSpawned("a", "started DR-1", errors.New("batch ledger: x")) })
+	if want := "ok → a (started DR-1; ticket batches: batch ledger: x)\n"; out != want {
+		t.Errorf("line = %q, want %q", out, want)
+	}
+	if want := "started DR-1; ticket batches: batch ledger: x"; c.spawnedToast() != want {
+		t.Errorf("toast = %q, want %q", c.spawnedToast(), want)
+	}
+	c.printSpawned("a", "", errors.New("x"))
+	if want := "spawned a in background; ticket batches: x"; c.spawnedToast() != want {
+		t.Errorf("toast = %q, want %q", c.spawnedToast(), want)
+	}
+}
+
+// The tmux session outlives claude and keeps its name. It may be a person's
+// shell, so the next resume takes another name.
+func TestResumeAfterResumedSessionDied(t *testing.T) {
+	r := newLaunchRig(t)
+	t.Setenv("XDG_STATE_HOME", "")
+	pinSpawnSize(t, 0, 0)
+	tmuxLog := installFakeTmux(t)
+	taken := map[string]bool{}
+	old := batchTmuxExists
+	batchTmuxExists = func(name string) bool { return taken[name] }
+	t.Cleanup(func() { batchTmuxExists = old })
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: "/repo", Tickets: []batchTicket{joined("DR-1")}})
+	s := r.server(nil)
+	s.batches.resume = nil // the real one, on the fake tmux
+
+	var names []string
+	for range 3 {
+		got := r.post(s, map[string]any{"cwd": r.cfg.Dir, "prompt": "DR-1"})
+		if !got.OK || got.Notice != "resumed the DR-1 session" || taken[got.Tmux] {
+			t.Fatalf("answer = %+v, taken %v", got, taken)
+		}
+		if b := r.want("b1", batchWorking, "DR-1+"); b.Tmux != got.Tmux || b.SessionID != "s1" {
+			t.Errorf("batch = %+v", b)
+		}
+		taken[got.Tmux] = true
+		names = append(names, got.Tmux)
+		r.now = r.now.Add(time.Hour) // it died
+	}
+	if names[0] != "repo-s1" || !strings.HasPrefix(names[1], "repo-") {
+		t.Errorf("names = %q", names)
+	}
+	data, err := os.ReadFile(tmuxLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if strings.Count(string(data), "<new-session><-d><-s><"+name+">") != 1 {
+			t.Errorf("no new session %q in\n%s", name, data)
+		}
+	}
+	if strings.Contains(string(data), "kill") {
+		t.Errorf("killed a session:\n%s", data)
+	}
+}
+
+// The name that is claimed is the one the resume will use, taken or not.
+func TestResumeClaimsFreeName(t *testing.T) {
+	r := newLaunchRig(t)
+	old := batchTmuxExists
+	batchTmuxExists = func(name string) bool { return name == "repo-s1" }
+	t.Cleanup(func() { batchTmuxExists = old })
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", CWD: "/repo", Tickets: []batchTicket{joined("DR-1")}})
+	l := r.launch("DR-1")
+	claimed := r.batch("b1").Tmux
+	if claimed == "repo-s1" || !strings.HasPrefix(claimed, "repo-") {
+		t.Errorf("claimed %q", claimed)
+	}
+	d := batchDeps{store: *r.store, resume: func(_, _, _, tmux string) (string, error) { return tmux, nil }}
+	if tmux, err, logged := d.run(l, nil); tmux != claimed || err != nil || logged != nil {
+		t.Errorf("run = %q, %v, %v, want %q", tmux, err, logged, claimed)
+	}
+}
+
+func TestConversationGone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	batchTestWrite(t, filepath.Join(home, ".claude", "projects", "p", "here-1.jsonl"), "{}\n")
+	grokSummaryFixture(t, home, "/repo", "here-2", "{}")
+	for _, c := range []struct {
+		tool, sid string
+		want      bool
+	}{
+		{"", "here-1", false}, {"", "here-2", true}, {toolGrok, "here-2", false}, {toolGrok, "here-1", true},
+		{"other", "x", false}, {"", "../*", false}, // the resume says what is wrong
+	} {
+		if got := conversationGone(c.tool, c.sid, "/repo"); got != c.want {
+			t.Errorf("conversationGone(%q, %q) = %v", c.tool, c.sid, got)
+		}
+	}
+}
+
+// A waiting batch that is recorded to a session named after one of its tickets.
+func TestLaunchRecordsNamesake(t *testing.T) {
+	r := newLaunchRig(t)
+	r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), filed("DR-2"), filed("DR-3")}})
+	r.live = []Session{{SessionID: "s9", Tmux: "DR-1-look:0.0"}}
+	r.check(r.launch("DR-1 DR-2"), "joined", "DR-2 joined the DR-1 session")
+	r.want("b1", batchWorking, "DR-1+ DR-2+ DR-3")
+	if out := r.outbox(); len(out) != 1 || out[0].Text != batchJoinText("b1", "DR-2") {
+		t.Errorf("outbox = %+v", out)
+	}
+}
+
+func TestFailedStartDropsMessages(t *testing.T) {
+	r := newLaunchRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), {ID: "DR-2", Tags: []string{"parked"}}}},
+		ticketBatch{Stage: batchWorking, Tmux: "o", Tickets: []batchTicket{joined("DR-8"), filed("DR-9")}},
+	)
+	r.live = []Session{{SessionID: "s8", Tmux: "o:0.0"}}
+	first := r.launch("DR-1")
+	r.check(r.launch("DR-9"), "joined", "DR-9 joined the DR-8 session")
+	r.ok("move", "DR-2", "--to", "b1") // while the start is on its way
+	if len(r.outbox()) != 2 {
+		t.Fatalf("outbox = %+v", r.outbox())
+	}
+	if err := finishLaunch(r.store, first, "", errors.New("tmux")); err != nil {
+		t.Fatal(err)
+	}
+	r.want("b1", batchWaiting, "DR-1 DR-2")
+	if out := r.outbox(); len(out) != 1 || out[0].BatchID != "b2" {
+		t.Errorf("outbox = %+v", out)
+	}
+}
+
+// Two files that cannot be read are one line. spawn.sh takes the first line without the
+// prefix as the tmux name.
+func TestLaunchErrorsStayOnOneLine(t *testing.T) {
+	r := newLaunchRig(t)
+	batchTestWrite(t, batchSnapshotPath(), `{`)
+	batchTestWrite(t, batchPolicyPath(), `{`)
+	d := batchDeps{store: *r.store, config: func() (batchConfig, error) { return r.cfg, nil }}
+	l := d.decide(r.sessions, r.req("DR-1"))
+	_, err, logged := d.run(l, func(batchLaunchRequest, string) (string, error) { return "a", nil })
+	if err != nil || logged == nil || strings.ContainsAny(logged.Error(), "\r\n") {
+		t.Fatalf("err = %v, logged = %q", err, logged)
+	}
+	for _, want := range []string{"batch snapshot", "fleet policy"} {
+		if !strings.Contains(logged.Error(), want) {
+			t.Errorf("logged = %q, want %q in it", logged, want)
+		}
+	}
+}
+
+// Filed after the snapshot was taken: only its stored tags can tell.
+func TestStartKeepsJustFiledTicket(t *testing.T) {
+	r := newLaunchRig(t)
+	r.snapshot(time.Minute, "DR-1")
+	at := func(id string, age time.Duration, tags ...string) batchTicket {
+		return batchTicket{ID: id, FiledAt: r.now.Add(-age), Tags: tags}
+	}
+	r.seed(ticketBatch{Stage: batchWaiting, Model: "Opus", Tickets: []batchTicket{filed("DR-1"), at("DR-2", 0), at("DR-3", 0, "parked"), at("DR-4", time.Hour)}})
+	r.launch("DR-1")
+	r.want("b1", batchStarting, "DR-1+ DR-2+")
+	// M2: the stored model goes with the tickets.
+	if b := r.want("b2", batchWaiting, "DR-3 DR-4"); b.Model != "Opus" {
+		t.Errorf("left behind = %+v", b)
+	}
+	r.ok("begin", "DR-5", "--tmux", "z")
+	if b := r.batch("b3"); !b.Tickets[0].FiledAt.Equal(r.now) {
+		t.Errorf("begin: filed at %v", b.Tickets[0].FiledAt)
 	}
 }
 
@@ -419,7 +647,7 @@ func TestLaunchStoresTicketsFromSnapshot(t *testing.T) {
 	r := newLaunchRig(t)
 	r.snapshot(0, "DR-1 cx:low llp")
 	r.launch("DR-1")
-	want := batchTicket{ID: "DR-1", TaskID: "xDR-1", Title: "Title of DR-1", Cx: "cx:low", Tags: []string{"cx:low", "llp"}, Priority: "high", FiledBy: "launch", Joined: true}
+	want := batchTicket{FiledAt: r.now, ID: "DR-1", TaskID: "xDR-1", Title: "Title of DR-1", Cx: "cx:low", Tags: []string{"cx:low", "llp"}, Priority: "high", FiledBy: "launch", Joined: true}
 	if b := r.batch("b1"); !reflect.DeepEqual(b.Tickets, []batchTicket{want}) {
 		t.Errorf("tickets = %+v", b.Tickets)
 	}
@@ -534,13 +762,13 @@ func TestFailedSpawnReturnsToWaiting(t *testing.T) {
 // A failed restart of a batch with an open PR keeps it in review.
 func TestFailedRestartKeepsReview(t *testing.T) {
 	r := newLaunchRig(t)
-	r.seed(ticketBatch{Stage: batchReview, Tmux: "a", PR: 5, Tickets: []batchTicket{joined("DR-1")}})
+	r.seed(ticketBatch{Stage: batchReview, Tmux: "a", SessionID: "gone", CWD: "/x", PR: 5, Tickets: []batchTicket{joined("DR-1"), filed("DR-2")}})
 	l := r.launch("DR-1")
-	r.check(l, "start", "started DR-1")
+	r.check(l, "start", "started 2 tickets")
 	if err := finishLaunch(r.store, l, "", errors.New("tmux")); err != nil {
 		t.Fatal(err)
 	}
-	if b := r.want("b1", batchReview, "DR-1+"); b.Tmux != "a" || b.PR != 5 {
+	if b := r.want("b1", batchReview, "DR-1+ DR-2"); b.Tmux != "a" || b.SessionID != "gone" || b.CWD != "/x" || b.PR != 5 {
 		t.Errorf("batch = %+v", b)
 	}
 }
@@ -567,7 +795,7 @@ func (r *launchRig) server(spawn func(cwd, name, command, suffix string) (string
 		setGroup: func(string, int) string { r.t.Error("set a group"); return "" },
 		groupGo:  func(f func()) { f() },
 		batches: batchDeps{store: *r.store, config: func() (batchConfig, error) { return r.cfg, nil },
-			resume: func(string, string, string) (string, error) { r.t.Error("resumed a session"); return "", nil }}}
+			resume: func(string, string, string, string) (string, error) { r.t.Error("resumed a session"); return "", nil }}}
 }
 
 func (r *launchRig) post(s *server, body map[string]any) actionResult {
@@ -652,12 +880,12 @@ func TestNewSessionResumesBatch(t *testing.T) {
 		return "", nil
 	})
 	var calls []string
-	s.batches.resume = func(tool, sid, cwd string) (string, error) {
-		calls = append(calls, tool+"|"+sid+"|"+cwd)
+	s.batches.resume = func(tool, sid, cwd, tmux string) (string, error) {
+		calls = append(calls, tool+"|"+sid+"|"+cwd+"|"+tmux)
 		return "repo-s1", nil
 	}
 	got := r.post(s, map[string]any{"cwd": r.cfg.Dir, "prompt": "DR-1"})
-	if !got.OK || got.Tmux != "repo-s1" || got.Notice != "resumed the DR-1 session" || !slices.Equal(calls, []string{"|s1|/repo"}) {
+	if !got.OK || got.Tmux != "repo-s1" || got.Notice != "resumed the DR-1 session" || !slices.Equal(calls, []string{"|s1|/repo|repo-s1"}) {
 		t.Errorf("answer = %+v, calls %q", got, calls)
 	}
 	if b := r.want("b1", batchWorking, "DR-1+"); b.Tmux != "repo-s1" {

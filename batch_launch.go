@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -45,18 +46,19 @@ type batchLaunch struct {
 	Notice  string
 	Err     error // what could not be read, for the log
 
-	tickets []string    // what a start works on
-	model   string      // what a start needs at least, "" = no matter
-	old     ticketBatch // the batch before the claim, for a failed start or resume
-	claimed time.Time
+	tickets  []string    // what a start works on
+	model    string      // what a start needs at least, "" = no matter
+	resumeAs string      // the claimed tmux name of a resume
+	old      ticketBatch // the batch before the claim, for a failed start or resume
+	claimed  time.Time
 }
 
 // batchDeps is what a launch check needs from the host. The zero value is
 // production; the snapshot and policy files have package seams.
 type batchDeps struct {
 	store  batchStore
-	config func() (batchConfig, error)                       // nil = loadBatchConfig
-	resume func(tool, sessionID, cwd string) (string, error) // nil = resumeSessionAt
+	config func() (batchConfig, error)                             // nil = loadBatchConfig
+	resume func(tool, sessionID, cwd, tmux string) (string, error) // nil = resumeSessionAt
 }
 
 // decide is decideLaunch with the host's config. Only a pickup reads it.
@@ -79,25 +81,38 @@ func (d *batchDeps) decide(live func() ([]Session, error), req batchLaunchReques
 
 // run carries the decision out and returns the tmux session name. start is
 // called for asis and start only. An error in logged is for the log: it does
-// not change what happened.
+// not change what happened. It is one line, because spawn.sh reads a line of
+// "new" without its prefix as the tmux name.
 func (d *batchDeps) run(l batchLaunch, start func(req batchLaunchRequest, suffix string) (string, error)) (tmux string, err, logged error) {
 	switch l.Action {
 	case launchRefuse:
-		return "", batchRefusal(l.Notice), l.Err
+		return "", batchRefusal(l.Notice), oneLine(l.Err)
 	case launchJoined, launchAlready:
-		return l.Tmux, nil, l.Err
+		return l.Tmux, nil, oneLine(l.Err)
 	case launchResume:
 		resume := d.resume
 		if resume == nil {
 			resume = resumeSessionAt
 		}
-		if tmux, err = resume(l.old.Tool, l.old.SessionID, l.old.CWD); err != nil {
+		if tmux, err = resume(l.old.Tool, l.old.SessionID, l.old.CWD, l.resumeAs); err != nil {
 			err = fmt.Errorf("could not resume the batch's session: %w", err)
 		}
 	default:
 		tmux, err = start(l.Request, l.Suffix)
 	}
-	return tmux, err, errors.Join(l.Err, finishLaunch(&d.store, l, tmux, err))
+	return tmux, err, oneLine(errors.Join(l.Err, finishLaunch(&d.store, l, tmux, err)))
+}
+
+// oneLine puts a joined or a multi-line error on one line.
+func oneLine(err error) error {
+	if err == nil {
+		return nil
+	}
+	lines := strings.FieldsFunc(err.Error(), func(r rune) bool { return r == '\n' || r == '\r' })
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	return errors.New(strings.Join(lines, "; "))
 }
 
 // pickupTickets reads the tickets of a pickup prompt: ids alone, or the pickup
@@ -155,6 +170,7 @@ func decideLaunch(store *batchStore, cfg batchConfig, live func() ([]Session, er
 	snap, snapErr := loadBatchSnapshot()
 	policy, policyErr := loadBatchPolicy()
 	unread := errors.Join(snapErr, policyErr)
+	resumes := planResumes(store, ids, sessions)
 
 	suffix := req.Suffix
 	if suffix == "" {
@@ -163,7 +179,7 @@ func decideLaunch(store *batchStore, cfg batchConfig, live func() ([]Session, er
 	var l batchLaunch
 	err = store.Update(func(ledger *batchLedger) error {
 		now := store.clock().UTC()
-		q := launchQuery{ids: ids, sessions: sessions, snap: snap, now: now,
+		q := launchQuery{ids: ids, sessions: sessions, snap: snap, now: now, resumes: resumes,
 			eligible: newBatchEligibility(snap, policy, now), tmux: MakeTmuxName(req.CWD, suffix, req.Name)}
 		var err error
 		if req.Alone {
@@ -183,6 +199,9 @@ func decideLaunch(store *batchStore, cfg batchConfig, live func() ([]Session, er
 	}
 	l.Err = unread
 	if l.Action != launchStart {
+		if rest != "" {
+			l.Notice += "; extra text not passed on"
+		}
 		return l
 	}
 	l.Suffix, l.Request = suffix, req
@@ -207,13 +226,71 @@ func sameDir(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(sa, sb)
 }
 
+// batchTmuxExists reports whether tmux has a session of that name. A seam.
+var batchTmuxExists = func(name string) bool {
+	return exec.Command("tmux", "has-session", "-t", name).Run() == nil
+}
+
+// resumePlan is what a resume of one session id would do now.
+type resumePlan struct {
+	tmux string // a name that no tmux session has
+	gone bool   // there is no conversation to resume
+}
+
+// planResumes looks at the conversations and tmux names of the batches that
+// hold the tickets, by session id. It runs before the lock is taken: tmux may
+// be slow. A ledger that cannot be read is reported by the Update that follows.
+func planResumes(store *batchStore, ids []string, sessions []Session) map[string]resumePlan {
+	ledger, err := store.Load()
+	if err != nil {
+		return nil
+	}
+	plans := map[string]resumePlan{}
+	for _, id := range ids {
+		b := ledger.openBatchOf(id)
+		if b == nil || b.Stage == batchWaiting || b.SessionID == "" {
+			continue
+		}
+		if _, live := b.recordedSession(sessions); live {
+			continue
+		}
+		plan := resumePlan{tmux: resumeTmuxName(b.Tool, b.SessionID, b.CWD), gone: conversationGone(b.Tool, b.SessionID, b.CWD)}
+		if batchTmuxExists(plan.tmux) {
+			// The tmux session outlives the program in it, and may be a
+			// person's shell by now: it is left alone.
+			plan.tmux = resumeTmuxName(b.Tool, randomSlug(), b.CWD)
+		}
+		plans[b.SessionID] = plan
+	}
+	return plans
+}
+
+// conversationGone: the program has no conversation with this id, so a resume
+// can never work. What it cannot tell is not gone; the resume then fails with
+// the reason.
+func conversationGone(tool, sessionID, cwd string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || validateResumeSessionID(sessionID) != nil {
+		return false
+	}
+	switch tool {
+	case "":
+		return findTranscript(home, sessionID) == ""
+	case toolGrok:
+		_, ok := grokSummaryPath(home, cwd, sessionID)
+		return !ok
+	}
+	return false
+}
+
 // launchQuery is one launch, with everything that was read before the lock.
 type launchQuery struct {
 	ids      []string // the named tickets, never empty
 	sessions []Session
 	snap     batchSnapshot
 	eligible batchEligibility
-	tmux     string // the name a start will use
+	resumes  map[string]resumePlan // by session id
+	tmux     string                // the name a start will use
 	now      time.Time
 }
 
@@ -230,7 +307,7 @@ func (l *batchLedger) launch(q launchQuery) (batchLaunch, error) {
 	}
 	if len(in) > 1 && slices.ContainsFunc(in, func(id string) bool {
 		b := l.batchByID(id)
-		_, live := l.liveSession(b, q.ids, q)
+		_, live := l.liveSession(b, q)
 		return live || b.Stage != batchWaiting
 	}) {
 		return batchLaunch{}, refuseBatch("the tickets are in different batches: %s", strings.Join(in, ", "))
@@ -239,7 +316,7 @@ func (l *batchLedger) launch(q launchQuery) (batchLaunch, error) {
 		in = []string{l.newBatch("", nil).ID}
 	}
 	b := l.batchByID(in[0])
-	s, live := l.liveSession(b, q.ids, q)
+	s, live := l.liveSession(b, q)
 	switch {
 	case b.Stage == batchReview && live:
 		held := slices.IndexFunc(q.ids, func(id string) bool { return !slices.Contains(unfiled, id) })
@@ -248,15 +325,33 @@ func (l *batchLedger) launch(q launchQuery) (batchLaunch, error) {
 		return batchLaunch{}, batchClosed(b)
 	}
 	for _, id := range unfiled {
-		b.Tickets = append(b.Tickets, q.snap.ticket(id, "launch"))
+		b.Tickets = append(b.Tickets, q.snap.ticket(id, "launch", q.now))
 	}
 	if live {
 		return l.joinLive(b, s, len(unfiled) == len(q.ids), q)
 	}
-	if b.Stage != batchWaiting && b.SessionID != "" {
-		notice := "resumed the " + batchLead(b) + " session"
-		l.joinNamed(b, q)
-		return b.claim(launchResume, resumeTmuxName(b.Tool, b.SessionID, b.CWD), notice, q.now), nil
+	if b.Stage != batchWaiting {
+		// Its session is dead. One that has a ticket's name works on that
+		// ticket, but knows nothing of the batch: it does not take over.
+		for _, t := range b.Tickets {
+			if !t.Joined && !slices.Contains(q.ids, t.ID) {
+				continue
+			}
+			if o, ok := l.namedSession(t.ID, b.ID, q.sessions); ok {
+				return batchLaunch{}, alreadyIn(t.ID, o)
+			}
+		}
+		plan, ok := q.resumes[b.SessionID]
+		if !ok { // recorded after the plan was made
+			plan.tmux = resumeTmuxName(b.Tool, randomSlug(), b.CWD)
+		}
+		if b.SessionID != "" && !plan.gone {
+			notice := "resumed the " + batchLead(b) + " session"
+			l.joinNamed(b, q)
+			out := b.claim(launchResume, plan.tmux, notice, q.now)
+			out.resumeAs = plan.tmux
+			return out, nil
+		}
 	}
 	for _, id := range in {
 		l.leaveBehind(id, q.ids, q.eligible, q.sessions)
@@ -267,26 +362,31 @@ func (l *batchLedger) launch(q launchQuery) (batchLaunch, error) {
 }
 
 // launchAlone gives the named tickets a batch of their own and starts it,
-// unless a live session works on one of them.
+// unless a live session works on one of them or a PR holds it.
 func (l *batchLedger) launchAlone(q launchQuery) (batchLaunch, error) {
 	own := ""
 	for _, id := range q.ids {
 		b := l.openBatchOf(id)
-		s, live := Session{}, false
-		if b == nil {
-			s, live = l.namedSession(id, "", q.sessions)
-		} else {
-			// Filed into a started batch but not joined: its session does not
-			// work on the ticket.
-			i := slices.Index(batchTicketIDs(b), id)
-			if b.Stage != batchWaiting && b.Tickets[i].Joined {
-				s, live = l.liveSession(b, []string{id}, q)
-			} else {
-				s, live = l.namedSession(id, b.ID, q.sessions)
-			}
-			if b.Stage == batchWaiting && !slices.ContainsFunc(batchTicketIDs(b), func(t string) bool { return !slices.Contains(q.ids, t) }) {
+		batchID, s, live := "", Session{}, false
+		if b != nil {
+			batchID = b.ID
+			tickets := batchTicketIDs(b)
+			switch {
+			case b.Stage == batchReview && b.PR > 0:
+				return batchLaunch{}, refuseBatch("%s is in review in PR %d", id, b.PR)
+			case b.Stage == batchReview:
+				return batchLaunch{}, refuseBatch("%s is in review", id)
+			case b.Stage != batchWaiting:
+				// Its session does not work on a ticket that never joined.
+				if b.Tickets[slices.Index(tickets, id)].Joined {
+					s, live = l.liveSession(b, q)
+				}
+			case !slices.ContainsFunc(tickets, func(t string) bool { return !slices.Contains(q.ids, t) }):
 				own = b.ID // it holds nothing else
 			}
+		}
+		if !live {
+			s, live = l.namedSession(id, batchID, q.sessions)
 		}
 		if live {
 			return batchLaunch{}, alreadyIn(id, s)
@@ -298,7 +398,7 @@ func (l *batchLedger) launchAlone(q launchQuery) (batchLaunch, error) {
 	for _, id := range q.ids {
 		if from := l.openBatchOf(id); from == nil {
 			b := l.batchByID(own)
-			b.Tickets = append(b.Tickets, q.snap.ticket(id, "launch"))
+			b.Tickets = append(b.Tickets, q.snap.ticket(id, "launch", q.now))
 		} else if from.ID != own {
 			l.moveTicket(id, own)
 		}
@@ -309,16 +409,19 @@ func (l *batchLedger) launchAlone(q launchQuery) (batchLaunch, error) {
 }
 
 // liveSession finds the live session of a batch: the recorded one, else the one
-// a launch is bringing up, else one named after a ticket in ids or after the
-// batch's first ticket.
-func (l *batchLedger) liveSession(b *ticketBatch, ids []string, q launchQuery) (Session, bool) {
+// a launch is bringing up. A waiting batch has neither; there it is one that
+// never registered, named after a named ticket or the batch's first one.
+func (l *batchLedger) liveSession(b *ticketBatch, q launchQuery) (Session, bool) {
 	if s, ok := b.recordedSession(q.sessions); ok {
 		return s, true
 	}
 	if b.claimIsFresh(q.now) {
 		return Session{Tmux: b.Tmux, SessionID: b.SessionID, Tool: b.Tool, CWD: b.CWD}, true
 	}
-	for _, id := range ids {
+	if b.Stage != batchWaiting {
+		return Session{}, false
+	}
+	for _, id := range q.ids {
 		if s, ok := l.namedSession(id, b.ID, q.sessions); ok {
 			return s, true
 		}
@@ -408,14 +511,16 @@ func (b *ticketBatch) start(q launchQuery) batchLaunch {
 // claim records the tmux session that is about to start, before it starts.
 func (b *ticketBatch) claim(action, tmux, notice string, now time.Time) batchLaunch {
 	out := batchLaunch{Action: action, BatchID: b.ID, Notice: notice, old: *b, claimed: now}
+	out.old.Tickets = slices.Clone(b.Tickets)
 	b.Tmux, b.ClaimedAt = tmux, now
 	return out
 }
 
 // finishLaunch records how a claimed launch ended: the batch works, a failed
 // start waits again, and a failed resume, or a failed start of a batch in
-// review, is as before the claim. A claim that is not this launch's any more
-// is left alone.
+// review, is as before the claim. A failed start also drops the batch's
+// messages: the next one has all tickets in its prompt. A claim that is not
+// this launch's any more is left alone.
 func finishLaunch(store *batchStore, l batchLaunch, tmux string, err error) error {
 	if l.Action != launchStart && l.Action != launchResume {
 		return nil
@@ -429,13 +534,19 @@ func finishLaunch(store *batchStore, l batchLaunch, tmux string, err error) erro
 			if b.Stage == batchStarting {
 				b.Stage = batchWorking
 			}
-		case l.Action == launchResume || b.Stage == batchReview:
+		case l.Action == launchResume:
 			b.Tmux, b.ClaimedAt = l.old.Tmux, l.old.ClaimedAt
 		default:
-			b.Stage, b.Tmux, b.ClaimedAt = batchWaiting, "", time.Time{}
-			for i := range b.Tickets {
-				b.Tickets[i].Joined = false
+			if b.Stage == batchReview {
+				b.Tickets, b.Tmux, b.ClaimedAt = l.old.Tickets, l.old.Tmux, l.old.ClaimedAt
+				b.SessionID, b.Tool, b.CWD = l.old.SessionID, l.old.Tool, l.old.CWD
+			} else {
+				b.Stage, b.Tmux, b.ClaimedAt = batchWaiting, "", time.Time{}
+				for i := range b.Tickets {
+					b.Tickets[i].Joined = false
+				}
 			}
+			ledger.Outbox = slices.DeleteFunc(ledger.Outbox, func(m batchMessage) bool { return m.BatchID == b.ID })
 		}
 		return nil
 	})

@@ -227,6 +227,6 @@ func RestoreSnapshot(name string) (RestoreReport, error) {
 }
 
 func restoreSnapshotEntry(e SnapshotEntry) error {
-	_, err := resumeSessionAt(e.Tool, e.SessionID, e.Cwd)
+	_, err := resumeSessionAt(e.Tool, e.SessionID, e.Cwd, "")
 	return err
 }
