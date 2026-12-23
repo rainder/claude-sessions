@@ -13,12 +13,18 @@ import (
 // localHubWoke reports whether fd turns readable within d, and drains it.
 func localHubWoke(t *testing.T, fd int, d time.Duration) bool {
 	t.Helper()
-	var set unix.FdSet
-	set.Set(fd)
-	tv := unix.NsecToTimeval(d.Nanoseconds())
-	n, err := unix.Select(fd+1, &set, nil, nil, &tv)
-	if err != nil || n == 0 {
-		return false
+	for deadline := time.Now().Add(d); ; {
+		var set unix.FdSet
+		set.Set(fd)
+		tv := unix.NsecToTimeval(max(0, time.Until(deadline)).Nanoseconds())
+		n, err := unix.Select(fd+1, &set, nil, nil, &tv)
+		if err == unix.EINTR {
+			continue // a signal of the Go runtime, not a timeout
+		}
+		if err != nil || n == 0 {
+			return false
+		}
+		break
 	}
 	var buf [64]byte
 	for {
