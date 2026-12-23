@@ -325,6 +325,19 @@ func TestBatchMove(t *testing.T) {
 	r.want("b4", batchWaiting, "DR-3")
 }
 
+// A move to a batch settles where an unsure ticket belongs.
+func TestBatchMoveClearsUnsure(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{{ID: "DR-1", Flag: true}}},
+		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-2")}},
+	)
+	r.ok("move", "DR-1", "--to", "b2")
+	if b := r.want("b2", batchWaiting, "DR-2 DR-1"); b.Tickets[1].Flag {
+		t.Error("still unsure")
+	}
+}
+
 func TestBatchLastTicketLeaves(t *testing.T) {
 	r := newBatchRig(t)
 	r.seed(ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-1")}})

@@ -93,6 +93,13 @@ func (b *ticketBatch) canJoin() bool {
 	return b.Stage == batchWaiting || b.Stage == batchStarting || b.Stage == batchWorking
 }
 
+// takesFiled: the filing run may add a ticket. Not beside an unsure one that no
+// session has yet: it can wait for an answer and would hold the others up. A
+// person or FLEET still can, with a move.
+func (b *ticketBatch) takesFiled() bool {
+	return b.canJoin() && !slices.ContainsFunc(b.Tickets, func(t batchTicket) bool { return t.Flag && !t.Joined })
+}
+
 // claimIsFresh: a launch started or resumed the batch's session a moment ago.
 // Such a batch counts as live in every started stage: a session list that was
 // read before the lock may not have the new session yet.

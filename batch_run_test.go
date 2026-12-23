@@ -207,6 +207,30 @@ func TestApplyUnsureGetsOwnBatch(t *testing.T) {
 	}
 }
 
+// Nothing is filed beside an unsure ticket that no session has yet: it can wait
+// for an answer and would hold the others up.
+func TestFilingSkipsUnsureBatch(t *testing.T) {
+	for _, tc := range []struct {
+		ticket batchTicket
+		want   string
+		offer  bool
+	}{
+		{batchTicket{ID: "DR-90", Flag: true}, "b7 waiting: DR-90?; b8 waiting: DR-1?", false},
+		{batchTicket{ID: "DR-90", Flag: true, Joined: true}, "b7 waiting: DR-90?+ DR-1", true},
+		{batchTicket{ID: "DR-90"}, "b7 waiting: DR-90 DR-1", true},
+	} {
+		l := ledgerWith(batchWaiting)
+		l.Batches[0].Tickets = []batchTicket{tc.ticket}
+		if _, ids := batchOpenText(l.Batches); slices.Contains(ids, "b7") != tc.offer {
+			t.Errorf("%+v: offered %q", tc.ticket, ids)
+		}
+		applyTest(l, batchPlacement{ID: "DR-1", Batch: "b7"})
+		if got := batchesOf(l); got != tc.want {
+			t.Errorf("got %s, want %s", got, tc.want)
+		}
+	}
+}
+
 func TestApplyBatchMovedToReview(t *testing.T) {
 	for _, stage := range []batchStage{batchReview, batchDone} {
 		l := ledgerWith(stage)

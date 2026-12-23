@@ -880,6 +880,9 @@ func (c *batchCmd) moveTicket(pos []string, to, reason string, check func(*ticke
 		if reason != "" {
 			t.Reason = reason
 		}
+		if to != "" {
+			t.Flag = false // someone decided where it belongs
+		}
 		// A started batch has a session: the ticket is its work from now on.
 		t.Joined = dst.Stage != batchWaiting
 		if t.Joined {
