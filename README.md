@@ -85,9 +85,11 @@ claude-sessions kill PID [-y] [--remove-worktree]
                                             # kill a session (tmux-aware); offers to remove
                                             # a worktree left with no live sessions
 claude-sessions migrate PID [-y]           # kill + resume in a new tmux session
-claude-sessions new --dir PATH [--name N] [--command PRESET | --cmd BINARY [ARG...] --] [--group 1-9] [--server S] [PROMPT...]
+claude-sessions new --dir PATH [--name N] [--command PRESET | --cmd BINARY [ARG...] --] [--group 1-9] [--alone] [--server S] [PROMPT...]
                                             # spawn a tmux+claude session, locally or on a server;
-                                            # --group badges it once it comes up (best effort)
+                                            # --group badges it once it comes up (best effort);
+                                            # --alone starts a ticket outside its batch
+claude-sessions batch COMMAND              # the ticket batches: see "Ticket batches"
 claude-sessions service install [--port N] [--bind ADDR] | uninstall | restart | status
                                             # run the server supervised (launchd on macOS,
                                             # systemd --user on Linux); install also starts it
@@ -317,6 +319,46 @@ prompt you answer at the keyboard within a couple of seconds never reaches your
 phone. Sessions already waiting when the server starts are adopted silently — a
 restart is something you do at the keyboard, and an alert burst there is noise.
 
+### Ticket batches
+
+A batch is one session, one worktree and one pull request for tickets that
+belong together. The ledger is `~/.claude/fleet/batches.json`.
+
+```sh
+claude-sessions batch list --open          # the open batches
+claude-sessions batch show DR-1            # the batch of a ticket (or b7)
+claude-sessions batch move DR-1 --to new   # put a ticket in another batch
+claude-sessions batch stage b7 review --tickets DR-1,DR-2   # before the PR
+claude-sessions batch                      # all commands and the exit codes
+```
+
+`stage bN review` and `stage bN done` need `--tickets`: the tickets that the
+session worked on. The others, for example one that joined a minute ago, go to a
+new waiting batch. From `review` to `done` it is optional. `move` does not take a
+ticket from a live session that works on it: that session gives it back with
+`batch leave`.
+
+Both parts are off until `~/.config/claude-sessions/ticket-batches.json` turns
+them on:
+
+```json
+{"filing": true, "routing": true, "model": "opus", "effort": "medium"}
+```
+
+- `filing`: a short headless Claude run puts new backlog tickets into batches.
+- `routing`: `claude-sessions new` with a ticket id starts the whole batch, or
+  adds the ticket to the session that already works on it. `new --alone` starts
+  that ticket by itself.
+
+To see how a model groups real tickets before you switch filing on:
+
+```sh
+claude-sessions batch trial --out trial.md --limit 20 --model opus --effort medium
+```
+
+It writes a report with the groups, the reasons, the cost and the seconds, and
+files nothing. It reads each ticket from ClickUp once and pays for the runs.
+
 ### Running as a service
 
 The server is a foreground process. A watchdog that dies silently is
@@ -451,6 +493,9 @@ targets, so it would be a no-op that reads as protection.
 - `~/.config/claude-sessions/command-preset` — remembered command preset name
 - `~/.config/claude-sessions/apns.yaml` — APNs push credentials (server side, 0600)
 - `~/.config/claude-sessions/devices.json` — registered push devices (0600)
+- `~/.config/claude-sessions/ticket-batches.json` — the switches of the ticket batches
+- `~/.claude/fleet/batches.json` — the ticket batches; change it with `claude-sessions batch` only
+- `batch-failed-runs.json` in the state directory — the failed filing runs of the last 24 h, which count toward the daily limit
 - `~/.config/claude-sessions/host-id` — stable identifier for this host
 
 ## License

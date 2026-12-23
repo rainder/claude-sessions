@@ -711,6 +711,12 @@ var worktreeNameRe = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,100}$`)
 // session running `claude --resume <id>` in cwd. Returns the tmux session name.
 // Shared by the server handler and the local TUI path.
 func ResumeSession(sessionID, cwd string) (string, error) {
+	return resumeSessionAs(sessionID, cwd, "")
+}
+
+// resumeSessionAs is ResumeSession under a tmux session name, "" = the usual
+// one.
+func resumeSessionAs(sessionID, cwd, tname string) (string, error) {
 	if cwd == "" {
 		return "", fmt.Errorf("resume: session id and cwd required")
 	}
@@ -724,7 +730,7 @@ func ResumeSession(sessionID, cwd string) (string, error) {
 	if findTranscript(home, sessionID) == "" {
 		return "", fmt.Errorf("no transcript for session %s", sessionID)
 	}
-	return resumeCommon(sessionID, cwd, "claude --resume "+sessionID)
+	return resumeCommon(sessionID, cwd, tname, "claude --resume "+sessionID)
 }
 
 // ResumeSessionInWorktree resumes sessionID the same way ResumeSession does,
@@ -737,6 +743,10 @@ func ResumeSession(sessionID, cwd string) (string, error) {
 // present, since `.claude/worktrees/<name>` is Claude Code's own convention
 // for that name.
 func ResumeSessionInWorktree(sessionID, repoRoot, worktreeName string) (string, error) {
+	return resumeInWorktreeAs(sessionID, repoRoot, worktreeName, "")
+}
+
+func resumeInWorktreeAs(sessionID, repoRoot, worktreeName, tname string) (string, error) {
 	if repoRoot == "" || worktreeName == "" {
 		return "", fmt.Errorf("resume: repo root and worktree name required")
 	}
@@ -753,7 +763,7 @@ func ResumeSessionInWorktree(sessionID, repoRoot, worktreeName string) (string, 
 	if findTranscript(home, sessionID) == "" {
 		return "", fmt.Errorf("no transcript for session %s", sessionID)
 	}
-	return resumeCommon(sessionID, repoRoot, "claude --worktree "+worktreeName+" --resume "+sessionID)
+	return resumeCommon(sessionID, repoRoot, tname, "claude --worktree "+worktreeName+" --resume "+sessionID)
 }
 
 // ResumeGrokSession validates that grok still has a summary for sessionID
@@ -761,6 +771,10 @@ func ResumeSessionInWorktree(sessionID, repoRoot, worktreeName string) (string, 
 // session running `grok --resume <id>` with tmux cwd = the session cwd.
 // No --cwd / --worktree / --restore-code: grok resumes in the process cwd.
 func ResumeGrokSession(sessionID, cwd string) (string, error) {
+	return resumeGrokAs(sessionID, cwd, "")
+}
+
+func resumeGrokAs(sessionID, cwd, tname string) (string, error) {
 	if cwd == "" {
 		return "", fmt.Errorf("resume: session id and cwd required")
 	}
@@ -780,7 +794,37 @@ func ResumeGrokSession(sessionID, cwd string) (string, error) {
 	if _, ok := readGrokSummary(home, cwd, sessionID); !ok {
 		return "", fmt.Errorf("no grok session %s", sessionID)
 	}
-	return resumeCommon(sessionID, cwd, grokResumeCommand(sessionID))
+	return resumeCommon(sessionID, cwd, tname, grokResumeCommand(sessionID))
+}
+
+// resumeSessionAt resumes a session by its tool, "" for Claude, and the cwd it
+// had, under the tmux session name tname, "" = the usual one. A Claude worktree
+// goes through ResumeSessionInWorktree, so the checkout may be gone.
+func resumeSessionAt(tool, sessionID, cwd, tname string) (string, error) {
+	switch tool {
+	case toolGrok:
+		return resumeGrokAs(sessionID, cwd, tname)
+	case "":
+		if wt := worktreeName(cwd); wt != "" {
+			return resumeInWorktreeAs(sessionID, worktreeRepoRoot(cwd), wt, tname)
+		}
+		return resumeSessionAs(sessionID, cwd, tname)
+	default:
+		return "", fmt.Errorf("unknown tool %q", tool)
+	}
+}
+
+// resumeTmuxName is the tmux session name that a resume from the picker or the
+// page gives the session. It makes the name from the directory that
+// CollectResumable reads from the start of a Claude conversation; cwd is where
+// the session was last.
+func resumeTmuxName(tool, sessionID, cwd string) string {
+	if home, err := os.UserHomeDir(); err == nil && tool == "" && validateResumeSessionID(sessionID) == nil {
+		if head, ok := readResumableHead(findTranscript(home, sessionID)); ok && head.cwd != "" {
+			cwd = head.cwd
+		}
+	}
+	return MakeTmuxName(cwd, sessionID, "")
 }
 
 // grokResumeCommand is the shell command that resumes a grok session. It is
@@ -802,9 +846,9 @@ func validateResumeSessionID(sessionID string) error {
 // resumeCommon is the shared validate → refuse-if-live → spawn → send-keys
 // sequence behind ResumeSession, ResumeSessionInWorktree and ResumeGrokSession.
 // Existence checks stay in the callers: Claude needs a transcript, Grok needs
-// a summary. tmuxCwd is where the detached tmux session is created; command
-// is what gets typed into it.
-func resumeCommon(sessionID, tmuxCwd, command string) (string, error) {
+// a summary. tmuxCwd is where the detached tmux session is created, tname its
+// name ("" = made from the session id); command is what gets typed into it.
+func resumeCommon(sessionID, tmuxCwd, tname, command string) (string, error) {
 	if sessionID == "" {
 		return "", fmt.Errorf("resume: session id and cwd required")
 	}
@@ -814,7 +858,9 @@ func resumeCommon(sessionID, tmuxCwd, command string) (string, error) {
 	if liveSessionIDs()[sessionID] {
 		return "", errResumeSessionLive
 	}
-	tname := MakeTmuxName(tmuxCwd, sessionID, "")
+	if tname == "" {
+		tname = MakeTmuxName(tmuxCwd, sessionID, "")
+	}
 	cols, rows := resolveSpawnSize()
 	if err := tmuxNewDetachedSession(tname, tmuxCwd, cols, rows); err != nil {
 		return "", fmt.Errorf("tmux new-session: %w", err)

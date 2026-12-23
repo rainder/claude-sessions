@@ -60,6 +60,10 @@ type Session struct {
 	Disabled bool `json:"disabled,omitempty"`
 	Group    int  `json:"group,omitempty"` // 1..9, 0 = ungrouped
 
+	// Tickets are the joined tickets of the session's open ticket batches,
+	// overlaid by the server from the ledger (batch_worker.go).
+	Tickets []string `json:"tickets,omitempty"`
+
 	CPU          string `json:"cpu"`
 	Tmux         string `json:"tmux"` // "session:win.pane" or "" if not in tmux
 	TmuxAttached *int   `json:"tmuxAttached,omitempty"`
@@ -439,9 +443,11 @@ func readSessionFile(path string) (Session, bool) {
 		return Session{}, false
 	}
 	// The shared flags are the host's to set, not the session file's: zero them
-	// so a hand-edited session file cannot inject a badge or a greyed row.
+	// so a hand-edited session file cannot inject a badge or a greyed row. The
+	// tickets are the batch ledger's.
 	s.Disabled = false
 	s.Group = 0
+	s.Tickets = nil
 	if s.PID == 0 {
 		return Session{}, false
 	}

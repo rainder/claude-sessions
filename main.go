@@ -74,6 +74,8 @@ func main() {
 		os.Exit(cmdIdleEvents(args[1:]))
 	case "clickup-events":
 		os.Exit(cmdClickupEvents(args[1:]))
+	case "batch":
+		os.Exit(cmdBatch(args[1:]))
 	case "blocked-events":
 		os.Exit(cmdBlockedEvents(args[1:]))
 	case "question-events":
@@ -103,7 +105,7 @@ subcommands:
                                   kill a session (tmux-aware); offers to remove
                                   the git worktree it was the last session in
   migrate PID [-y]                kill + resume in a new tmux session
-  new --dir PATH [--name NAME] [--command PRESET | --cmd BINARY [ARG...] --] [--group 1-9] [--server SERVER] [PROMPT...]
+  new --dir PATH [--name NAME] [--command PRESET | --cmd BINARY [ARG...] --] [--group 1-9] [--alone] [--server SERVER] [PROMPT...]
                                   spawn a new tmux+claude session, locally or
                                   on a configured server (--cwd is a synonym
                                   for --dir)
@@ -147,6 +149,23 @@ subcommands:
                                   state
   clickup-events status           show the ClickUp ticket-event config and
                                   state
+  batch list [--open] [--json] | show DR-n|bN [--json]
+                                  show the ticket batches: related tickets that
+                                  one session works on and ships in one PR
+  batch begin DR-n... [--tmux NAME] | area bN --area TEXT --files a,b
+                                  register this session (or the tmux session
+                                  NAME) as the one that works on the tickets;
+                                  store the batch's real fix area and print the
+                                  batches that claimed it earlier
+  batch handover bN --to bM --note TEXT | leave DR-n --reason TEXT [--to bM] |
+        move DR-n --to bM|new     move all tickets, or one, to another batch
+  batch model bN Fable|Opus|Sonnet|none | stage bN working|review|done
+        [--tickets DR-1,DR-2] [--pr N]
+                                  set the batch's model or its stage; review and
+                                  done need the tickets that were worked on
+  batch trial --out FILE [--limit N] [--model M] [--effort E] [--force]
+                                  group the newest unfiled tickets with a paid
+                                  headless run and write a report; files nothing
   auto-switch status | on | off   show the Claude account auto-switch config
                                   and last switch, or turn it on or off
                                   (switches to the saved account with the

@@ -20,12 +20,12 @@ func TestSessionTickets(t *testing.T) {
 		{Session{Tmux: "spawn-dr-5187-ad-terminates-ref-30477b:0.0"}, []string{"DR-5187"}},
 		{Session{Tmux: "spawn-dr-4974-x:0.0", CWD: "/home/a/repo/.claude/worktrees/DR-5158"}, []string{"DR-4974", "DR-5158"}},
 		{Session{Tmux: "spawn-dr-5100-dr-5101-slug:1.2"}, []string{"DR-5100", "DR-5101"}},
-		// A 4-digit group after an id is another id. A 3-digit or 5-digit
-		// group is not. The hex tail is not an id. The worktree id is kept.
+		// A group of 4 or 5 digits after an id is another id. One of 3 or 6
+		// is not. The hex tail is not an id. The worktree id is kept.
 		{Session{Tmux: "spawn-dr-5241-5243-5242-extraction-tail-fc8477:0.0"}, []string{"DR-5241", "DR-5243", "DR-5242"}},
 		{Session{Tmux: "spawn-dr-5241-5243:0.0", WorktreeName: "DR-5244"}, []string{"DR-5241", "DR-5243", "DR-5244"}},
 		{Session{Tmux: "spawn-dr-5241-524-x:0.0"}, []string{"DR-5241"}},
-		{Session{Tmux: "spawn-dr-5241-52435-x:0.0"}, []string{"DR-5241"}},
+		{Session{Tmux: "spawn-dr-5241-524351-x:0.0"}, []string{"DR-5241"}},
 		{Session{Tmux: "spawn-dr-5241-5243-dr-9:0.0"}, []string{"DR-5241", "DR-5243", "DR-9"}},
 		// Order: tmux, worktree name, cwd, name; once each.
 		{Session{Tmux: "w:0.0", WorktreeName: "DR-2", CWD: "/x/dr-1", Name: "DR-2 and DR-3"}, []string{"DR-2", "DR-1", "DR-3"}},
@@ -54,6 +54,37 @@ func workRows() []Session {
 		{PID: 24, SessionID: "idle-a", Status: "idle", Tmux: "spawn-dr-5-a:0.0", Name: "Fix it", NameSource: "user",
 			UpdatedAt: time.Date(2026, 10, 13, 9, 0, 0, 0, time.UTC).UnixMilli(), StartedAt: time.Date(2026, 10, 13, 8, 0, 0, 0, time.UTC).UnixMilli()},
 		{PID: 25, SessionID: "wait", Status: "busy", WaitingFor: "permission prompt", Tmux: "y-wait:0.0", Tool: toolGrok, Model: "grok-4"},
+	}
+}
+
+// Two rows share the batch's tmux session, and one of them is disabled: neither
+// is surely the batch's, so none shows its tickets.
+func TestFleetWorkRowsOverlayTheFullList(t *testing.T) {
+	s := fleetTestServer(t, nil)
+	s.fleet.disabled = func(sid string) bool { return sid == "off" }
+	store := batchTestStore(t)
+	s.batches.store = *store
+	s.batches.config = batchTestRouting
+	batchTestUpdate(t, store, func(l *batchLedger) error {
+		b := l.newBatch("", nil, joined("DR-1"))
+		b.Stage, b.Tmux = batchStarting, "main"
+		b = l.newBatch("", nil, joined("DR-2"))
+		b.Stage, b.SessionID = batchWorking, "off"
+		return nil
+	})
+	list := []Session{
+		{PID: 1, SessionID: "off", Status: "idle", Tmux: "main:0.0"},
+		{PID: 2, SessionID: "other", Status: "idle", Tmux: "main:1.0"},
+	}
+	work, off := s.fleetWorkRows(list, time.Now()), s.fleetDisabledRows(list, time.Now())
+	if len(work) != 1 || len(work[0].Tickets) != 0 {
+		t.Errorf("working rows %+v", work)
+	}
+	if len(off) != 1 || !reflect.DeepEqual(off[0].Tickets, []string{"DR-2"}) {
+		t.Errorf("disabled rows %+v", off)
+	}
+	if list[0].Tickets != nil || list[1].Tickets != nil {
+		t.Errorf("the shared list was changed: %+v", list)
 	}
 }
 

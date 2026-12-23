@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -562,7 +563,7 @@ func TestKillHandlerUsesServerDerivedSession(t *testing.T) {
 	if !terminated {
 		t.Fatalf("terminate not called")
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("terminated session = %#v, want %#v", got, want)
 	}
 	var r actionResult
@@ -2572,7 +2573,7 @@ func TestKillHandlerMatchingSessionIDTerminates(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.kill(rec, killRequest(t, 55, `{"session_id":"aaaa-1111"}`))
 
-	if got != live {
+	if !reflect.DeepEqual(got, live) {
 		t.Fatalf("terminated %#v, want %#v", got, live)
 	}
 	if r := decodeAction(t, rec); !r.OK || r.Code != "" {
@@ -2658,7 +2659,7 @@ func TestKillHandlerEmptyPreconditionKeepsLegacyBehaviour(t *testing.T) {
 			rec := httptest.NewRecorder()
 			s.kill(rec, killRequest(t, 55, body))
 
-			if got != live {
+			if !reflect.DeepEqual(got, live) {
 				t.Fatalf("terminated %#v, want %#v", got, live)
 			}
 			if r := decodeAction(t, rec); !r.OK || r.Code != "" {
@@ -3532,7 +3533,7 @@ func TestKillReattestationAgreeingStillTerminates(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.kill(rec, killRequest(t, 55, `{"session_id":"aaaa-1111"}`))
 
-	if len(terminated) != 1 || terminated[0] != collected {
+	if len(terminated) != 1 || !reflect.DeepEqual(terminated[0], collected) {
 		t.Fatalf("terminated %#v, want the enriched row %#v", terminated, collected)
 	}
 	if r := decodeAction(t, rec); !r.OK {

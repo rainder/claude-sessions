@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -95,6 +96,55 @@ func TestFleetSayEnterNotTakenRetriesThenNotSubmitted(t *testing.T) {
 	}
 	if len(rig.s.fleet.leftover) != 0 {
 		t.Fatalf("leftover = %+v", rig.s.fleet.leftover)
+	}
+}
+
+// An Enter that tmux refuses, the first one or a retry, leaves the text in the
+// box: it is remembered like one that did not take.
+func TestFleetSayEnterErrorKeepsLeftover(t *testing.T) {
+	for _, fails := range []int{1, 2} {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		p.stuck = true
+		press := rig.s.fleet.pressEnter
+		rig.s.fleet.pressEnter = func(pane string) error {
+			if p.enters+1 == fails {
+				return errors.New("tmux")
+			}
+			return press(pane)
+		}
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+			t.Fatalf("Enter %d: %+v", fails, res)
+		}
+		if lo := rig.s.fleet.leftover["fleet"]; lo.text != longSay {
+			t.Errorf("Enter %d: leftover = %+v", fails, rig.s.fleet.leftover)
+		}
+	}
+}
+
+// A card answer whose Enter failed is in the box, and the next send submits it:
+// the card is answered, and the opposite answer is refused.
+func TestFleetSayEnterErrorAnswersTheCard(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	sayCards(t, rig, dr1Card)
+	answer := func(key, text string) fleetSayResult {
+		_, res := rig.post(t, sayBody(t, map[string]any{"cardId": "dr-1", "optionKey": key, "text": text}), nil)
+		return res
+	}
+	press := rig.s.fleet.pressEnter
+	rig.s.fleet.pressEnter = func(string) error { return errors.New("tmux") }
+	if res := answer("yes", "Andy decides: DR-1 — yes (explicit)."); res.Code != "not_submitted" {
+		t.Errorf("first answer: %+v", res)
+	}
+	rig.s.fleet.pressEnter = press
+	rig.now = rig.now.Add(time.Minute)
+	if res := answer("not-yet", "Andy decides: DR-1 — not yet."); res.Code != "already_answered" {
+		t.Errorf("second answer: %+v", res)
+	}
+	if len(p.typed) != 1 || p.enters != 0 {
+		t.Errorf("typed %q enters %d", p.typed, p.enters)
+	}
+	if a := rigAnswered(t, rig)["dr-1"]; a.latest().Status != fleetAttemptUnconfirmed {
+		t.Errorf("answered = %+v", a)
 	}
 }
 
@@ -237,10 +287,12 @@ func TestFleetSayLeftoverNeverEntersOtherText(t *testing.T) {
 		box   string
 		after time.Duration
 	}{
-		"foreign text":  {"half typed by Andy", time.Minute},
-		"short piece":   {"DR-5659.", time.Minute}, // ours, but too short to tell
-		"pasted":        {"[Pasted text #1 +2 lines]", time.Minute},
-		"after the TTL": {longSay, 31 * time.Minute},
+		"foreign text":    {"half typed by Andy", time.Minute},
+		"cut by a person": {"Andy decides: merge DR-5658 after the tests pass", time.Minute},
+		"long tail":       {"after the tests pass, then start DR-5659.", time.Minute},
+		"short piece":     {"DR-5659.", time.Minute}, // ours, but too short to tell
+		"pasted":          {"[Pasted text #1 +2 lines]", time.Minute},
+		"after the TTL":   {longSay, 31 * time.Minute},
 	} {
 		rig, p := newPaneRig(t, []Session{fleetRow()})
 		sayCards(t, rig, dr1Card)
@@ -252,6 +304,114 @@ func TestFleetSayLeftoverNeverEntersOtherText(t *testing.T) {
 		rig.now = rig.now.Add(tc.after)
 		if _, res := rig.post(t, cardHi, nil); res.Code != "input_busy" || p.enters != 0 || len(p.typed) != 1 {
 			t.Fatalf("%s: %+v enters %d typed %q", name, res, p.enters, p.typed)
+		}
+	}
+}
+
+// The box may show only a piece of the text, or wrap it: recovery needs what it
+// showed when the send failed, line breaks aside, or the whole text.
+func TestFleetSayLeftoverNeedsTheSameBox(t *testing.T) {
+	piece := "merge DR-5658 after the tests pass, then start DR-5659."
+	for name, tc := range map[string]struct {
+		now    string
+		enters int
+	}{
+		"same piece":    {piece, 1},
+		"other wrap":    {strings.Replace(piece, " ", "\u00a0 ", 1), 1},
+		"shorter piece": {"after the tests pass, then start DR-5659.", 0},
+		"whole text":    {longSay, 1},
+	} {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		sayCards(t, rig, dr1Card)
+		p.stuck = true
+		rig.s.fleet.typeText = func(_, text string) error { p.typed, p.box = append(p.typed, text), piece; return nil }
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		p.install(rig)
+		p.stuck, p.enters, p.box = true, 0, tc.now
+		rig.now = rig.now.Add(time.Minute)
+		if _, res := rig.post(t, cardHi, nil); res.Code != "input_busy" || p.enters != tc.enters {
+			t.Errorf("%s: %+v enters %d, want %d", name, res, p.enters, tc.enters)
+		}
+	}
+}
+
+// The send failed because the box did not show the text: only the whole text is
+// surely ours later. A piece or a changed text can be a person's.
+func TestFleetSayLeftoverNotSeenIsNotSubmitted(t *testing.T) {
+	other := "Andy decides: hold everything for now"
+	for name, box := range map[string]string{"empty": "", "someone typed": other} {
+		for now, recovers := range map[string]bool{
+			longSay: true,
+			strings.Replace(longSay, " ", "\u00a0 ", 1): true,
+			longSay[:len(longSay)-1]:                    false,
+			longSay + "x":                               false,
+			longSay[1:]:                                 false,
+			strings.Replace(longSay, "58", "5", 1):      false,
+			"after the tests pass, then start DR-5659.": false,
+			other: false,
+		} {
+			rig, p := newPaneRig(t, []Session{fleetRow()})
+			sayCards(t, rig, dr1Card)
+			rig.s.fleet.typeText = func(_, text string) error { p.typed, p.box = append(p.typed, text), box; return nil }
+			if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+				t.Fatalf("%s: %+v", name, res)
+			}
+			p.install(rig)
+			p.box = now
+			rig.now = rig.now.Add(time.Minute)
+			_, res := rig.post(t, cardHi, nil)
+			if recovers && (!res.OK || p.enters != 2 || len(p.typed) != 2) || !recovers && (res.Code != "input_busy" || p.enters != 0) {
+				t.Errorf("%s, now %q: %+v enters %d typed %q", name, now, res, p.enters, p.typed)
+			}
+		}
+	}
+
+	// A short whole text can be anyone's.
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	sayCards(t, rig, dr1Card)
+	p.hideTyped = true
+	if _, res := rig.post(t, `{"text":"go on"}`, nil); res.Code != "not_submitted" {
+		t.Fatalf("%+v", res)
+	}
+	p.box = "go on"
+	rig.now = rig.now.Add(time.Minute)
+	if _, res := rig.post(t, cardHi, nil); res.Code != "input_busy" || p.enters != 0 {
+		t.Errorf("short: %+v enters %d", res, p.enters)
+	}
+}
+
+// Text that is drawn whole only after the send gave up, or after a resize of a
+// scrolled box, is submitted by the next send and by the one that types nothing.
+func TestFleetSayLeftoverSeenWholeLater(t *testing.T) {
+	for name, atFailure := range map[string]string{"drawn late": "", "scrolled": "after the tests pass, then start DR-5659."} {
+		for _, only := range []bool{false, true} {
+			rig, p := newPaneRig(t, []Session{fleetRow()})
+			sayCards(t, rig, dr1Card)
+			p.stuck = true
+			rig.s.fleet.typeText = func(_, text string) error { p.typed, p.box = append(p.typed, text), atFailure; return nil }
+			if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+				t.Fatalf("%s: %+v", name, res)
+			}
+			p.install(rig)
+			p.stuck, p.enters, p.box = false, 0, longSay
+			rig.now = rig.now.Add(time.Minute)
+			if only {
+				who := fleetSayIdle
+				who.leftoverOnly = true
+				rig.s.fleet.sayMu.Lock()
+				res := rig.s.fleetTypeInto(fleetRow(), longSay, who)
+				rig.s.fleet.sayMu.Unlock()
+				if !res.OK || p.enters != 1 || len(p.typed) != 1 {
+					t.Errorf("%s, types nothing: %+v enters %d typed %q", name, res, p.enters, p.typed)
+				}
+			} else if _, res := rig.post(t, cardHi, nil); !res.OK || p.enters != 2 || len(p.typed) != 2 {
+				t.Errorf("%s: %+v enters %d typed %q", name, res, p.enters, p.typed)
+			}
+			if len(rig.s.fleet.leftover) != 0 {
+				t.Errorf("%s: leftover %+v", name, rig.s.fleet.leftover)
+			}
 		}
 	}
 }

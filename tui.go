@@ -1189,7 +1189,7 @@ func RunTUI(interval time.Duration) error {
 					state.pending = &pendingSpawn{host: ctx.spawnedHost, tmux: ctx.spawnedTmux}
 				}
 				if ctx.spawnedBackground {
-					toast = "spawned " + ctx.spawnedTmux + " in background"
+					toast = ctx.spawnedToast()
 					toastUntil = time.Now().Add(4 * time.Second)
 				}
 				refresh(true)

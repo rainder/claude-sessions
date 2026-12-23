@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,6 +37,7 @@ func newIdleRig(t *testing.T, cfg string) *idleRig {
 		return nil
 	}
 	rig.useDir(rig.s)
+	rig.s.batches.store.path = filepath.Join(rig.dir, "batches.json") // no such file
 	// Finished rows read the pane. An empty capture is not a permission
 	// dialog, and it keeps these tests off the real tmux binary.
 	rig.s.idle.capture = func(string) (string, error) { return "", nil }
@@ -119,6 +121,90 @@ func TestIdleEventsGroupedOpenTicketStaysIdle(t *testing.T) {
 	want := `[claude-sessions event] idle idle: 2403923 idle ` + groupedIdleTmux + ` (2 min) "DR-5241"`
 	if len(rig.typed) != 1 || rig.typed[0] != want {
 		t.Fatalf("typed %q", rig.typed)
+	}
+}
+
+// The line is about the tickets of the send, not of the poll that queued it.
+func TestIdleEventsTicketsAtSend(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, store *batchStore)
+		want   string
+	}{
+		"joined":     {func(t *testing.T, store *batchStore) { batchTestUpdate(t, store, joinDR2) }, "idle: 11 "},
+		"unreadable": {func(t *testing.T, store *batchStore) { batchTestWrite(t, store.path, "{torn") }, "idle: 11 "},
+		"no ledger": {func(t *testing.T, store *batchStore) {
+			if err := os.Remove(store.path); err != nil {
+				t.Fatal(err)
+			}
+		}, "finished: 11 "},
+	} {
+		rig := newIdleRig(t, `{"enabled":true}`)
+		store := batchTestStore(t)
+		rig.s.batches.store = *store
+		rig.s.batches.config = batchTestRouting
+		batchTestUpdate(t, store, func(l *batchLedger) error {
+			b := l.newBatch("", nil, joined("DR-1"))
+			b.Stage, b.Tmux, b.SessionID = batchWorking, "spawn-dr-1-x", "s1"
+			return nil
+		})
+		rig.s.idle.ticketStatus = func(id string) string { return map[string]string{"DR-1": "testing", "DR-2": "in development"}[id] }
+		rig.rows = []Session{{PID: 11, SessionID: "s1", Status: "idle", Tmux: "spawn-dr-1-x:0.0"}, fleetRow()}
+		rig.tick(0)
+		rig.tick(time.Minute)
+		if len(rig.s.idle.batch) != 1 || len(rig.typed) != 0 {
+			t.Fatalf("%s: batch %+v typed %q", name, rig.s.idle.batch, rig.typed)
+		}
+		tc.change(t, store)
+		rig.tick(time.Minute)
+		if len(rig.typed) != 1 || !strings.HasPrefix(rig.typed[0], fleetEventTag+" idle "+tc.want) {
+			t.Errorf("%s: typed %q, want %q", name, rig.typed, tc.want)
+		}
+	}
+}
+
+func joinDR2(l *batchLedger) error {
+	b := l.batchByID("b1")
+	b.Tickets = append(b.Tickets, joined("DR-2"))
+	return nil
+}
+
+// With routing off an unreadable ledger holds no "finished" line back.
+func TestIdleEventsRoutingOffIgnoresTheLedger(t *testing.T) {
+	rig := newIdleRig(t, `{"enabled":true}`)
+	store := batchTestStore(t)
+	batchTestWrite(t, store.path, "{torn")
+	rig.s.batches.store = *store
+	rig.s.idle.ticketStatus = func(string) string { return "testing" }
+	rig.rows = []Session{{PID: 11, SessionID: "s1", Status: "idle", Tmux: "spawn-dr-1-x:0.0"}, fleetRow()}
+	rig.tick(0)
+	rig.tick(time.Hour)
+	rig.tick(time.Hour)
+	if len(rig.typed) == 0 || !strings.HasPrefix(rig.typed[0], fleetEventTag+" idle finished: 11 ") {
+		t.Errorf("typed %q", rig.typed)
+	}
+}
+
+// The session's name has one ticket and its batch another: it is finished only
+// when both are.
+func TestIdleEventsBatchTicketStaysOpen(t *testing.T) {
+	for st, want := range map[string]string{"in development": fleetEventTag + " idle idle: 11 ", "testing": fleetEventTag + " idle finished: 11 "} {
+		rig := newIdleRig(t, `{"enabled":true}`)
+		store := batchTestStore(t)
+		rig.s.batches.store = *store
+		rig.s.batches.config = batchTestRouting
+		batchTestUpdate(t, store, func(l *batchLedger) error {
+			b := l.newBatch("", nil, joined("DR-1"), joined("DR-2"))
+			b.Stage, b.Tmux, b.SessionID = batchWorking, "spawn-dr-1-x", "s1"
+			return nil
+		})
+		rig.s.idle.ticketStatus = func(id string) string { return map[string]string{"DR-1": "testing", "DR-2": st}[id] }
+		rig.rows = []Session{{PID: 11, SessionID: "s1", Status: "idle", Tmux: "spawn-dr-1-x:0.0"}, fleetRow()}
+		rig.tick(0)
+		rig.tick(time.Hour)
+		rig.tick(time.Hour)
+		if len(rig.typed) == 0 || !strings.HasPrefix(rig.typed[0], want) {
+			t.Errorf("DR-2 %s: typed %q, want %q", st, rig.typed, want)
+		}
 	}
 }
 
@@ -749,6 +835,21 @@ func TestIdleEventsSendDropsEndedEpisodes(t *testing.T) {
 	rig.run(5 * time.Minute)
 	if len(rig.typed) != 0 {
 		t.Fatalf("re-enabled sent an old batch: %q", rig.typed)
+	}
+}
+
+// A failed Enter leaves the line in the box: it is not typed again with a later
+// minute count.
+func TestIdleEventsEnterErrorCountsAsDelivered(t *testing.T) {
+	rig := newIdleRig(t, idleCfgOn)
+	rig.rows = []Session{fleetRow(), worker(91, "a", "idle", "a:0.0")}
+	press := rig.s.fleet.pressEnter
+	rig.s.fleet.pressEnter = func(string) error { return errors.New("tmux") }
+	rig.run(3 * time.Minute)
+	rig.s.fleet.pressEnter = press
+	rig.run(10 * time.Minute)
+	if len(rig.typed) != 1 {
+		t.Fatalf("typed %q", rig.typed)
 	}
 }
 

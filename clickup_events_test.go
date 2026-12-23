@@ -36,6 +36,8 @@ func newClickupRig(t *testing.T, cfg string) *clickupRig {
 	rig := &clickupRig{dir: t.TempDir(), now: time.Date(2026, 10, 14, 9, 0, 0, 0, time.UTC), out: "[]"}
 	rig.s = fleetTestServer(t, nil)
 	rig.useDir(rig.s)
+	swapBatchPath(t, &batchSnapshotPath, filepath.Join(rig.dir, "state", "batch-backlog.json"))
+	swapBatchPath(t, &batchEventsPath, filepath.Join(rig.dir, "clickup-events"))
 	if cfg != "" {
 		rig.writeConfig(t, cfg)
 	}
@@ -888,7 +890,7 @@ func TestClickupEventsCLI(t *testing.T) {
 			t.Fatalf("status: %d", code)
 		}
 	})
-	for _, want := range []string{"(missing (defaults: disabled))", "state:      disabled", "cu:         not found backlog --json", "tickets:    0 (no state yet"} {
+	for _, want := range []string{"(missing (defaults: disabled))", "state:      disabled", "event poll: off\n", "cu:         not found backlog --json", "tickets:    0 (no state yet"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}
@@ -905,4 +907,17 @@ func TestClickupEventsCLI(t *testing.T) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}
 	}
+	_ = os.WriteFile(filepath.Join(cfgDir, "clickup-events.json"), []byte(`{"enabled":true,"eventPollSeconds":300}`), 0o600)
+	heartbeat := filepath.Join(home, ".cache", "clickup-events", "heartbeat")
+	status := func(want string) {
+		t.Helper()
+		if out := captureStdout(t, func() { cmdClickupEvents([]string{"status"}) }); !strings.Contains(out, want) {
+			t.Errorf("status lacks %q:\n%s", want, out)
+		}
+	}
+	status("event poll: 300s (heartbeat not fresh: not used)\n")
+	batchTestWrite(t, heartbeat, "")
+	status("event poll: 300s (heartbeat fresh)\n")
+	setAge(t, heartbeat, time.Now(), 200*time.Second)
+	status("event poll: 300s (heartbeat not fresh: not used)\n")
 }

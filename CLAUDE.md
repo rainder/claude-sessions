@@ -451,6 +451,45 @@ status` prints them.
   before anything is sent. On agent-workstation `cu` points at
   `~/.local/bin/cu-with-token`.
 
+### Ticket batches (ticket_batches.go, batch_*.go)
+
+One session, one worktree and one PR for tickets that belong together. Design:
+`docs/superpowers/specs/2026-12-23-ticket-batches-design.md`.
+
+- **Files:** `ticket_batches.go` ledger, config, snapshot; `batch_cmd.go`
+  the `batch` commands; `batch_launch.go` the launch check; `batch_worker.go`
+  the 15 s tick; `batch_filer.go` finds and reads new tickets; `batch_run.go`
+  the headless run that files them; `batch_retry.go` what a failed run means
+  for the next; `batch_trial.go` `batch trial`.
+- **Switches** in `~/.config/claude-sessions/ticket-batches.json`, both off by
+  default: `filing` (the run) and `routing` (launch check, messages, prune).
+  Filing works without routing, but then tells FLEET nothing. With routing
+  off, or a config that cannot be read, nothing reads the ledger but the
+  filing run and the `batch` commands: the session list and the idle events
+  are as without batches.
+- **The ledger** (`~/.claude/fleet/batches.json`) is written only by this
+  program, in one locked `Update` per step. Never call `Update` inside
+  `Update`: it waits for its own lock. A ledger or config error never blocks a
+  launch, and its text never quotes the file: it reaches stderr and logs.
+- **Messages come from the ledger's outbox.** Queue one with `queueMessage` in
+  the Update that changes the batch; the tick types it. Never type directly.
+  A message holds ids and stages only, no title, area, reason or note: a
+  ticket's text can steer those, and a session reads a message as input. The
+  note of a `handover` is stored on the batch (`notes`), and `batch show`
+  prints it as data.
+- **`stage review|done` needs `--tickets`** from starting or working: a ticket
+  can join while the session does its last steps. What it does not name goes to
+  a new waiting batch.
+- **A claim is good for 3 minutes**, and a launch must begin its start within
+  the first one: `batchDeps.run` reads the ledger again right before it.
+- **Each filing run costs money.** A failure holds filing for 1, 5, then 15
+  minutes and halves the group; 12 paid failures in 24 h pause it, and from 8 on
+  only tickets that do not rest are asked. A run is written to
+  `batch-failed-runs.json` (state directory) before it starts and taken back
+  when it was good or free, so a restart gives no new allowance. The answer is
+  untrusted: it is checked, scrubbed and stored, never used as a path or a
+  command.
+
 ### Usage polling (usage*.go, known_accounts.go, account_cache.go)
 
 - Identity (which accounts, emails, which is live) is free disk reads and is
@@ -548,9 +587,9 @@ status` prints them.
 ### Test seams
 
 `keychainRead`, `keychainWrite`, `usageInfoFetch`, `profileEmailFetch`,
-`vertexAccessToken` and `vertexMonitoringGet`
-panic in `TestMain`; every test installs a fake. Never run the real
-`security` command in a test. Never type into real tmux in a test:
+`vertexAccessToken`, `vertexMonitoringGet`, `batchRunClaude` and
+`batchTrialServer` panic in `TestMain`; every test installs a fake. Never run
+the real `security` command in a test. Never type into real tmux in a test:
 send-keys tests stub `sendKeysTmux` and `sendKeysPaneInMode`; FLEET say
 rigs stub `fleetDeps.typeText` (it gets the whole text, all lines),
 `pressEnter`, `capture` and `paneInMode`.

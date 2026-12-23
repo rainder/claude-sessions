@@ -53,6 +53,10 @@ type clickupConfig struct {
 	PollSeconds int      `json:"pollSeconds"`
 	Cu          string   `json:"cu"`
 	Args        []string `json:"args"`
+	// EventPollSeconds replaces PollSeconds while the webhook reader is alive.
+	// 0 = off. The launch check trusts a snapshot for 15 minutes, so the limit
+	// is well below that.
+	EventPollSeconds int `json:"eventPollSeconds"`
 }
 
 func defaultClickupConfig() clickupConfig {
@@ -79,6 +83,9 @@ func parseClickupConfig(data []byte) (clickupConfig, error) {
 	}
 	if c.PollSeconds < 30 || c.PollSeconds > 3600 {
 		return clickupConfig{}, errors.New("pollSeconds must be 30..3600")
+	}
+	if c.EventPollSeconds != 0 && (c.EventPollSeconds < 60 || c.EventPollSeconds > 600) {
+		return clickupConfig{}, errors.New("eventPollSeconds must be 0 or 60..600")
 	}
 	if c.Cu != "" && (!filepath.IsAbs(c.Cu) || filepath.Clean(c.Cu) != c.Cu) {
 		return clickupConfig{}, errors.New("cu must be an absolute, clean path")
@@ -194,6 +201,7 @@ type clickupDeps struct {
 	cfgMod     time.Time
 	cfgSize    int64
 	logAt      map[string]time.Time // last log line per failure or refusal code
+	backlogAt  time.Time            // the last backlog call whose events are stored; zero = ask now
 }
 
 func clickupConfigPathDefault() string {
@@ -650,7 +658,8 @@ func (s *server) clickupDeliver(target, text string) (code, tmux string) {
 // clickupTick is one poll. While disabled it costs one stat of the config
 // file. It reports whether cu answered the backlog call (enabled, and the
 // run and parse worked), so the loop can skip the status pass when cu is
-// broken or hung.
+// broken or hung. A tick that makes no call, because the webhook reader is
+// alive, only sends what still waits. It reports true: the last call worked.
 func (s *server) clickupTick() (cuOK bool) {
 	d := &s.clickup
 	d.mu.Lock()
@@ -659,6 +668,16 @@ func (s *server) clickupTick() (cuOK bool) {
 	if !cfg.Enabled {
 		return false
 	}
+	asked := d.clock()
+	if d.backlogWaitsLocked(cfg, asked) {
+		_, statePath, _ := d.paths()
+		if st, _, err := loadClickupState(statePath); err == nil {
+			s.sendPendingLocked(st, asked)
+			return true
+		}
+		// A bad state file needs a new baseline, as below.
+	}
+	d.backlogAt = time.Time{} // a failure below is tried again at the next tick
 	tickets, err := d.fetchLocked(cfg)
 	if err != nil {
 		code := clickupFailCode(err)
@@ -668,6 +687,10 @@ func (s *server) clickupTick() (cuOK bool) {
 		return false
 	}
 	cuOK = true
+	// For the ticket batches. The events do not need it, so they go on.
+	if err := saveBatchSnapshot(asked, tickets); err != nil && d.logGateLocked("snapshot:"+err.Error()) {
+		d.clickupLog("snapshot error: %v", err)
+	}
 	now := d.clock()
 	_, statePath, _ := d.paths()
 	st, missing, err := loadClickupState(statePath)
@@ -683,6 +706,7 @@ func (s *server) clickupTick() (cuOK bool) {
 		// next real one would read every ticket as new. A file that parses
 		// with no tickets is valid state, not this.
 		if len(tickets) == 0 {
+			d.backlogAt = asked
 			return
 		}
 		known := map[string]clickupTicketState{}
@@ -691,6 +715,7 @@ func (s *server) clickupTick() (cuOK bool) {
 			d.saveFailedLocked(err)
 			return
 		}
+		d.backlogAt = asked
 		d.clickupLog("baseline n=%d", len(known))
 		return
 	}
@@ -705,6 +730,7 @@ func (s *server) clickupTick() (cuOK bool) {
 		d.saveFailedLocked(err)
 		return
 	}
+	d.backlogAt = asked
 	for _, e := range events {
 		// The page shows each event when it is found, even while FLEET is
 		// down; delivery below may wait.
@@ -719,6 +745,21 @@ func (s *server) clickupTick() (cuOK bool) {
 	if len(events) > 0 {
 		d.clickupLog("detected n=%d", len(events))
 	}
+	s.sendPendingLocked(st, now)
+	return cuOK
+}
+
+// backlogWaitsLocked: new tickets come as events now, so the next backlog call
+// waits until eventPollSeconds after the last good one.
+func (d *clickupDeps) backlogWaitsLocked(cfg clickupConfig, now time.Time) bool {
+	return cfg.EventPollSeconds > 0 && !d.backlogAt.IsZero() &&
+		now.Sub(d.backlogAt) < time.Duration(cfg.EventPollSeconds)*time.Second && clickupEventsAlive(now)
+}
+
+// sendPendingLocked types the pending events into FLEET and clears them on
+// disk. A refusal keeps them for the next tick.
+func (s *server) sendPendingLocked(st clickupStateFile, now time.Time) {
+	d := &s.clickup
 	if n := len(st.Pending); n > 0 {
 		code, tmux := s.clickupDeliver(s.fleetEventTarget(), clickupMessage(st.Pending))
 		switch code {
@@ -747,7 +788,6 @@ func (s *server) clickupTick() (cuOK bool) {
 			d.saveFailedLocked(err)
 		}
 	}
-	return cuOK
 }
 
 func findClickupTicket(tickets []clickupTicket, id string) *clickupTicket {
@@ -830,6 +870,18 @@ func cmdClickupEvents(args []string) int {
 	return 0
 }
 
+// eventPollStatus says how often the backlog is asked for while the webhook
+// reader is alive, and if it is.
+func eventPollStatus(cfg clickupConfig, now time.Time) string {
+	switch {
+	case cfg.EventPollSeconds == 0:
+		return "off"
+	case clickupEventsAlive(now):
+		return fmt.Sprintf("%ds (heartbeat fresh)", cfg.EventPollSeconds)
+	}
+	return fmt.Sprintf("%ds (heartbeat not fresh: not used)", cfg.EventPollSeconds)
+}
+
 func printClickupStatus(cfgPath, note string, cfg clickupConfig, cu string, st clickupStateFile, stateNote string) {
 	state := "disabled"
 	if cfg.Enabled {
@@ -845,6 +897,7 @@ func printClickupStatus(cfgPath, note string, cfg clickupConfig, cu string, st c
 	fmt.Printf("config:     %s (%s)\n", cfgPath, note)
 	fmt.Printf("state:      %s\n", state)
 	fmt.Printf("poll:       %ds\n", cfg.PollSeconds)
+	fmt.Printf("event poll: %s\n", eventPollStatus(cfg, time.Now()))
 	fmt.Printf("cu:         %s %s\n", cu, strings.Join(cfg.Args, " "))
 	fmt.Printf("tickets:    %d%s\n", len(st.Tickets), stateNote)
 	fmt.Printf("pending:    %d\n", len(st.Pending))

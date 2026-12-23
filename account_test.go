@@ -68,6 +68,21 @@ func TestMain(m *testing.M) {
 	claudeSettingsPath = isolatedClaudePath(realHome, "settings.json")
 	vertexSnapshotPath = isolatedClaudePath(realHome, vertexSnapshotFile)
 	subscriptionSnapshotPath = isolatedClaudePath(realHome, subscriptionSnapshotFile)
+	// The ticket batch files too: a launch test must not claim a real batch.
+	batchLedgerPath = isolatedBatchPath(realHome, batchLedgerPathDefault)
+	batchConfigPath = isolatedBatchPath(realHome, batchConfigPathDefault)
+	batchSnapshotPath = isolatedBatchPath(realHome, batchSnapshotPathDefault)
+	batchPolicyPath = isolatedBatchPath(realHome, batchPolicyPathDefault)
+	batchLogPath = isolatedBatchPath(realHome, batchLogPathDefault)
+	batchEventsPath = isolatedBatchPath(realHome, batchEventsPathDefault)
+	batchTextPath = isolatedBatchPath(realHome, batchTextPathDefault)
+	batchTmuxExists = func(string) bool { return false }
+	// A filing run costs money, and the trial's server reads ClickUp.
+	batchRunClaude = func(context.Context, string, string, string) (string, float64, error) {
+		panic("test reached the real claude CLI (filing run)")
+	}
+	batchTrialServer = func(*batchStore) *server { panic("test reached the real cu CLI (batch trial)") }
+	batchCurrentTmux = func() string { return "" }
 	_ = os.Unsetenv("GROK_HOME")
 	// Tests use made-up Tailscale addresses; the connect check before the
 	// Tailscale leg must not dial them.
