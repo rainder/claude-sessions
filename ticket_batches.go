@@ -1,0 +1,373 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// Ticket batches: related tickets are worked in one session and shipped in
+// one PR. The ledger says which ticket is in which batch. The server and the
+// CLI both write it, so every write is one Update: read, change, replace,
+// under an exclusive lock.
+//
+// Errors from this file end up in logs, so they hold no ticket id and no
+// title: batch ids and codes only.
+
+const (
+	batchLedgerVersion = 1
+	batchDoneKeep      = 14 * 24 * time.Hour // a done batch untouched this long is dropped
+)
+
+type batchStage string
+
+const (
+	batchWaiting  batchStage = "waiting"
+	batchStarting batchStage = "starting"
+	batchWorking  batchStage = "working"
+	batchReview   batchStage = "review"
+	batchDone     batchStage = "done"
+)
+
+type batchTicket struct {
+	ID       string   `json:"id"`     // DR-10346
+	TaskID   string   `json:"taskId"` // ClickUp's own id
+	Title    string   `json:"title"`
+	Cx       string   `json:"cx"` // "cx:high" ... or ""
+	Tags     []string `json:"tags"`
+	Priority string   `json:"priority"`
+	FiledBy  string   `json:"filedBy"`
+	Reason   string   `json:"reason"`
+	Flag     bool     `json:"flag"`   // the run was unsure
+	Joined   bool     `json:"joined"` // handed to the batch's session
+}
+
+type ticketBatch struct {
+	ID        string        `json:"id"` // "b" + counter
+	Stage     batchStage    `json:"stage"`
+	Area      string        `json:"area"`
+	Files     []string      `json:"files"`
+	Tickets   []batchTicket `json:"tickets"`
+	Model     string        `json:"model"` // "" | "Fable" | "Opus" | "Sonnet", set by FLEET
+	Tmux      string        `json:"tmux"`
+	SessionID string        `json:"sessionId"`
+	Tool      string        `json:"tool"` // "" = claude, "grok"
+	CWD       string        `json:"cwd"`
+	PR        int           `json:"pr"`
+	ClaimedAt time.Time     `json:"claimedAt"`
+	UpdatedAt time.Time     `json:"updatedAt"` // set by Update on every change
+}
+
+// canJoin: a ticket may still be added. From review on the PR is out.
+func (b *ticketBatch) canJoin() bool {
+	return b.Stage == batchWaiting || b.Stage == batchStarting || b.Stage == batchWorking
+}
+
+type batchMessage struct {
+	BatchID string    `json:"batchId"` // "" = FLEET
+	Text    string    `json:"text"`
+	At      time.Time `json:"at"`
+}
+
+type batchLedger struct {
+	Version int            `json:"version"`
+	NextID  int            `json:"nextId"`
+	Batches []ticketBatch  `json:"batches"`
+	Outbox  []batchMessage `json:"outbox"`
+}
+
+// openBatchOf returns the batch that holds the ticket, in any stage but done,
+// or nil. The pointer is into l.Batches: newBatch may invalidate it.
+func (l *batchLedger) openBatchOf(ticketID string) *ticketBatch {
+	for i := range l.Batches {
+		b := &l.Batches[i]
+		if b.Stage == batchDone {
+			continue
+		}
+		for _, t := range b.Tickets {
+			if t.ID == ticketID {
+				return b
+			}
+		}
+	}
+	return nil
+}
+
+// newBatch adds a waiting batch. The returned pointer, and any other one into
+// l.Batches, is good only until the next newBatch: the slice may move.
+func (l *batchLedger) newBatch(area string, files []string, tickets ...batchTicket) *ticketBatch {
+	l.Batches = append(l.Batches, ticketBatch{
+		ID:      fmt.Sprintf("b%d", l.NextID),
+		Stage:   batchWaiting,
+		Area:    area,
+		Files:   files,
+		Tickets: tickets,
+	})
+	l.NextID++
+	return &l.Batches[len(l.Batches)-1]
+}
+
+// checkOneOpenBatch refuses a ledger with one ticket in two open batches: two
+// sessions would work on it.
+func (l *batchLedger) checkOneOpenBatch() error {
+	in := map[string]string{} // ticket id → batch id
+	for _, b := range l.Batches {
+		if b.Stage == batchDone {
+			continue
+		}
+		for _, t := range b.Tickets {
+			if other, ok := in[t.ID]; ok && other != b.ID {
+				return fmt.Errorf("batches %s and %s hold the same ticket", other, b.ID)
+			}
+			in[t.ID] = b.ID
+		}
+	}
+	return nil
+}
+
+func decodeBatchLedger(data []byte) (batchLedger, error) {
+	var l batchLedger
+	if err := json.Unmarshal(data, &l); err != nil {
+		return batchLedger{}, fmt.Errorf("batch ledger: not valid JSON: %w", err)
+	}
+	if l.Version != batchLedgerVersion {
+		return batchLedger{}, fmt.Errorf("batch ledger: version %d, want %d", l.Version, batchLedgerVersion)
+	}
+	// Without the counter a new batch would reuse the id of an old one.
+	if l.NextID < 1 {
+		return batchLedger{}, errors.New("batch ledger: nextId is missing")
+	}
+	return l, nil
+}
+
+type batchStore struct {
+	path string           // "" = the default ledger path
+	now  func() time.Time // nil = time.Now
+}
+
+func (s *batchStore) file() (string, error) {
+	path := s.path
+	if path == "" {
+		path = batchLedgerPath()
+	}
+	if path == "" {
+		return "", errors.New("batch ledger: no home directory")
+	}
+	return path, nil
+}
+
+func (s *batchStore) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// Load reads the ledger. It takes no lock: Update replaces the file in one
+// rename, so a reader sees the old or the new one, never a part. A missing
+// file is an empty ledger; a file that does not parse is an error.
+func (s *batchStore) Load() (batchLedger, error) {
+	path, err := s.file()
+	if err != nil {
+		return batchLedger{}, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return batchLedger{Version: batchLedgerVersion, NextID: 1}, nil
+	}
+	if err != nil {
+		return batchLedger{}, err
+	}
+	return decodeBatchLedger(data)
+}
+
+// Update runs fn on a fresh ledger under the exclusive lock and writes the
+// result. An error from fn, a bad ledger file, or a ticket left in two open
+// batches writes nothing.
+//
+// Never call Update from inside fn: the second flock waits for the first one
+// forever. Keep fn short and off tmux and the network; every other writer
+// waits for it.
+func (s *batchStore) Update(fn func(*batchLedger) error) error {
+	path, err := s.file()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	// The lock is on its own file, because the rename below replaces the
+	// ledger: a lock on that would be on a file nobody opens any more. The
+	// lock file is never removed, for the same reason.
+	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) }()
+
+	// Two reads, because fn changes slices in place: old stays as it was.
+	old, err := s.Load()
+	if err != nil {
+		return err
+	}
+	l, err := s.Load()
+	if err != nil {
+		return err
+	}
+	if err := fn(&l); err != nil {
+		return err
+	}
+	if err := l.checkOneOpenBatch(); err != nil {
+		return err
+	}
+	l.touchAndPrune(old, s.clock().UTC())
+	data, err := json.MarshalIndent(l, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(data, '\n'), 0o600)
+}
+
+// touchAndPrune stamps every batch that differs from old, then drops the done
+// batches nobody touched for batchDoneKeep.
+func (l *batchLedger) touchAndPrune(old batchLedger, now time.Time) {
+	before := make(map[string]ticketBatch, len(old.Batches))
+	for _, b := range old.Batches {
+		before[b.ID] = b
+	}
+	var kept []ticketBatch
+	for _, b := range l.Batches {
+		if was, ok := before[b.ID]; !ok || !reflect.DeepEqual(was, b) {
+			b.UpdatedAt = now
+		}
+		if b.Stage == batchDone && now.Sub(b.UpdatedAt) > batchDoneKeep {
+			continue
+		}
+		kept = append(kept, b)
+	}
+	l.Batches = kept
+}
+
+type batchConfig struct {
+	Filing        bool   `json:"filing"`
+	Routing       bool   `json:"routing"`
+	Dir           string `json:"dir"`           // default ~/Developer/trecs-brain
+	Model         string `json:"model"`         // default "opus"
+	Effort        string `json:"effort"`        // default "medium"
+	SettleSeconds int    `json:"settleSeconds"` // default 30, allowed 5..600
+}
+
+func defaultBatchConfig() batchConfig {
+	return batchConfig{Dir: "~/Developer/trecs-brain", Model: "opus", Effort: "medium", SettleSeconds: 30}
+}
+
+// parseBatchConfig reads the config over the defaults, as strictly as
+// parseClickupConfig: an unknown key or a value out of range is an error.
+// Model and effort become arguments of the claude command.
+func parseBatchConfig(data []byte) (batchConfig, error) {
+	c := defaultBatchConfig()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return batchConfig{}, fmt.Errorf("not valid JSON: %v", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return batchConfig{}, errors.New("trailing data after the JSON object")
+	}
+	c.Dir = expandTilde(c.Dir)
+	if !filepath.IsAbs(c.Dir) || filepath.Clean(c.Dir) != c.Dir {
+		return batchConfig{}, errors.New("dir must be an absolute, clean path")
+	}
+	if !clarifyModelOK(c.Model) {
+		return batchConfig{}, errors.New("model must be a plain model name")
+	}
+	switch c.Effort {
+	case "low", "medium", "high", "xhigh", "max":
+	default:
+		return batchConfig{}, errors.New("effort must be low, medium, high, xhigh or max")
+	}
+	if c.SettleSeconds < 5 || c.SettleSeconds > 600 {
+		return batchConfig{}, errors.New("settleSeconds must be 5..600")
+	}
+	return c, nil
+}
+
+// loadBatchConfig reads the config file. No file is the defaults, with both
+// switches off; an error comes with a zero config, so everything is off too.
+func loadBatchConfig() (batchConfig, error) {
+	data, err := os.ReadFile(batchConfigPath())
+	if errors.Is(err, os.ErrNotExist) {
+		data = []byte("{}")
+	} else if err != nil {
+		return batchConfig{}, fmt.Errorf("batch config: %w", err)
+	}
+	c, err := parseBatchConfig(data)
+	if err != nil {
+		return batchConfig{}, fmt.Errorf("batch config: %w", err)
+	}
+	return c, nil
+}
+
+// batchSnapshot is the newest good answer of the backlog poll.
+type batchSnapshot struct {
+	At      time.Time       `json:"at"`
+	Tickets []clickupTicket `json:"tickets"`
+}
+
+// loadBatchSnapshot reads the snapshot. A missing file is a zero value.
+func loadBatchSnapshot() (batchSnapshot, error) {
+	data, err := os.ReadFile(batchSnapshotPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return batchSnapshot{}, nil
+	}
+	if err != nil {
+		return batchSnapshot{}, fmt.Errorf("batch snapshot: %w", err)
+	}
+	var s batchSnapshot
+	if err := json.Unmarshal(data, &s); err != nil {
+		return batchSnapshot{}, fmt.Errorf("batch snapshot: not valid JSON: %w", err)
+	}
+	return s, nil
+}
+
+// The three paths; "" with no home directory. Seams: TestMain makes them
+// refuse the developer's real files.
+var (
+	batchLedgerPath   = batchLedgerPathDefault
+	batchConfigPath   = batchConfigPathDefault
+	batchSnapshotPath = batchSnapshotPathDefault
+)
+
+func batchLedgerPathDefault() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "fleet", "batches.json")
+}
+
+func batchConfigPathDefault() string {
+	if dir := ConfigDir(); dir != "" {
+		return filepath.Join(dir, "ticket-batches.json")
+	}
+	return ""
+}
+
+func batchSnapshotPathDefault() string {
+	if dir := claudeSessionsStateDir(); dir != "" {
+		return filepath.Join(dir, "batch-backlog.json")
+	}
+	return ""
+}
