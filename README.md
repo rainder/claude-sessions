@@ -338,6 +338,11 @@ new waiting batch. From `review` to `done` it is optional. `move` does not take 
 ticket from a live session that works on it: that session gives it back with
 `batch leave`.
 
+`batch begin DR-1` registers the session that runs it. With `routing` off, or a
+config that cannot be read, it changes nothing: it prints one line that starts
+with `batch: switched off` and exits with 3. With `--tmux NAME` it works in any
+case, to register the sessions that are live before the switch-on.
+
 Both parts are off until `~/.config/claude-sessions/ticket-batches.json` turns
 them on:
 

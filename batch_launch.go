@@ -48,7 +48,7 @@ type batchLaunch struct {
 	Notice  string
 	Err     error // what could not be read, for the log
 
-	tickets  []string    // what a start works on
+	tickets  []string    // what a start works on, the named ones first
 	model    string      // what a start needs at least, "" = no matter
 	resumeAs string      // the claimed tmux name of a resume
 	old      ticketBatch // the batch before the claim, for a failed start or resume
@@ -537,9 +537,16 @@ func (l *batchLedger) joinNamed(b *ticketBatch, q launchQuery) (added []string) 
 	return added
 }
 
-// start claims the batch for a new session that works on all its tickets.
+// start claims the batch for a new session that works on all its tickets. The
+// named ones come first in its prompt: the pickup skill takes the first id for
+// the one that the user named.
 func (b *ticketBatch) start(q launchQuery) batchLaunch {
-	ids := batchTicketIDs(b)
+	ids := slices.Clone(q.ids)
+	for _, id := range batchTicketIDs(b) {
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
 	notice := "started " + ids[0]
 	if len(ids) > 1 {
 		notice = fmt.Sprintf("started %d tickets", len(ids))

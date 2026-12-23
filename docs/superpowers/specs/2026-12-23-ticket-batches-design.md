@@ -83,7 +83,8 @@ A ticket is in at most one open batch. A batch of one is normal.
   claim is a minute old or not its own any more, it starts nothing and says to try again.
 - A batch resume uses the tmux name that an ordinary resume of the conversation uses, so tmux refuses
   the second of two.
-- `batch begin` without a session list does not take over a started batch of another tmux session.
+- `batch begin` without a session list does not take over a started batch of another tmux session: it
+  refuses (exit 1) and says to try again.
 - A `starting`, `working` or `review` batch with no live session is an orphan. The next launch of one of
   its tickets resumes the old conversation when the session id is known, because it holds the findings,
   the worktree and Andy's go. Otherwise it starts fresh. FLEET lists orphans in its scan.
@@ -102,6 +103,7 @@ A ticket is in at most one open batch. A batch of one is normal.
   (`spawnSession` in `server.go`, `cmdNewLocal` in `commands.go`).
 - It keeps the `request_id` behaviour: a retried request replays its first answer.
 - A batch start uses the prompt `/pickup-next-ticket DR-a DR-b DR-c`, plus any further text of the call.
+  The tickets that the caller named come first, in the caller's order, then the others in ledger order.
 - **Model [proposed].** A batch runs on the highest tier of its tickets, unless FLEET stored a model on
   the batch. FLEET does that when a `cx:high` ticket has a known cause and Opus is enough. A join never
   switches the model of a live session.
@@ -199,7 +201,8 @@ What the run and FLEET follow:
   and `/end` runs.
 
 A session started by hand, outside `claude-sessions new`, registers itself at pickup with the same
-command, so the rule still holds.
+command, so the rule still holds. With routing off that command changes nothing and exits with 3
+(`batch: switched off`), and the session works as today. `--tmux NAME` registers a live session also then.
 
 ### Display on the Mac
 
