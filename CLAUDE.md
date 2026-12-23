@@ -468,7 +468,8 @@ One session, one worktree and one PR for tickets that belong together. Design:
   filing run and the `batch` commands: the session list and the idle events
   are as without batches. `batch begin` without `--tmux` then does nothing but
   print `batch: switched off...` and exit 3. The pickup skill reads those words,
-  and on 3 it works unregistered: a doubt about who holds a ticket must be 1.
+  and on 3 it works unregistered. So a started batch with an unreadable session
+  list must be 1. No tmux name and an unreadable ledger stay 3 on purpose.
 - **The ledger** (`~/.claude/fleet/batches.json`) is written only by this
   program, in one locked `Update` per step. Never call `Update` inside
   `Update`: it waits for its own lock. A ledger or config error never blocks a
