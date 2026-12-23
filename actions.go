@@ -57,6 +57,11 @@ type actCtx struct {
 	// launched with a prompt via the 'p' overlay: it's already running
 	// unattended, so the caller shows a toast instead of attaching.
 	spawnedBackground bool
+	// spawnedNotice is what the launch did with the ticket's batch, "" for
+	// nothing. The session above may then be an older one that has the ticket.
+	spawnedNotice string
+	// batches is the ledger and seams of the ticket batches (batch_launch.go).
+	batches batchDeps
 
 	// accounts reports one host's known-account picture ("" = this machine) from
 	// what the pollers already hold, so opening the Ctrl+W picker never triggers
@@ -374,6 +379,24 @@ func runTmuxAttach(c *actCtx, sessName string) {
 	_ = c.runInteractive("tmux", "attach", "-t", sessName)
 }
 
+// printSpawned ends the "spawning in" line of a launch with a prompt, and tells
+// the caller which toast to show.
+func (c *actCtx) printSpawned(tmux, notice string) {
+	c.spawnedBackground, c.spawnedNotice = true, notice
+	if notice == "" {
+		notice = "running in background"
+	}
+	fmt.Printf("ok → %s (%s)\n", tmux, notice)
+}
+
+// spawnedToast is the toast after a launch with a prompt.
+func (c *actCtx) spawnedToast() string {
+	if c.spawnedNotice != "" {
+		return c.spawnedNotice
+	}
+	return "spawned " + c.spawnedTmux + " in background"
+}
+
 // actNew prompts for a cwd (with picker of recent + history) and a command
 // preset, then spawns a new tmux session there and attaches to it. If the
 // selected row is remote, asks the remote server to spawn it via /sessions/new.
@@ -431,12 +454,21 @@ func actNew(c *actCtx) {
 		pauseForKey(c.fd, c.oldState)
 		return
 	}
-	command := preset.Command
-	if prompt != "" {
-		command = command + " " + shellQuote(prompt)
-	}
 	fmt.Printf("\nspawning in %s... ", cwd)
-	tname, err := SpawnNew(cwd, "", command)
+	live := func() ([]Session, error) { return collectLocal(false) }
+	l := c.batches.decide(live, batchLaunchRequest{CWD: cwd, Prompt: prompt, Preset: preset.Name})
+	tname, err, _ := c.batches.run(l, func(req batchLaunchRequest, suffix string) (string, error) {
+		if req.Preset != preset.Name { // raised for the batch
+			if p, ok := findCommandPreset(presets, req.Preset); ok {
+				preset = p
+			}
+		}
+		command := preset.Command
+		if req.Prompt != "" {
+			command = command + " " + shellQuote(req.Prompt)
+		}
+		return SpawnNewWithSuffix(cwd, "", command, suffix)
+	})
 	if err != nil {
 		fmt.Printf("failed: %v\n", err)
 		pauseForKey(c.fd, c.oldState)
@@ -444,9 +476,10 @@ func actNew(c *actCtx) {
 	}
 	c.spawnedTmux = tname
 	if prompt != "" {
-		fmt.Printf("ok → %s (running in background)\n", tname)
-		c.spawnedBackground = true
-		go dismissTrustPrompt(tname)
+		c.printSpawned(tname, l.Notice)
+		if l.Action == launchAsIs || l.Action == launchStart {
+			go dismissTrustPrompt(tname)
+		}
 		return
 	}
 	fmt.Printf("ok → %s\n", tname)

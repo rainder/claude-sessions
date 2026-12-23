@@ -227,18 +227,6 @@ func RestoreSnapshot(name string) (RestoreReport, error) {
 }
 
 func restoreSnapshotEntry(e SnapshotEntry) error {
-	switch e.Tool {
-	case toolGrok:
-		_, err := ResumeGrokSession(e.SessionID, e.Cwd)
-		return err
-	case "":
-		if wt := worktreeName(e.Cwd); wt != "" {
-			_, err := ResumeSessionInWorktree(e.SessionID, worktreeRepoRoot(e.Cwd), wt)
-			return err
-		}
-		_, err := ResumeSession(e.SessionID, e.Cwd)
-		return err
-	default:
-		return fmt.Errorf("unknown tool %q", e.Tool)
-	}
+	_, err := resumeSessionAt(e.Tool, e.SessionID, e.Cwd)
+	return err
 }

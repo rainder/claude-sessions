@@ -311,16 +311,16 @@ func TestBatchBeginUsesCurrentTmux(t *testing.T) {
 	}
 }
 
-// Only the named tickets are joined; the others stay filed.
+// The session gets all eligible tickets of the batch, as a launch does.
 func TestBatchBeginWaiting(t *testing.T) {
 	r := newBatchRig(t)
 	r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1"), filed("DR-2")}})
 	out := r.ok("begin", "DR-2", "--tmux", "a")
-	if b := r.want("b1", batchWorking, "DR-1 DR-2+"); b.Tmux != "a" || !b.ClaimedAt.Equal(r.now) {
+	if b := r.want("b1", batchWorking, "DR-1+ DR-2+"); b.Tmux != "a" || !b.ClaimedAt.Equal(r.now) {
 		t.Errorf("batch = %+v", b)
 	}
-	if strings.Contains(out, "DR-1") {
-		t.Errorf("an unjoined ticket was printed: %q", out)
+	if !strings.Contains(out, "DR-1") {
+		t.Errorf("a joined ticket was not printed: %q", out)
 	}
 }
 
@@ -331,7 +331,7 @@ func TestBatchBeginMergesWaitingBatches(t *testing.T) {
 		ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-2"), filed("DR-3")}},
 	)
 	r.ok("begin", "DR-2", "DR-1", "DR-4", "--tmux", "a")
-	r.want("b2", batchWorking, "DR-2+ DR-3 DR-1+ DR-4+")
+	r.want("b2", batchWorking, "DR-2+ DR-3+ DR-1+ DR-4+")
 	r.want("b1", batchDone, "")
 }
 
@@ -701,7 +701,9 @@ func TestBatchBeginHeldByUnregisteredSession(t *testing.T) {
 	r.ok("leave", "DR-1001", "--reason", "unrelated")
 	r.ok("begin", "DR-1001", "--tmux", "c")
 
-	// The same when the new batch's own session is gone.
+	// The same when the new batch's own session is gone, past the time that a
+	// session has to show up in the list.
+	r.now = r.now.Add(3 * time.Minute)
 	r.live = append(r.live, Session{SessionID: "s3", Tmux: "d:0.0"})
 	r.ok("begin", "DR-1001", "--tmux", "d")
 }

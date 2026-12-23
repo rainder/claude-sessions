@@ -59,6 +59,11 @@ func TestParseNewArgs(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "alone",
+			args: []string{"--dir", "/tmp", "--alone", "DR-1"},
+			want: newArgs{dir: "/tmp", alone: true, prompt: "DR-1"},
+		},
+		{
 			name:    "cmd without binary",
 			args:    []string{"--dir", "/tmp", "--cmd"},
 			wantErr: true,

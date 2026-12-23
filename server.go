@@ -72,6 +72,10 @@ type actionResult struct {
 	// failing it over a badge would be worse than saying so. omitempty keeps
 	// them invisible to clients that don't read them.
 	Warnings []string `json:"warnings,omitempty"`
+	// Notice says what a ticket launch did with the ticket's batch, for
+	// example "DR-2 joined the DR-1 session" (see batch_launch.go). Tmux is
+	// then the session that has the ticket, new or not.
+	Notice string `json:"notice,omitempty"`
 }
 
 // accountSwitchResult is POST /account/switch's response envelope. It is
@@ -781,6 +785,9 @@ type server struct {
 
 	// auto is the Claude auto-switch loop's seams and state (auto_switch.go).
 	auto autoSwitchDeps
+
+	// batches is the ticket batches' ledger and seams (batch_launch.go).
+	batches batchDeps
 }
 
 func (s *server) authed(r *http.Request) bool {
@@ -1870,6 +1877,8 @@ func (s *server) newSession(w http.ResponseWriter, r *http.Request) {
 		// for", while a value outside the range is reported rather than
 		// silently rounded into one.
 		Group *int `json:"group"`
+		// Alone starts a ticket in a batch of its own (see batch_launch.go).
+		Alone bool `json:"alone"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
@@ -1895,8 +1904,10 @@ func (s *server) newSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, actionResult{Error: "--cmd and --command cannot both be set"})
 		return
 	}
+	req := batchLaunchRequest{CWD: body.CWD, Name: body.Name, Prompt: body.Prompt, Preset: body.Command,
+		Cmd: body.Cmd, CmdArgs: body.CmdArgs, Alone: body.Alone, Suffix: spawnSuffix(body.RequestID)}
 	if body.RequestID == "" {
-		writeJSON(w, http.StatusOK, s.spawnSession(body.CWD, body.Name, body.Command, body.Prompt, "", group, body.Cmd, body.CmdArgs))
+		writeJSON(w, http.StatusOK, s.spawnSession(req, group))
 		return
 	}
 	flight, claim := s.spawns.begin(body.RequestID)
@@ -1939,68 +1950,55 @@ func (s *server) newSession(w http.ResponseWriter, r *http.Request) {
 	// read hold a finished spawn's slot, and a later request would then be
 	// refused for capacity nothing is actually using.
 	defer publish()
-	result = s.spawnSession(body.CWD, body.Name, body.Command, body.Prompt, body.RequestID, group, body.Cmd, body.CmdArgs)
+	result = s.spawnSession(req, group)
 	publish()
 	writeJSON(w, http.StatusOK, result)
 }
 
 // spawnSession is newSession's work without the HTTP or the idempotency:
-// validate the directory and the preset, spawn, and return the envelope the
-// handler writes. Split out so the request_id dedupe wraps exactly one call to
-// it, which is what keeps the side effects here — the cache invalidation, the
-// trust-prompt dismissal and the group assignment — from running twice for one
-// request id. A replayed request replays the stored envelope, warnings and
-// all, which is the same answer re-running would produce: the group is already
-// on that session.
-func (s *server) spawnSession(cwd, name, command, prompt, requestID string, group int, cmd string, cmdArgs []string) actionResult {
-	cwd = expandTilde(cwd)
-	if !isDir(cwd) {
-		return actionResult{Error: "not a directory: " + cwd}
+// validate the directory and the preset, check the ticket batches, spawn, and
+// return the envelope the handler writes. Split out so the request_id dedupe
+// wraps exactly one call to it, which is what keeps the side effects here — the
+// cache invalidation, the trust-prompt dismissal and the group assignment —
+// from running twice for one request id. A replayed request replays the stored
+// envelope, warnings and all, which is the same answer re-running would
+// produce: the group is already on that session.
+func (s *server) spawnSession(req batchLaunchRequest, group int) actionResult {
+	req.CWD = expandTilde(req.CWD)
+	if !isDir(req.CWD) {
+		return actionResult{Error: "not a directory: " + req.CWD}
 	}
-	var launch string
-	var binary string
-	if cmd != "" {
-		var err error
-		launch, err = launchFromCmd(cmd, cmdArgs, prompt)
-		if err != nil {
-			return actionResult{Error: err.Error()}
-		}
-		binary = cmd
-	} else {
-		presets, err := LoadCommandPresets()
-		if err != nil {
-			return actionResult{Error: err.Error()}
-		}
-		// LoadCommandPresets always yields a non-empty slice (falls back to the
-		// default Claude preset), so presets[0] is a safe backward-compatible
-		// default for clients that omit command. A named command must match this
-		// server's own allowlist — raw command text is never accepted.
-		preset := presets[0]
-		if command != "" {
-			var ok bool
-			preset, ok = findCommandPreset(presets, command)
-			if !ok {
-				return actionResult{Error: "command preset not configured: " + command}
-			}
-		}
-		launch = preset.Command
-		if prompt != "" {
-			launch = launch + " " + shellQuote(prompt)
-		}
-		binary, _, _ = strings.Cut(preset.Command, " ")
+	// Checked before the ticket batches: a launch that cannot run claims none.
+	if _, _, err := spawnCommand(req); err != nil {
+		return actionResult{Error: err.Error()}
 	}
-	tname, err := s.spawnNew(cwd, name, launch, spawnSuffix(requestID))
+	l := s.batches.decide(s.collectLocal, req)
+	tname, err, logged := s.batches.run(l, func(req batchLaunchRequest, suffix string) (string, error) {
+		launch, binary, err := spawnCommand(req)
+		if err != nil {
+			return "", err
+		}
+		tname, err := s.spawnNew(req.CWD, req.Name, launch, suffix)
+		if err == nil && req.Prompt != "" && binary == "claude" {
+			// The client won't attach to this session, so nobody's there to accept
+			// a first-run workspace trust dialog for cwd — dismiss it here if it
+			// shows, without blocking the response on the poll. Claude Code is the
+			// only binary that shows that dialog.
+			go dismissTrustPrompt(tname)
+		}
+		return tname, err
+	})
+	if logged != nil {
+		fmt.Fprintf(os.Stderr, "claude-sessions: ticket batches: %v\n", logged)
+	}
 	if err != nil {
 		return actionResult{Error: err.Error()}
 	}
-	if prompt != "" && binary == "claude" {
-		// The client won't attach to this session, so nobody's there to accept
-		// a first-run workspace trust dialog for cwd — dismiss it here if it
-		// shows, without blocking the response on the poll. Claude Code is the
-		// only binary that shows that dialog.
-		go dismissTrustPrompt(tname)
+	result := actionResult{OK: true, Tmux: tname, Notice: l.Notice}
+	if l.Action == launchJoined || l.Action == launchAlready {
+		// Nothing was spawned: the group is for a new session's badge.
+		return result
 	}
-	result := actionResult{OK: true, Tmux: tname}
 	// Started, not waited for: the badge lands in the background some seconds
 	// from now, well after this response and after the cache invalidation
 	// below, so the row appears first and picks its group up on a later poll.
@@ -2010,6 +2008,37 @@ func (s *server) spawnSession(cwd, name, command, prompt, requestID string, grou
 	}
 	s.invalidateSessions()
 	return result
+}
+
+// spawnCommand is the shell command of a POST /sessions/new launch and the
+// binary it runs.
+func spawnCommand(req batchLaunchRequest) (launch, binary string, err error) {
+	if req.Cmd != "" {
+		launch, err = launchFromCmd(req.Cmd, req.CmdArgs, req.Prompt)
+		return launch, req.Cmd, err
+	}
+	presets, err := LoadCommandPresets()
+	if err != nil {
+		return "", "", err
+	}
+	// LoadCommandPresets always yields a non-empty slice (falls back to the
+	// default Claude preset), so presets[0] is a safe backward-compatible
+	// default for clients that omit command. A named command must match this
+	// server's own allowlist — raw command text is never accepted.
+	preset := presets[0]
+	if req.Preset != "" {
+		var ok bool
+		preset, ok = findCommandPreset(presets, req.Preset)
+		if !ok {
+			return "", "", errors.New("command preset not configured: " + req.Preset)
+		}
+	}
+	launch = preset.Command
+	if req.Prompt != "" {
+		launch = launch + " " + shellQuote(req.Prompt)
+	}
+	binary, _, _ = strings.Cut(preset.Command, " ")
+	return launch, binary, nil
 }
 
 // registerDevice records an APNs device token for push delivery.

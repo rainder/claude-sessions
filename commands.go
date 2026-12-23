@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -170,6 +171,7 @@ type newArgs struct {
 	group                              int // 1..9, 0 = none requested
 	cmd                                string
 	cmdArgs                            []string
+	alone                              bool // a batch of its own, see batch_launch.go
 }
 
 // parseNewArgs parses `new`'s flags. --dir and --cwd are synonyms (--dir is
@@ -255,6 +257,8 @@ func parseNewArgs(args []string) (newArgs, error) {
 			}
 			a.group = n
 			i++
+		case "--alone":
+			a.alone = true
 		default:
 			if strings.HasPrefix(args[i], "--") {
 				return newArgs{}, fmt.Errorf("unknown arg %q", args[i])
@@ -269,7 +273,7 @@ func parseNewArgs(args []string) (newArgs, error) {
 	return a, nil
 }
 
-const newUsage = "usage: claude-sessions new --dir PATH [--name NAME] [--command PRESET | --cmd BINARY [ARG...] --] [--group 1-9] [--server SERVER] [PROMPT...]"
+const newUsage = "usage: claude-sessions new --dir PATH [--name NAME] [--command PRESET | --cmd BINARY [ARG...] --] [--group 1-9] [--alone] [--server SERVER] [PROMPT...]"
 
 func cmdNew(args []string) int {
 	a, err := parseNewArgs(args)
@@ -294,43 +298,31 @@ func cmdNewLocal(a newArgs) int {
 		fmt.Fprintf(os.Stderr, "not a directory: %s\n", dir)
 		return 1
 	}
-	var launch string
-	var binary string
-	if a.cmd != "" {
-		var err error
-		launch, err = launchFromCmd(a.cmd, a.cmdArgs, a.prompt)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "new:", err)
-			return 2
-		}
-		binary = a.cmd
-	} else {
-		presets, err := LoadCommandPresets()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		preset := presets[0]
-		if a.command != "" {
-			var ok bool
-			preset, ok = findCommandPreset(presets, a.command)
-			if !ok {
-				names := make([]string, len(presets))
-				for i, p := range presets {
-					names[i] = p.Name
-				}
-				fmt.Fprintf(os.Stderr, "new: command preset not found: %s (available: %s)\n", a.command, strings.Join(names, ", "))
-				return 2
-			}
-		}
-		launch = preset.Command
-		if a.prompt != "" {
-			launch = launch + " " + shellQuote(a.prompt)
-		}
-		binary, _, _ = strings.Cut(preset.Command, " ")
+	// Checked before the ticket batches: a launch that cannot run claims none.
+	if _, _, code := localLaunchCommand(a); code != 0 {
+		return code
 	}
-	tname, err := SpawnNew(dir, a.name, launch)
+	var batches batchDeps
+	// The cost scan of every transcript is slow, and the check needs names only.
+	live := func() ([]Session, error) { return collectLocal(false) }
+	l := batches.decide(live, batchLaunchRequest{CWD: dir, Name: a.name, Prompt: a.prompt, Preset: a.command, Cmd: a.cmd, CmdArgs: a.cmdArgs, Alone: a.alone})
+	binary := "" // of a session that is started here
+	tname, err, logged := batches.run(l, func(req batchLaunchRequest, suffix string) (string, error) {
+		a.prompt, a.command, a.cmdArgs = req.Prompt, req.Preset, req.CmdArgs
+		launch, bin, code := localLaunchCommand(a)
+		if code != 0 {
+			return "", errors.New("launch command changed")
+		}
+		binary = bin
+		return SpawnNewWithSuffix(dir, a.name, launch, suffix)
+	})
+	if logged != nil {
+		fmt.Fprintln(os.Stderr, "new: ticket batches:", logged)
+	}
 	if err != nil {
+		if l.Notice != "" {
+			err = fmt.Errorf("new: %w", err)
+		}
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -348,12 +340,58 @@ func cmdNewLocal(a newArgs) int {
 	// session to write its session file. A group that never lands is a warning
 	// on stderr, never a non-zero exit — the session exists either way.
 	fmt.Println(tname)
-	if a.group != 0 {
+	printBatchNotice(l.Notice)
+	if a.group != 0 && l.Action != launchJoined && l.Action != launchAlready {
 		if warn := setGroupAfterSpawn(LoadFlagsStore(), tname, a.group); warn != "" {
 			fmt.Fprintln(os.Stderr, "new:", warn)
 		}
 	}
 	return 0
+}
+
+// printBatchNotice says on stderr what a launch did with the ticket's batch.
+// Stdout stays the tmux name alone: callers read it as one.
+func printBatchNotice(notice string) {
+	if notice != "" {
+		fmt.Fprintln(os.Stderr, "new: batch:", notice)
+	}
+}
+
+// localLaunchCommand is the shell command of a local launch and the binary it
+// runs. It prints its own error and returns the exit code, 0 for none.
+func localLaunchCommand(a newArgs) (launch, binary string, code int) {
+	if a.cmd != "" {
+		launch, err := launchFromCmd(a.cmd, a.cmdArgs, a.prompt)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "new:", err)
+			return "", "", 2
+		}
+		return launch, a.cmd, 0
+	}
+	presets, err := LoadCommandPresets()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return "", "", 1
+	}
+	preset := presets[0]
+	if a.command != "" {
+		var ok bool
+		preset, ok = findCommandPreset(presets, a.command)
+		if !ok {
+			names := make([]string, len(presets))
+			for i, p := range presets {
+				names[i] = p.Name
+			}
+			fmt.Fprintf(os.Stderr, "new: command preset not found: %s (available: %s)\n", a.command, strings.Join(names, ", "))
+			return "", "", 2
+		}
+	}
+	launch = preset.Command
+	if a.prompt != "" {
+		launch = launch + " " + shellQuote(a.prompt)
+	}
+	binary, _, _ = strings.Cut(preset.Command, " ")
+	return launch, binary, 0
 }
 
 // cmdNewRemote spawns a new tmux+claude session on a configured remote server.
@@ -408,6 +446,9 @@ func cmdNewRemote(a newArgs) int {
 	if a.group != 0 {
 		req["group"] = a.group
 	}
+	if a.alone {
+		req["alone"] = true
+	}
 	body, _ := json.Marshal(req)
 	resp, err := remoteRequest(a.server, "/sessions/new", "POST", body)
 	if err != nil {
@@ -424,6 +465,7 @@ func cmdNewRemote(a newArgs) int {
 		return 1
 	}
 	fmt.Println(r.Tmux)
+	printBatchNotice(r.Notice)
 	// Advisory notes about a spawn that SUCCEEDED — currently only a group the
 	// remote host could not apply. Same stderr/stdout split as
 	// printAccountWarnings: stdout stays the one line a pipeline reads.

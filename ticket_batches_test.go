@@ -491,7 +491,10 @@ func TestBatchClaimIsFresh(t *testing.T) {
 		want  bool
 	}{
 		{batchStarting, 0, true}, {batchStarting, 3*time.Minute - 1, true}, {batchStarting, 3 * time.Minute, false},
-		{batchWorking, 0, false}, {batchWaiting, 0, false},
+		// A resume keeps the stage, and a list read before the lock is late.
+		{batchWorking, 0, true}, {batchWorking, 3 * time.Minute, false},
+		{batchReview, 0, true}, {batchReview, 3 * time.Minute, false},
+		{batchWaiting, 0, false}, {batchDone, 0, false},
 	} {
 		b := ticketBatch{Stage: c.stage, ClaimedAt: now.Add(-c.age)}
 		if got := b.claimIsFresh(now); got != c.want {

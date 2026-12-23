@@ -32,6 +32,7 @@ const (
 	batchLockWait      = 3 * time.Second     // then Update gives up
 	batchLockRetry     = 10 * time.Millisecond
 	batchClaimFresh    = 3 * time.Minute // a launch has this long to bring its session up
+	batchSnapshotFresh = 15 * time.Minute
 )
 
 type batchStage string
@@ -79,10 +80,11 @@ func (b *ticketBatch) canJoin() bool {
 	return b.Stage == batchWaiting || b.Stage == batchStarting || b.Stage == batchWorking
 }
 
-// claimIsFresh: a launch claimed the batch a moment ago and its session is not
-// up yet. Such a batch counts as live.
+// claimIsFresh: a launch started or resumed the batch's session a moment ago.
+// Such a batch counts as live in every started stage: a session list that was
+// read before the lock may not have the new session yet.
 func (b *ticketBatch) claimIsFresh(now time.Time) bool {
-	return b.Stage == batchStarting && now.Sub(b.ClaimedAt) < batchClaimFresh
+	return b.Stage != batchWaiting && b.Stage != batchDone && now.Sub(b.ClaimedAt) < batchClaimFresh
 }
 
 // clean is a copy with its foreign text scrubbed: ClickUp's, the filing run's,
@@ -242,6 +244,38 @@ func (l *batchLedger) absorb(b, from *ticketBatch) {
 	b.Tickets = append(b.Tickets, from.Tickets...)
 	from.Tickets, from.Stage = nil, batchDone
 	l.redirectMessages(from.ID, b.ID)
+}
+
+// leaveBehind moves the tickets of a waiting batch that may not start now to a
+// new waiting batch: not eligible, or worked on by one of the live sessions.
+// The named tickets and those a session had before stay. No pointer into
+// l.Batches is good after it.
+func (l *batchLedger) leaveBehind(batchID string, named []string, e batchEligibility, sessions []Session) {
+	b := l.batchByID(batchID)
+	var stay, left []batchTicket
+	for _, t := range b.Tickets {
+		_, held := l.namedSession(t.ID, b.ID, sessions)
+		// The id goes into a prompt, and the ledger can be edited by hand.
+		if batchTicketRe.MatchString(t.ID) && (t.Joined || slices.Contains(named, t.ID) || !held && e.allows(t)) {
+			stay = append(stay, t)
+		} else {
+			left = append(left, t)
+		}
+	}
+	if len(left) > 0 {
+		b.Tickets = stay
+		l.newBatch(b.Area, slices.Clone(b.Files), left...)
+	}
+}
+
+// fillTiers gives a ticket without a cx tier the one from the snapshot. The tag
+// is often set after the ticket was filed.
+func (b *ticketBatch) fillTiers(snap batchSnapshot) {
+	for i := range b.Tickets {
+		if t := &b.Tickets[i]; t.Cx == "" {
+			t.Cx = snap.ticket(t.ID, "").Cx
+		}
+	}
 }
 
 // redirectMessages sends what still waits for a closed batch to the batch that
@@ -613,12 +647,69 @@ func (s batchSnapshot) ticket(ticketID, filedBy string) batchTicket {
 	return t.clean()
 }
 
-// The three paths; "" with no home directory. Seams: TestMain makes them
+// batchPolicy is what the batches use of FLEET's policy file. FLEET owns the
+// file, so other keys are fine.
+type batchPolicy struct {
+	PausedCreators []string `json:"pausedCreators"`
+}
+
+// loadBatchPolicy reads the policy. A missing file is a zero value.
+func loadBatchPolicy() (batchPolicy, error) {
+	data, err := os.ReadFile(batchPolicyPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return batchPolicy{}, nil
+	}
+	if err != nil {
+		return batchPolicy{}, fmt.Errorf("fleet policy: %w", err)
+	}
+	var p batchPolicy
+	if err := json.Unmarshal(data, &p); err != nil {
+		return batchPolicy{}, fmt.Errorf("fleet policy: not valid JSON: %w", err)
+	}
+	return p, nil
+}
+
+// batchEligibility says which tickets may start without being named.
+type batchEligibility struct {
+	backlog map[string]clickupTicket // by DR id; nil = no fresh snapshot
+	paused  []string
+}
+
+func newBatchEligibility(snap batchSnapshot, policy batchPolicy, now time.Time) batchEligibility {
+	e := batchEligibility{paused: policy.PausedCreators}
+	if now.Sub(snap.At) > batchSnapshotFresh {
+		return e
+	}
+	e.backlog = make(map[string]clickupTicket, len(snap.Tickets))
+	for _, t := range snap.Tickets {
+		e.backlog[strings.ToUpper(t.CustomID)] = t
+	}
+	return e
+}
+
+// allows: the ticket is in the backlog, not parked, not blocked, and not by a
+// paused creator. Without a fresh snapshot only the stored tags can tell.
+func (e batchEligibility) allows(t batchTicket) bool {
+	tags := t.Tags
+	if e.backlog != nil {
+		c, ok := e.backlog[t.ID]
+		if !ok || slices.ContainsFunc(e.paused, func(p string) bool { return strings.EqualFold(p, c.Creator) }) {
+			return false
+		}
+		tags = c.Tags
+	}
+	return !slices.ContainsFunc(tags, func(tag string) bool {
+		return strings.EqualFold(tag, "parked") || strings.EqualFold(tag, "blocked")
+	})
+}
+
+// The four paths; "" with no home directory. Seams: TestMain makes them
 // refuse the developer's real files.
 var (
 	batchLedgerPath   = batchLedgerPathDefault
 	batchConfigPath   = batchConfigPathDefault
 	batchSnapshotPath = batchSnapshotPathDefault
+	batchPolicyPath   = batchPolicyPathDefault
 )
 
 func batchLedgerPathDefault() string {
@@ -641,4 +732,12 @@ func batchSnapshotPathDefault() string {
 		return filepath.Join(dir, "batch-backlog.json")
 	}
 	return ""
+}
+
+func batchPolicyPathDefault() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "fleet", "policy.json")
 }

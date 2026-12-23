@@ -783,6 +783,31 @@ func ResumeGrokSession(sessionID, cwd string) (string, error) {
 	return resumeCommon(sessionID, cwd, grokResumeCommand(sessionID))
 }
 
+// resumeSessionAt resumes a session by its tool, "" for Claude, and the cwd it
+// had. A Claude worktree goes through ResumeSessionInWorktree, so the checkout
+// may be gone.
+func resumeSessionAt(tool, sessionID, cwd string) (string, error) {
+	switch tool {
+	case toolGrok:
+		return ResumeGrokSession(sessionID, cwd)
+	case "":
+		if wt := worktreeName(cwd); wt != "" {
+			return ResumeSessionInWorktree(sessionID, worktreeRepoRoot(cwd), wt)
+		}
+		return ResumeSession(sessionID, cwd)
+	default:
+		return "", fmt.Errorf("unknown tool %q", tool)
+	}
+}
+
+// resumeTmuxName is the tmux session name that resumeSessionAt will use.
+func resumeTmuxName(tool, sessionID, cwd string) string {
+	if root := worktreeRepoRoot(cwd); root != "" && tool != toolGrok {
+		cwd = root
+	}
+	return MakeTmuxName(cwd, sessionID, "")
+}
+
 // grokResumeCommand is the shell command that resumes a grok session. It is
 // typed into a shell, so the caller must have validated sessionID.
 func grokResumeCommand(sessionID string) string {

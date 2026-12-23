@@ -382,6 +382,10 @@ func (c *batchCmd) begin(pos []string, opts map[string]string) error {
 	if err != nil {
 		fmt.Fprintln(c.errOut, "batch: no ticket titles:", err)
 	}
+	policy, err := loadBatchPolicy()
+	if err != nil {
+		fmt.Fprintln(c.errOut, "batch: no paused creators:", err)
+	}
 	sessions, err := c.live()
 	if err != nil {
 		fmt.Fprintln(c.errOut, "batch: not checked if another session holds the tickets:", err)
@@ -392,7 +396,7 @@ func (c *batchCmd) begin(pos []string, opts map[string]string) error {
 	var got *ticketBatch
 	err = c.store.Update(func(l *batchLedger) error {
 		var err error
-		got, err = l.begin(ids, caller, snap, c.store.clock().UTC())
+		got, err = l.begin(ids, caller, snap, policy, c.store.clock().UTC())
 		return err
 	})
 	if err != nil {
@@ -473,8 +477,9 @@ func (l *batchLedger) checkFree(ticketID string, b *ticketBatch, caller batchCal
 }
 
 // begin puts the tickets in one batch that the caller works on, and returns
-// it. The pointer rule of newBatch holds.
-func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot, now time.Time) (*ticketBatch, error) {
+// it. A waiting batch starts with all its eligible tickets, as at a launch; a
+// started one gets the named tickets only. The pointer rule of newBatch holds.
+func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot, policy batchPolicy, now time.Time) (*ticketBatch, error) {
 	var in []string // the open batches that hold the tickets, once each
 	started := ""
 	for _, id := range ids {
@@ -510,19 +515,25 @@ func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot
 		return nil, batchClosed(b)
 	}
 
-	// No newBatch from here on: b stays good.
-	for _, id := range in {
-		if id != target {
-			l.merge(b, l.batchByID(id))
+	all := b.Stage == batchWaiting
+	if all {
+		for _, id := range in {
+			l.leaveBehind(id, ids, newBatchEligibility(snap, policy, now), caller.others())
 		}
 	}
+
+	// No newBatch from here on: b stays good.
+	b = l.batchByID(target)
+	l.mergeAll(b, in, snap)
 	for _, id := range ids {
-		i := slices.IndexFunc(b.Tickets, func(t batchTicket) bool { return t.ID == id })
-		if i < 0 {
+		if !slices.Contains(batchTicketIDs(b), id) {
 			b.Tickets = append(b.Tickets, snap.ticket(id, "session"))
-			i = len(b.Tickets) - 1
 		}
-		b.Tickets[i].Joined = true
+	}
+	for i := range b.Tickets {
+		if t := &b.Tickets[i]; all || slices.Contains(ids, t.ID) {
+			t.Joined = true
+		}
 	}
 	if b.Stage == batchWaiting {
 		b.ClaimedAt = now
@@ -553,6 +564,18 @@ func (b *ticketBatch) wantedModel() string {
 		return ""
 	}
 	return batchModels[best]
+}
+
+// mergeAll merges the batches with these ids into b, which may be one of them.
+func (l *batchLedger) mergeAll(b *ticketBatch, ids []string, snap batchSnapshot) {
+	b.fillTiers(snap)
+	for _, id := range ids {
+		if id != b.ID {
+			from := l.batchByID(id)
+			from.fillTiers(snap)
+			l.merge(b, from)
+		}
+	}
 }
 
 // merge absorbs a waiting batch and keeps what b does not say itself. A model
