@@ -69,6 +69,7 @@ type ticketBatch struct {
 	Tool      string        `json:"tool"` // "" = claude, "grok"
 	CWD       string        `json:"cwd"`
 	PR        int           `json:"pr"`
+	AreaAt    time.Time     `json:"areaAt"` // when its session recorded area and files; zero = a guess from filing
 	ClaimedAt time.Time     `json:"claimedAt"`
 	UpdatedAt time.Time     `json:"updatedAt"` // set by Update on every change
 }
@@ -82,6 +83,45 @@ func (b *ticketBatch) canJoin() bool {
 // up yet. Such a batch counts as live.
 func (b *ticketBatch) claimIsFresh(now time.Time) bool {
 	return b.Stage == batchStarting && now.Sub(b.ClaimedAt) < batchClaimFresh
+}
+
+// clean is a copy with its foreign text scrubbed: ClickUp's, the filing run's,
+// and whatever an older build or a hand edit left in the ledger.
+func (b ticketBatch) clean() ticketBatch {
+	b.Area = scrubIfAny(b.Area, batchText)
+	files := make([]string, len(b.Files))
+	for i, f := range b.Files {
+		files[i] = batchFileText(f)
+	}
+	b.Files = files
+	tickets := make([]batchTicket, len(b.Tickets))
+	for i, t := range b.Tickets {
+		tickets[i] = t.clean()
+	}
+	b.Tickets = tickets
+	return b
+}
+
+// clean is the same for one ticket. A tag that holds nothing else is dropped.
+func (t batchTicket) clean() batchTicket {
+	t.Title = scrubIfAny(t.Title, clickupTitle)
+	t.Reason = scrubIfAny(t.Reason, batchText)
+	tags := make([]string, 0, len(t.Tags))
+	for _, tag := range t.Tags {
+		if tag = idleSanitize(tag); tag != "-" {
+			tags = append(tags, tag)
+		}
+	}
+	t.Tags = tags
+	return t
+}
+
+// scrubIfAny keeps "" as it is; the scrubbers make it "-".
+func scrubIfAny(s string, scrub func(string) string) string {
+	if s == "" {
+		return ""
+	}
+	return scrub(s)
 }
 
 type batchMessage struct {
@@ -540,20 +580,23 @@ func loadBatchSnapshot() (batchSnapshot, error) {
 }
 
 // ticket makes the ledger's entry for a ticket. One that the snapshot does not
-// hold gets its id only.
+// hold gets its id only. Its text is scrubbed here, before the ledger has it.
 func (s batchSnapshot) ticket(ticketID, filedBy string) batchTicket {
 	t := batchTicket{ID: ticketID, FiledBy: filedBy}
 	for _, c := range s.Tickets {
 		if !strings.EqualFold(c.CustomID, ticketID) {
 			continue
 		}
-		t.TaskID, t.Title, t.Priority, t.Tags = c.ID, c.Name, c.Priority, slices.Clone(c.Tags)
+		t.TaskID, t.Title, t.Tags = c.ID, c.Name, c.Tags
+		if p := clickupPriority(c.Priority); p != "none" {
+			t.Priority = p
+		}
 		if i := slices.IndexFunc(c.Tags, clickupCxRe.MatchString); i >= 0 {
 			t.Cx = c.Tags[i]
 		}
 		break
 	}
-	return t
+	return t.clean()
 }
 
 // The three paths; "" with no home directory. Seams: TestMain makes them

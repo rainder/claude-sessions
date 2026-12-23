@@ -189,6 +189,11 @@ func batchText(s string) string {
 	return scrubEventField(s, clickupTitleRe, batchTextMax)
 }
 
+// batchFileText scrubs one file path.
+func batchFileText(s string) string {
+	return scrubEventField(s, batchFileRe, batchFileMax)
+}
+
 // textOpt is a flag that must hold text.
 func textOpt(opts map[string]string, name string) (string, error) {
 	text := batchText(opts[name])
@@ -275,6 +280,9 @@ func (c *batchCmd) list(pos []string, opts map[string]string) error {
 	if _, open := opts["open"]; open {
 		l.Batches = slices.DeleteFunc(l.Batches, func(b ticketBatch) bool { return b.Stage == batchDone })
 	}
+	for i := range l.Batches {
+		l.Batches[i] = l.Batches[i].clean()
+	}
 	if _, ok := opts["json"]; ok {
 		return c.printJSON(l.Batches)
 	}
@@ -309,13 +317,15 @@ func (c *batchCmd) show(pos []string, opts map[string]string) error {
 	if b == nil {
 		return refuseBatch("%s is not in a batch", id)
 	}
+	shown := b.clean()
 	if _, ok := opts["json"]; ok {
-		return c.printJSON(b)
+		return c.printJSON(shown)
 	}
-	c.printBatch(b)
+	c.printBatch(&shown)
 	return nil
 }
 
+// printBatch wants a clean batch.
 func (c *batchCmd) printBatch(b *ticketBatch) {
 	fmt.Fprintf(c.out, "%s %s\n", b.ID, b.Stage)
 	if b.PR > 0 {
@@ -336,7 +346,7 @@ func (c *batchCmd) printBatch(b *ticketBatch) {
 		}
 		fmt.Fprintf(c.out, "%s (%s)\n", batchTicketLine(t), state)
 		if t.Reason != "" {
-			fmt.Fprintf(c.out, "    %s\n", batchText(t.Reason))
+			fmt.Fprintf(c.out, "    %s\n", t.Reason)
 		}
 	}
 }
@@ -530,8 +540,8 @@ func (l *batchLedger) merge(b, from *ticketBatch) {
 	l.absorb(b, from)
 }
 
-// area stores where the fix really is, and prints the open batches that were
-// claimed earlier for the same area or a shared file.
+// area stores where the fix really is, and prints the started batches that
+// recorded the same area or a shared file earlier.
 func (c *batchCmd) area(pos []string, opts map[string]string) error {
 	id, err := onePos(pos, batchIDArg, "batch id")
 	if err != nil {
@@ -543,10 +553,14 @@ func (c *batchCmd) area(pos []string, opts map[string]string) error {
 	}
 	var files []string
 	for _, f := range strings.Split(opts["files"], ",") {
-		if f = scrubEventField(f, batchFileRe, batchFileMax); f == "-" {
+		if f = batchFileText(f); f == "-" {
 			continue
 		}
-		if f = filepath.Clean(f); !slices.Contains(files, f) {
+		f = filepath.Clean(f)
+		if filepath.IsAbs(f) || strings.HasPrefix(f, "..") {
+			return batchUsageErr("--files needs paths inside the repository")
+		}
+		if !slices.Contains(files, f) {
 			files = append(files, f)
 		}
 	}
@@ -559,9 +573,9 @@ func (c *batchCmd) area(pos []string, opts map[string]string) error {
 		if err != nil {
 			return err
 		}
-		b.Area, b.Files = area, files
+		l.recordArea(b, area, files, c.store.clock().UTC())
 		for i := range l.Batches {
-			if o := &l.Batches[i]; o.Stage != batchDone && o.claimedBefore(b) {
+			if o := &l.Batches[i]; o.Stage != batchDone && o.recordedBefore(b) {
 				if why := batchOverlap(b, o); why != "" {
 					lines = append(lines, batchLine(o)+"  "+why)
 				}
@@ -578,18 +592,36 @@ func (c *batchCmd) area(pos []string, opts map[string]string) error {
 	return nil
 }
 
-// claimedBefore: o has a session's claim that is older than b's. Two claims of
-// one instant are ordered by id, so exactly one of the two gives way.
-func (o *ticketBatch) claimedBefore(b *ticketBatch) bool {
+// recordArea stores the area. AreaAt moves when something changed, and always
+// past every other batch's, whatever the clock says: so the second batch to
+// record always sees the first. A waiting batch has no session, so what it
+// stores is still a guess: its session gets an AreaAt when it records.
+func (l *batchLedger) recordArea(b *ticketBatch, area string, files []string, now time.Time) {
+	changed := b.Area != area || !slices.Equal(b.Files, files)
+	b.Area, b.Files = area, files
+	if b.Stage == batchWaiting || (!changed && !b.AreaAt.IsZero()) {
+		return
+	}
+	for i := range l.Batches {
+		if at := l.Batches[i].AreaAt; !at.Before(now) {
+			now = at.Add(time.Nanosecond)
+		}
+	}
+	b.AreaAt = now
+}
+
+// recordedBefore: the started batch o recorded its area before b did. Equal
+// times, from a hand edit, are ordered by id.
+func (o *ticketBatch) recordedBefore(b *ticketBatch) bool {
 	switch {
-	case o.ID == b.ID || o.Stage == batchWaiting || o.ClaimedAt.IsZero():
+	case o.ID == b.ID || o.Stage == batchWaiting || o.AreaAt.IsZero():
 		return false
-	case b.Stage == batchWaiting || b.ClaimedAt.IsZero():
+	case b.AreaAt.IsZero():
 		return true
-	case o.ClaimedAt.Equal(b.ClaimedAt):
+	case o.AreaAt.Equal(b.AreaAt):
 		return batchNumber(o.ID) < batchNumber(b.ID)
 	}
-	return o.ClaimedAt.Before(b.ClaimedAt)
+	return o.AreaAt.Before(b.AreaAt)
 }
 
 // batchOverlap says what two batches share, "" for nothing.
@@ -771,11 +803,15 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 		if b == nil {
 			return batchNotFound(id)
 		}
+		// Done stays done: its tickets may be in another batch by now.
 		if b.Stage == batchDone && stage != batchDone {
 			return batchClosed(b)
 		}
+		if b.Stage == batchWaiting {
+			return refuseBatch("%s is waiting, no session works on it: use batch begin, or batch move for its tickets", id)
+		}
 		var left []batchTicket
-		if stage == batchReview {
+		if stage != batchWorking && b.Stage != batchDone {
 			var joined []batchTicket
 			for _, t := range b.Tickets {
 				if t.Joined {
@@ -784,7 +820,7 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 					left = append(left, t)
 				}
 			}
-			if len(joined) == 0 {
+			if stage == batchReview && len(joined) == 0 {
 				return refuseBatch("%s has no joined ticket", id)
 			}
 			b.Tickets = joined
@@ -795,7 +831,7 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 		}
 		lines = append(lines, fmt.Sprintf("%s %s", id, stage))
 		if len(left) > 0 {
-			// The PR does not hold these: the next session takes them.
+			// No PR holds these: the next session takes them.
 			next := l.newBatch(b.Area, slices.Clone(b.Files), left...)
 			lines = append(lines, fmt.Sprintf("not joined, moved to %s: %s", next.ID, strings.Join(batchTicketIDs(next), " ")))
 		}
