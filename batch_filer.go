@@ -262,9 +262,17 @@ func (s *server) batchCandidates(now time.Time) []string {
 	f := &d.filer
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// Before the settle time: an old file that is held must not end it.
-	fresh = slices.DeleteFunc(fresh, func(t batchTrigger) bool { return f.failed[t.taskID].waits(now) })
-	ids := settledTriggers(fresh, time.Duration(cfg.SettleSeconds)*time.Second, now)
+	// The settle time is for tickets that nobody tried yet: the old file of one
+	// that failed must not end it, and need not wait for it.
+	var again []string
+	fresh = slices.DeleteFunc(fresh, func(t batchTrigger) bool {
+		b, failed := f.failed[t.taskID]
+		if failed && !b.waits(now) {
+			again = append(again, t.taskID)
+		}
+		return failed
+	})
+	ids := append(again, settledTriggers(fresh, time.Duration(cfg.SettleSeconds)*time.Second, now)...)
 	if snapErr == nil && now.Sub(snap.At) <= batchSnapshotFresh {
 		for _, c := range f.waited(snap, now) {
 			end, wasDone := closed[c.ID]

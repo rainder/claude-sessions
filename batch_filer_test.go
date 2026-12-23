@@ -597,6 +597,20 @@ func TestBatchCandidatesHeldTicketDoesNotEndTheSettleTime(t *testing.T) {
 	r.wantCandidates("new")
 }
 
+// Its hold has ended: it is read again, and still says nothing about the others.
+func TestBatchCandidatesFailedTicketDoesNotEndTheSettleTime(t *testing.T) {
+	r := newFilerRig(t)
+	r.answer(map[string]error{"gone": exitErr(t, 4)})
+	r.trigger("gone", 10*time.Minute)
+	r.wantCandidates("gone")
+	r.fileAll()
+	r.now = r.now.Add(time.Minute)
+	r.trigger("new", time.Second)
+	r.wantCandidates("gone")
+	r.trigger("new", 30*time.Second)
+	r.wantCandidates("new", "gone")
+}
+
 func TestBatchReadCannotSave(t *testing.T) {
 	r := newFilerRig(t)
 	r.trigger("a1", time.Minute)
