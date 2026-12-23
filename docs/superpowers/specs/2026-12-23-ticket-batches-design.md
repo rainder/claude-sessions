@@ -21,7 +21,7 @@ Measure: merged tickets per merged PR in trecs-brain, two weeks before and after
 
 ## Non-goals
 
-- No grouping logic in `cu`. Whether its display changes is open question 2.
+- No grouping logic in `cu`. Only its display changes (see *Display on the Mac*).
 - No grouping on other hosts. A launch to `delta` starts as today.
 - No grouping across repositories. A batch holds trecs-brain tickets only.
 - No ClickUp marker for a batch. ClickUp links mean "see also" and are not read as membership.
@@ -99,7 +99,10 @@ A ticket is in at most one open batch. A batch of one is normal.
 - A batch start uses the prompt `/pickup-next-ticket DR-a DR-b DR-c`, plus any further text of the call.
 - **Model [proposed].** A batch runs on the highest tier of its tickets, unless FLEET stored a model on
   the batch. FLEET does that when a `cx:high` ticket has a known cause and Opus is enough. A join never
-  switches the model of a live session. A Grok launch of a batch with Claude work is open question 1.
+  switches the model of a live session.
+- **[Andy] The check never switches the program.** A batch launched with Grok runs on Grok, also when it
+  holds a `cx:high` ticket or prompt work. The raise happens only within the program the caller chose.
+  FLEET still picks the program for its own launches, so its rule "prompt work goes to Fable" stays.
 - `--alone` skips the check. The ticket leaves its waiting batch and gets a batch of its own. It is
   refused, with the session name, when another live session already works on that ticket.
 - The answer says what happened, in a new field. The tmux name stays alone on stdout, because `spawn.sh`
@@ -154,6 +157,16 @@ A ticket is in at most one open batch. A batch of one is normal.
 A session started by hand, outside `claude-sessions new`, registers itself at pickup with the same
 command, so the rule still holds.
 
+### Display on the Mac
+
+**[Andy]** `cu` and `claude-sessions` get a small display update:
+
+- The launch notice says what happened: "DR-10509 joined DR-10346", "started 3 tickets", or "DR-10509 is
+  in review".
+- Every ticket of a live batch counts as having a session, so `cu` does not flag it as in development
+  with no session.
+- An old build on either side keeps working: it shows today's notice.
+
 ## Cases
 
 | Case | Result |
@@ -173,15 +186,8 @@ command, so the rule still holds.
 3. FLEET files the current backlog. Andy looks over the batches once.
 4. Switch on. Turning the switch off restores today's launches.
 
-The skills live in `~/.claude/skills` on the workstation. Mac changes depend on open question 2.
-
-## Open questions for Andy
-
-1. May the check switch a Grok launch to Claude when the batch holds a `cx:high` ticket or prompt work?
-   Proposed: yes. FLEET's rules already send prompt work to Fable.
-2. May `cu` and `claude-sessions` on the Mac get a small display update? Without it, `cu` can only say
-   "Session '<name>' started", also for a join, and marks the other tickets of a batch as in development
-   with no session. Proposed: yes.
+The skills live in `~/.claude/skills` on the workstation. The Mac needs new builds of `cu` and
+`claude-sessions` for the display. Grouping works before they are installed.
 
 ## Left to the builder
 
