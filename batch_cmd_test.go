@@ -147,10 +147,9 @@ func TestBatchStage(t *testing.T) {
 	}
 	r.ok("stage", "b1", "done")
 	r.refused(1, "b1 is done", "stage", "b1", "working")
-	for _, stage := range []string{"working", "review", "done"} {
+	for _, stage := range []string{"working", "review"} {
 		r.refused(1, "b2 is waiting", "stage", "b2", stage)
 	}
-	r.refused(1, "batch move", "stage", "b2", "done")
 	r.seed(ticketBatch{Stage: batchWorking, Tickets: []batchTicket{filed("DR-3")}})
 	r.refused(1, "b3 has no joined ticket", "stage", "b3", "review")
 	r.refused(1, "no batch b9", "stage", "b9", "done")
@@ -438,7 +437,7 @@ func TestBatchAreaReportsEarlierOnly(t *testing.T) {
 		if out := r.ok("area", first, "--area", "x: one", "--files", "src/a.ts, src/[id]/b.ts,,./src/a.ts"); out != "" {
 			t.Errorf("%s first: printed %q", first, out)
 		}
-		if b := r.batch(first); b.Area != "x: one" || !reflect.DeepEqual(b.Files, []string{"src/a.ts", "src/[id]/b.ts"}) {
+		if b := r.batch(first); b.Area != "x: one" || !reflect.DeepEqual(b.Files, []string{"src/[id]/b.ts", "src/a.ts"}) {
 			t.Errorf("%s = %+v", first, b)
 		}
 		out := r.ok("area", second, "--area", "y: two", "--files", "src/a.ts")
@@ -786,5 +785,129 @@ func TestBatchMergeKeepsModelAreaFiles(t *testing.T) {
 	r.ok("begin", "DR-1", "DR-2", "DR-3", "DR-4", "--tmux", "a")
 	if b := r.batch("b1"); b.Model != "Fable" || b.Area != "x: y" || !reflect.DeepEqual(b.Files, []string{"a.ts"}) {
 		t.Errorf("batch = %+v", b)
+	}
+}
+
+// A duplicate that was closed in ClickUp: its waiting batch can be dropped.
+func TestBatchDoneDropsWaitingBatch(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(ticketBatch{Stage: batchWaiting, Tickets: []batchTicket{filed("DR-1001"), filed("DR-1002")}})
+	if out := r.ok("stage", "b1", "done"); out != "b1 done, dropped: DR-1001 DR-1002\n" {
+		t.Errorf("printed %q", out)
+	}
+	r.want("b1", batchDone, "DR-1001 DR-1002")
+	if l := batchTestLoad(t, r.store); len(l.Batches) != 1 {
+		t.Errorf("batches = %+v, want no new one", l.Batches)
+	}
+}
+
+func TestBatchBeginKeepsOwnSessionWithoutRow(t *testing.T) {
+	seed := ticketBatch{Stage: batchWorking, Tmux: "a", SessionID: "s1", Tool: toolGrok, CWD: "/x", Tickets: []batchTicket{joined("DR-1")}}
+	r := newBatchRig(t)
+	r.seed(seed)
+	r.liveErr = errors.New("no process table")
+	if code, _, errOut := r.run("begin", "DR-1", "--tmux", "a"); code != 0 {
+		t.Fatalf("begin = %d, %q", code, errOut)
+	}
+	if b := r.batch("b1"); b.SessionID != "s1" || b.Tool != toolGrok || b.CWD != "/x" {
+		t.Errorf("own batch = %+v, want the session kept", b)
+	}
+	// Another tmux session takes it over: nothing of the old one stays.
+	if code, _, errOut := r.run("begin", "DR-1", "--tmux", "b"); code != 0 {
+		t.Fatalf("begin = %d, %q", code, errOut)
+	}
+	if b := r.batch("b1"); b.Tmux != "b" || b.SessionID != "" || b.Tool != "" || b.CWD != "" {
+		t.Errorf("taken over batch = %+v", b)
+	}
+}
+
+func TestBatchMergeModelNeverLowersTheTier(t *testing.T) {
+	ticket := func(id, cx string) []batchTicket { return []batchTicket{{ID: id, Cx: cx}} }
+	for _, c := range []struct{ model1, cx1, model2, cx2, want string }{
+		{"", "cx:high", "Sonnet", "", "Fable"},
+		{"Sonnet", "", "", "cx:medium", "Opus"},
+		{"Opus", "cx:high", "", "cx:low", "Opus"}, // FLEET stored Opus for a known cause
+		{"", "cx:high", "", "cx:low", ""},         // the tiers decide at launch
+		{"", "", "Sonnet", "cx:high", "Sonnet"},
+		{"Opus", "", "Fable", "", "Fable"},
+	} {
+		r := newBatchRig(t)
+		r.seed(
+			ticketBatch{Stage: batchWaiting, Model: c.model1, Tickets: ticket("DR-1", c.cx1)},
+			ticketBatch{Stage: batchWaiting, Model: c.model2, Tickets: ticket("DR-2", c.cx2)},
+		)
+		r.ok("begin", "DR-1", "DR-2", "--tmux", "a")
+		if b := r.want("b1", batchWorking, "DR-1+ DR-2+"); b.Model != c.want {
+			t.Errorf("%+v: model = %q", c, b.Model)
+		}
+	}
+}
+
+func TestBatchAreaFileOrderIsNoChange(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tmux: "a", Area: "x", Files: []string{"b.ts", "a.ts"}, AreaAt: r.now, Tickets: []batchTicket{joined("DR-1")}})
+	r.now = r.now.Add(time.Hour)
+	r.ok("area", "b1", "--area", "x", "--files", "a.ts,b.ts")
+	r.ok("area", "b1", "--area", "x", "--files", "b.ts,a.ts")
+	if b := r.batch("b1"); !b.AreaAt.Equal(r.now.Add(-time.Hour)) || !reflect.DeepEqual(b.Files, []string{"a.ts", "b.ts"}) {
+		t.Errorf("batch = %+v, want sorted files and the old areaAt", b)
+	}
+}
+
+// An orphan batch, and live sessions named after its tickets that never
+// registered.
+func TestBatchBeginOrphanWithNamesakes(t *testing.T) {
+	caller := Session{SessionID: "s1", Tmux: "DR-1-b:0.0"}
+	lead := Session{SessionID: "s2", Tmux: "DR-1-c:0.0"}
+	second := Session{SessionID: "s3", Tmux: "DR-2-c:0.0"}
+	for name, c := range map[string]struct {
+		live   []Session
+		holder string // "" = the caller gets it
+	}{
+		"caller listed first":           {[]Session{caller, lead}, "DR-1-c"},
+		"caller listed last":            {[]Session{lead, caller}, "DR-1-c"},
+		"named after the second ticket": {[]Session{caller, second}, "DR-2-c"},
+		"caller only":                   {[]Session{caller}, ""},
+	} {
+		r := newBatchRig(t)
+		r.seed(ticketBatch{Stage: batchWorking, Tmux: "DR-1-a", Tickets: []batchTicket{joined("DR-1"), joined("DR-2")}})
+		r.live = c.live
+		if c.holder != "" {
+			r.refused(1, "held by the live session "+c.holder, "begin", "DR-1", "DR-2", "--tmux", "DR-1-b")
+			continue
+		}
+		if code, _, errOut := r.run("begin", "DR-1", "DR-2", "--tmux", "DR-1-b"); code != 0 {
+			t.Errorf("%s: begin = %d, %q", name, code, errOut)
+		}
+		// Now it is the caller's own: a namesake changes nothing.
+		before := batchTestLoad(t, r.store)
+		r.live = []Session{lead, second, caller}
+		r.ok("begin", "DR-1", "DR-2", "--tmux", "DR-1-b")
+		if after := batchTestLoad(t, r.store); !reflect.DeepEqual(before, after) {
+			t.Errorf("%s: own begin changed the ledger:\n%+v\n%+v", name, before, after)
+		}
+	}
+}
+
+// A note that waits for a batch follows its last ticket.
+func TestBatchMessagesFollowTheLastTicket(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(
+		ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-1")}},
+		ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-2")}},
+	)
+	r.ok("handover", "b2", "--to", "b1", "--note", "findings")
+	text := func(id string) string {
+		return "Batch " + id + ": DR-2 joined this session. Run: claude-sessions batch show " + id + ". Note: findings"
+	}
+	r.ok("leave", "DR-1", "--reason", "x")
+	if got := r.outbox(); len(got) != 1 || got[0].BatchID != "b1" || got[0].Text != text("b1") {
+		t.Fatalf("one ticket is left, outbox = %+v", got)
+	}
+	r.ok("leave", "DR-2", "--reason", "x")
+	r.want("b1", batchDone, "")
+	r.want("b4", batchWaiting, "DR-2")
+	if got := r.outbox(); len(got) != 1 || got[0].BatchID != "b4" || got[0].Text != text("b4") {
+		t.Fatalf("outbox = %+v, want it for b4", got)
 	}
 }

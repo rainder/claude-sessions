@@ -164,11 +164,20 @@ func (l *batchLedger) batchByID(id string) *ticketBatch {
 	return nil
 }
 
-// batchSession finds the live session of a batch: by session id, else by tmux
-// session name (migrate and resume change the name, a /clear changes the id),
-// else the session named after the batch's first ticket. A disabled or a grok
-// row counts like any other.
+// batchSession finds the live session of a batch: the recorded one, else the
+// one named after the batch's first ticket. A disabled or a grok row counts
+// like any other.
 func (l *batchLedger) batchSession(b *ticketBatch, sessions []Session) (Session, bool) {
+	if s, ok := b.recordedSession(sessions); ok || len(b.Tickets) == 0 {
+		return s, ok
+	}
+	return l.namedSession(b.Tickets[0].ID, b.ID, sessions)
+}
+
+// recordedSession finds the session that the batch records: by session id,
+// else by tmux session name (migrate and resume change the name, a /clear
+// changes the id).
+func (b *ticketBatch) recordedSession(sessions []Session) (Session, bool) {
 	name := tmuxSessionPart(b.Tmux)
 	if i := slices.IndexFunc(sessions, func(s Session) bool { return b.SessionID != "" && s.SessionID == b.SessionID }); i >= 0 {
 		return sessions[i], true
@@ -176,10 +185,7 @@ func (l *batchLedger) batchSession(b *ticketBatch, sessions []Session) (Session,
 	if i := slices.IndexFunc(sessions, func(s Session) bool { return name != "" && tmuxSessionPart(s.Tmux) == name }); i >= 0 {
 		return sessions[i], true
 	}
-	if len(b.Tickets) == 0 {
-		return Session{}, false
-	}
-	return l.namedSession(b.Tickets[0].ID, b.ID, sessions)
+	return Session{}, false
 }
 
 // namedSession finds a live session named after the ticket. One that an open
@@ -201,20 +207,23 @@ func (l *batchLedger) namedSession(ticketID, batchID string, sessions []Session)
 	return Session{}, false
 }
 
-// takeTicket removes the ticket from its open batch. A batch that loses its
-// last ticket is done.
-func (l *batchLedger) takeTicket(ticketID string) (batchTicket, bool) {
-	b := l.openBatchOf(ticketID)
-	if b == nil {
-		return batchTicket{}, false
+// moveTicket moves the ticket from its open batch to the end of batch toID and
+// returns it there, or nil when one of the two does not exist. A batch that
+// loses its last ticket is done, and its waiting messages follow that ticket.
+func (l *batchLedger) moveTicket(ticketID, toID string) *batchTicket {
+	from, to := l.openBatchOf(ticketID), l.batchByID(toID)
+	if from == nil || to == nil {
+		return nil
 	}
-	i := slices.IndexFunc(b.Tickets, func(t batchTicket) bool { return t.ID == ticketID })
-	t := b.Tickets[i]
-	b.Tickets = slices.Delete(b.Tickets, i, i+1)
-	if len(b.Tickets) == 0 {
-		b.Stage = batchDone
+	i := slices.IndexFunc(from.Tickets, func(t batchTicket) bool { return t.ID == ticketID })
+	t := from.Tickets[i]
+	from.Tickets = slices.Delete(from.Tickets, i, i+1)
+	to.Tickets = append(to.Tickets, t)
+	if len(from.Tickets) == 0 {
+		from.Stage = batchDone
+		l.redirectMessages(from.ID, to.ID)
 	}
-	return t, true
+	return &to.Tickets[len(to.Tickets)-1]
 }
 
 // batchJoinText is the one line a session gets when tickets join its batch.
@@ -229,19 +238,24 @@ func (l *batchLedger) queueMessage(batchID, text string, at time.Time) {
 }
 
 // absorb moves everything of another open batch into b and closes the other.
-// Messages that still wait for the other one follow the tickets.
 func (l *batchLedger) absorb(b, from *ticketBatch) {
 	b.Tickets = append(b.Tickets, from.Tickets...)
 	from.Tickets, from.Stage = nil, batchDone
+	l.redirectMessages(from.ID, b.ID)
+}
+
+// redirectMessages sends what still waits for a closed batch to the batch that
+// has its tickets now.
+func (l *batchLedger) redirectMessages(fromID, toID string) {
 	for i := range l.Outbox {
 		m := &l.Outbox[i]
-		if m.BatchID != from.ID {
+		if m.BatchID != fromID {
 			continue
 		}
-		m.BatchID = b.ID
+		m.BatchID = toID
 		// Only the ids that batchJoinText wrote: a note may name a batch too.
-		m.Text = strings.Replace(m.Text, "Batch "+from.ID+":", "Batch "+b.ID+":", 1)
-		m.Text = strings.Replace(m.Text, "batch show "+from.ID, "batch show "+b.ID, 1)
+		m.Text = strings.Replace(m.Text, "Batch "+fromID+":", "Batch "+toID+":", 1)
+		m.Text = strings.Replace(m.Text, "batch show "+fromID, "batch show "+toID, 1)
 	}
 }
 

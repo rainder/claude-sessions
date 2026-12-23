@@ -44,6 +44,8 @@ var (
 
 	// batchModels, lowest first.
 	batchModels = []string{"Sonnet", "Opus", "Fable"}
+	// batchTiers[i] asks for batchModels[i].
+	batchTiers = []string{"cx:low", "cx:medium", "cx:high"}
 
 	errBatchUsage = errors.New("wrong arguments")
 )
@@ -411,22 +413,22 @@ type batchCaller struct {
 	sessions []Session
 }
 
-// row is the caller's own session. A tmux session can hold two of them: the
-// one with the batch's session id comes first.
-func (c batchCaller) row(sessionID string) Session {
-	var own Session
+// row is the caller's own session, false when the list does not have it. A
+// tmux session can hold two of them: the one with the batch's session id comes
+// first.
+func (c batchCaller) row(sessionID string) (own Session, ok bool) {
 	for _, s := range c.sessions {
 		if tmuxSessionPart(s.Tmux) != c.tmux {
 			continue
 		}
 		if s.SessionID == sessionID {
-			return s
+			return s, true
 		}
-		if own.SessionID == "" {
-			own = s
+		if !ok {
+			own, ok = s, true
 		}
 	}
-	return own
+	return own, ok
 }
 
 // others are the live sessions but the caller's own.
@@ -448,14 +450,24 @@ func (l *batchLedger) checkFree(ticketID string, b *ticketBatch, caller batchCal
 		}
 		return nil
 	}
-	holder := b.Tmux
-	if s, ok := l.batchSession(b, caller.sessions); ok {
-		holder = tmuxSessionPart(s.Tmux)
-	} else if !b.claimIsFresh(now) {
-		return nil // an orphan
+	holder, held := tmuxSessionPart(b.Tmux), false
+	if s, ok := b.recordedSession(caller.sessions); ok {
+		holder, held = tmuxSessionPart(s.Tmux), true
 	}
 	if holder == caller.tmux {
-		return nil
+		return nil // the caller's own
+	}
+	if !held && !b.claimIsFresh(now) {
+		// An orphan. A session that never registered may still work on it.
+		others := caller.others()
+		s, ok := l.namedSession(ticketID, b.ID, others)
+		if !ok {
+			s, ok = l.batchSession(b, others)
+		}
+		if !ok {
+			return nil
+		}
+		holder = tmuxSessionPart(s.Tmux)
 	}
 	return refuseBatch("%s is in %s (%s), held by the live session %s", ticketID, b.ID, b.Stage, orDash(holder))
 }
@@ -518,18 +530,41 @@ func (l *batchLedger) begin(ids []string, caller batchCaller, snap batchSnapshot
 	if b.Stage != batchReview {
 		b.Stage = batchWorking
 	}
-	// All of it from the caller's own row, empty when there is none: what the
-	// batch holds may belong to a session that is gone.
-	row := caller.row(b.SessionID)
-	b.Tmux, b.SessionID, b.Tool, b.CWD = caller.tmux, row.SessionID, row.Tool, row.CWD
+	// From the caller's own row. Without one, what the batch holds is right
+	// only when it was the caller's already; else that session is gone.
+	if row, ok := caller.row(b.SessionID); ok || tmuxSessionPart(b.Tmux) != caller.tmux {
+		b.SessionID, b.Tool, b.CWD = row.SessionID, row.Tool, row.CWD
+	}
+	b.Tmux = caller.tmux
 	return b, nil
 }
 
-// merge absorbs a waiting batch and keeps what b does not say itself. Of two
-// models the higher one stays.
+// wantedModel is the stored model, else the one that the highest cx tier of
+// the tickets asks for, "" when no ticket has a tier.
+func (b *ticketBatch) wantedModel() string {
+	if b.Model != "" {
+		return b.Model
+	}
+	best := -1
+	for _, t := range b.Tickets {
+		best = max(best, slices.Index(batchTiers, t.Cx))
+	}
+	if best < 0 {
+		return ""
+	}
+	return batchModels[best]
+}
+
+// merge absorbs a waiting batch and keeps what b does not say itself. A model
+// that one of the two stores must not lower what the other one needs. With
+// none stored, the tiers decide at launch.
 func (l *batchLedger) merge(b, from *ticketBatch) {
-	if slices.Index(batchModels, from.Model) > slices.Index(batchModels, b.Model) {
-		b.Model = from.Model
+	if b.Model != "" || from.Model != "" {
+		one, two := b.wantedModel(), from.wantedModel()
+		if slices.Index(batchModels, two) > slices.Index(batchModels, one) {
+			one = two
+		}
+		b.Model = one
 	}
 	if b.Area == "" {
 		b.Area = from.Area
@@ -564,6 +599,7 @@ func (c *batchCmd) area(pos []string, opts map[string]string) error {
 			files = append(files, f)
 		}
 	}
+	slices.Sort(files)
 	if len(files) == 0 {
 		return batchUsageErr("--files needs a file")
 	}
@@ -592,12 +628,12 @@ func (c *batchCmd) area(pos []string, opts map[string]string) error {
 	return nil
 }
 
-// recordArea stores the area. AreaAt moves when something changed, and always
+// recordArea stores the area and the sorted files. AreaAt moves when something changed, and always
 // past every other batch's, whatever the clock says: so the second batch to
 // record always sees the first. A waiting batch has no session, so what it
 // stores is still a guess: its session gets an AreaAt when it records.
 func (l *batchLedger) recordArea(b *ticketBatch, area string, files []string, now time.Time) {
-	changed := b.Area != area || !slices.Equal(b.Files, files)
+	changed := b.Area != area || !slices.Equal(slices.Sorted(slices.Values(b.Files)), files)
 	b.Area, b.Files = area, files
 	if b.Stage == batchWaiting || (!changed && !b.AreaAt.IsZero()) {
 		return
@@ -730,17 +766,16 @@ func (c *batchCmd) moveTicket(pos []string, to, reason string) error {
 				return batchClosed(dst)
 			}
 		}
-		t, _ := l.takeTicket(id)
-		if reason != "" {
-			t.Reason = reason
-		}
 		dst := l.batchByID(to)
 		if dst == nil {
 			dst = l.newBatch("", nil)
 		}
+		t := l.moveTicket(id, dst.ID)
+		if reason != "" {
+			t.Reason = reason
+		}
 		// A started batch has a session: the ticket is its work from now on.
 		t.Joined = dst.Stage != batchWaiting
-		dst.Tickets = append(dst.Tickets, t)
 		if t.Joined {
 			l.queueMessage(dst.ID, batchJoinText(dst.ID, id), c.store.clock().UTC())
 		}
@@ -807,8 +842,21 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 		if b.Stage == batchDone && stage != batchDone {
 			return batchClosed(b)
 		}
+		if pr > 0 {
+			b.PR = pr
+		}
 		if b.Stage == batchWaiting {
-			return refuseBatch("%s is waiting, no session works on it: use batch begin, or batch move for its tickets", id)
+			if stage != batchDone {
+				return refuseBatch("%s is waiting, no session works on it: use batch begin", id)
+			}
+			// Dropped with its tickets, for example a duplicate that was closed.
+			b.Stage = batchDone
+			line := id + " done"
+			if len(b.Tickets) > 0 {
+				line += ", dropped: " + strings.Join(batchTicketIDs(b), " ")
+			}
+			lines = append(lines, line)
+			return nil
 		}
 		var left []batchTicket
 		if stage != batchWorking && b.Stage != batchDone {
@@ -826,9 +874,6 @@ func (c *batchCmd) stage(pos []string, opts map[string]string) error {
 			b.Tickets = joined
 		}
 		b.Stage = stage
-		if pr > 0 {
-			b.PR = pr
-		}
 		lines = append(lines, fmt.Sprintf("%s %s", id, stage))
 		if len(left) > 0 {
 			// No PR holds these: the next session takes them.
