@@ -180,7 +180,8 @@ What the run and FLEET follow:
   check, not proof: `generateADEvents.ts` holds many unrelated rules.
 - **[proposed] One commit per ticket**, so a bad change can be found and reverted alone.
 - **[proposed] No hostages.** A ticket that waits on an expert or a design decision, or that turns out
-  unrelated, leaves the batch with a reason. It goes back to `backlog`, and FLEET files it again.
+  unrelated, leaves the batch with a reason. It goes back to `backlog` in a
+  batch of its own, or in a batch that the session names. It is not read or filed a second time.
 - It sets `review` right before `gh pr create`. The PR body and the test plan have a part per ticket.
   Each ticket gets the PR comment.
 - After the merge, every ticket moves to `testing` and goes to its own creator. Then the batch is `done`
