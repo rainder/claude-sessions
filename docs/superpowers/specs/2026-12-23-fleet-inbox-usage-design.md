@@ -1,6 +1,6 @@
 # FLEET view: INBOX list and weekly usage bar
 
-Status: draft, waits for Andy's approval.
+Status: approved by Andy on 2026-12-23, with INBOX as the first list.
 
 ## Why
 
@@ -39,7 +39,7 @@ question.
   related tickets. Such a row shows the tag `no ticket`.
 - `source` changes the list only. `kind` still decides the confirmation step,
   `R`, `A` and push. It is not in `cardHash`.
-- Order: APPROVE, DECIDE, INBOX, SENT. Inside INBOX: priority, then oldest
+- Order: INBOX, APPROVE, DECIDE, SENT, in the TUI and on the page. Inside INBOX: priority, then oldest
   first, as in the other lists. An answered card goes to SENT.
 - An `explicit-yes` row in INBOX has a red `!`.
 - Counts: each open card counts once, in its list. The main screen's FLEET
