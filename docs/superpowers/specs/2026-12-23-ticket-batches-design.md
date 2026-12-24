@@ -102,7 +102,8 @@ would wait for ever, and filing would add new tickets to finished work (37 of 54
   empty or old snapshot does not count, and a restart starts the count again.
 - It goes to a `done` batch, so the record stays, and it is filed again when it comes back to the
   backlog. A batch that loses its last ticket is `done`.
-- A ticket that a live session is named after stays. So does one that a session had joined.
+- A ticket that a live session is named after stays. So does one that a session had joined, and one
+  without a ClickUp id: filing could not tell later that it was closed.
 
 ### The launch check
 
