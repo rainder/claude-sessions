@@ -303,6 +303,18 @@ func TestFilingAreaIsShort(t *testing.T) {
 	}
 }
 
+// The rule that Andy chose on 2026-12-24: group when in doubt, and unsure means only waiting.
+func TestFilingInstructionGroupsWhenInDoubt(t *testing.T) {
+	for _, want := range []string{"When in doubt, group", "Unsure means only that"} {
+		if !strings.Contains(batchInstruction, want) {
+			t.Errorf("the instruction does not say %q", want)
+		}
+	}
+	if strings.Contains(batchInstruction, "when you are not sure") {
+		t.Error("the instruction marks a doubtful group as unsure")
+	}
+}
+
 func TestFilingFailedReadsCount(t *testing.T) {
 	r := newRunRig(t)
 	r.addMany(15)

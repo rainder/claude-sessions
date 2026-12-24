@@ -47,16 +47,26 @@ const (
 // batchInstruction is the system prompt of the run. It replaces Claude Code's
 // own, which would add this machine's context: see claudeSystemPrompt.
 const batchInstruction = `Group software tickets that one coding session should fix in one pull request.
-The aim is fewer pull requests: one session that reads an area of the code once fixes all
-its small tickets. Put a ticket in an open batch, or with another new ticket, when
+The aim is fewer pull requests: each one has a fixed cost (checks, review, approval), so
+one session that reads an area of the code once fixes all its small tickets. Put a ticket
+in an open batch, or with another new ticket, when
 - they share a rule, a region of a file or an invariant, or one depends on the other, or
-- each fix is small and they are about the same document type, or the same processing step
-  in the same files. Their causes may differ.
-Give a ticket its own batch when it is large (a new data contract, a redesign), when it is
-only a data run without a code change, or when nothing else is in its area. The same engine
-number or customer alone is not a reason. Read the causes, not only the titles.
-A ticket that waits for an answer, a decision or another team stays alone: give it its own
-batch, set unsure, and put nothing with it. Do the same when you are not sure.
+- one repairs, extends or follows up the other, or
+- each fix is small and they are in the same area: the same document type, the same
+  processing step or the same feature. Their causes and functions may differ.
+When in doubt, group: a missed group costs more than a loose one. First look at the
+tickets that a ticket names in its text, then at the open batches of its area, then at the
+other new tickets. A named ticket is a hint, not a reason by itself.
+Give a ticket its own batch only when it is large (a new data contract, a redesign, a big
+feature), when it is only a data run without a code change, or when nothing else is in its
+area. Do not put a small fix with a large ticket. The same engine number or customer alone
+is not a reason. Read the causes, not only the titles.
+A ticket that cannot start yet, because its text says that it waits for an answer, a
+decision or another team, stays alone: give it its own batch, set unsure, and put nothing
+with it. Unsure means only that. Do not set it because you doubt the group. A ticket that
+waits only for a ticket of an open batch, or for another new ticket, is not waiting: put it
+in that batch, because one session does both in order. But when that other ticket is large
+or unsure itself, both stay alone, and the one that waits is unsure too.
 Answer with one JSON object and nothing else:
 {"tickets":[{"id":"DR-1","batch":"b7","area":"<layer>: <mechanism>","files":["path"],
 "reason":"one sentence","unsure":false}]}
