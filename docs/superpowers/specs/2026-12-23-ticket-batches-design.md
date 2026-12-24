@@ -146,8 +146,8 @@ ledger is the memory.
    number, title, tags, status and description. No other ClickUp call is made for filing (429 risk). A
    ticket that is not in `backlog` is skipped.
 4. **Decide.** The run compares the tickets with the open batches (fix area, files) and gives a batch and
-   a one-line reason for each. Older tickets are not read again. When unsure, the ticket gets its own
-   batch and a flag.
+   a one-line reason for each. Older tickets are not read again. A ticket that cannot start yet gets its
+   own batch and a flag.
 5. **Record.** The ledger is written, the trigger file is deleted, and FLEET gets one line: ticket, batch,
    stage, flag. The reason stays in the ledger (`batch show`), because a ticket's text can steer its words
    and FLEET reads the line as input. **FLEET still decides what starts and when.**
@@ -168,13 +168,16 @@ ledger is the memory.
 
 What the run and FLEET follow:
 
-- Tickets belong together when they share a rule, a file region or an invariant, or when one depends on
-  another in the same area. The same engine is a tie-breaker (it saves a re-read), not a reason.
-- **[Andy, 2026-12-23]** Small fixes also belong together when they are about the same document type, or
-  the same processing step in the same files, even with different causes. On the 19 tickets that both
-  trials had, this gave 13 batches and the first rule 18.
-- A ticket that waits for an answer, a decision or another team stays alone, marked unsure. Filing adds
-  nothing to a batch with an unsure ticket that no session has yet. A `batch move` to a batch clears the mark.
+- Tickets belong together when they share a rule, a file region or an invariant, when one depends on
+  another, or when one repairs or follows up another. The same engine alone is not a reason.
+- **[Andy, 2026-12-24]** When in doubt, group. Small fixes belong together when they are in the same area:
+  the same document type, processing step or feature, even with different causes and functions. On 300
+  merged tickets this gave 154 batches, and the rule of 2026-12-23 gave 216.
+- A ticket gets its own batch when it is large, when it is only a data run, or when nothing else is in its
+  area. A small fix does not go with a large ticket.
+- A ticket that waits for an answer, a decision or another team stays alone, marked unsure. Unsure means
+  only that. A ticket that waits only for a ticket of an open batch joins that batch. Filing adds nothing
+  to a batch with an unsure ticket that no session has yet. A `batch move` to a batch clears the mark.
 - **[Andy]** No limit on the number of tickets. Tiers can be mixed. This replaces "up to 3 tickets",
   "same model tier" and "each ticket gets its own PR" in FLEET's `standing-rules.md`.
 - Not filed: BIPs, tickets for other repositories, date tickets (Ruslan), `parked` or `blocked` tickets,
