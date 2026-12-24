@@ -176,7 +176,9 @@ What the run and FLEET follow:
 - A ticket gets its own batch when it is large, when it is only a data run, or when nothing else is in its
   area. A small fix does not go with a large ticket.
 - A ticket that waits for an answer, a decision or another team stays alone, marked unsure. Unsure means
-  only that. A ticket that waits only for a ticket of an open batch joins that batch. Filing adds nothing
+  only that for the run. A ticket that waits only for a ticket of an open batch joins that batch, except
+  when that ticket is large or unsure itself: then it stays alone and is unsure too. The code also marks a
+  ticket when the run names a batch it cannot join, or gives bad answers three times. Filing adds nothing
   to a batch with an unsure ticket that no session has yet. A `batch move` to a batch clears the mark.
 - **[Andy]** No limit on the number of tickets. Tiers can be mixed. This replaces "up to 3 tickets",
   "same model tier" and "each ticket gets its own PR" in FLEET's `standing-rules.md`.

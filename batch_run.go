@@ -65,7 +65,8 @@ A ticket that cannot start yet, because its text says that it waits for an answe
 decision or another team, stays alone: give it its own batch, set unsure, and put nothing
 with it. Unsure means only that. Do not set it because you doubt the group. A ticket that
 waits only for a ticket of an open batch, or for another new ticket, is not waiting: put it
-in that batch, because one session does both in order.
+in that batch, because one session does both in order. But when that other ticket is large
+or unsure itself, both stay alone, and the one that waits is unsure too.
 Answer with one JSON object and nothing else:
 {"tickets":[{"id":"DR-1","batch":"b7","area":"<layer>: <mechanism>","files":["path"],
 "reason":"one sentence","unsure":false}]}
