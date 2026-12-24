@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -119,7 +120,8 @@ func (s *server) batchTick() {
 	if !ok {
 		return
 	}
-	if len(seen.Outbox) == 0 && len(d.stuck) == 0 && !slices.ContainsFunc(seen.Batches, func(b ticketBatch) bool { return b.started() }) {
+	stale := d.staleTickets(seen)
+	if len(stale) == 0 && len(seen.Outbox) == 0 && len(d.stuck) == 0 && !slices.ContainsFunc(seen.Batches, func(b ticketBatch) bool { return b.started() }) {
 		return
 	}
 	sessions, err := s.collectLocal()
@@ -170,6 +172,13 @@ func (s *server) batchTick() {
 	for from, to := range moved { // written now
 		delete(moves, to) // back to an earlier conversation: no cycle
 		moves[from] = to
+	}
+
+	if len(stale) > 0 {
+		var from []string
+		if update(func(l *batchLedger) bool { from = l.dropStale(stale, sessions); return len(from) > 0 }) && len(from) > 0 {
+			d.logf("stale tickets=%d batches=%s", len(from), strings.Join(from, ","))
+		}
 	}
 
 	s.submitStuck(sessions)

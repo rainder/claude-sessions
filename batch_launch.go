@@ -69,6 +69,7 @@ type batchDeps struct {
 	sent  []batchMessage        // typed, but still in the ledger
 	pids  map[string]int        // session id -> its PID when the loop last saw it
 	moves sessionMoves          // the ids that the loop replaced
+	stale batchStale            // tickets that left the backlog
 	stuck map[string]batchStuck // target -> the message whose Enter did not take
 	filer batchFiler            // batch_filer.go
 	spawn func(run func())      // starts the filing run; nil = a goroutine

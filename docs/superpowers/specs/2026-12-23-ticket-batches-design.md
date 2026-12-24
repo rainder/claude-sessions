@@ -91,6 +91,20 @@ A ticket is in at most one open batch. A batch of one is normal.
 - `migrate` and resume change the tmux name, so a session is live when its tmux name **or** its session
   id matches.
 
+### Tickets that moved on
+
+A session can take a ticket without `batch begin`, and a ticket can be finished elsewhere. Its entry
+would wait for ever, and filing would add new tickets to finished work (37 of 54 on 2026-12-24).
+
+- The server loop compares each waiting ticket with the snapshot of the backlog poll. It makes no
+  ClickUp call of its own.
+- A ticket that two good polls, at least 30 minutes apart, did not hold leaves its waiting batch. An
+  empty or old snapshot does not count, and a restart starts the count again.
+- It goes to a `done` batch, so the record stays, and it is filed again when it comes back to the
+  backlog. A batch that loses its last ticket is `done`.
+- A ticket that a live session is named after stays. So does one that a session had joined, and one
+  without a ClickUp id: filing could not tell later that it was closed.
+
 ### The launch check
 
 - It applies only when the prompt is a pickup: a bare `DR-n`, or `/pickup-next-ticket` followed by one
