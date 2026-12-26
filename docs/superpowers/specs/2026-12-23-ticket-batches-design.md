@@ -143,6 +143,8 @@ would wait for ever, and filing would add new tickets to finished work (37 of 54
    does not name goes to a new waiting batch, and FLEET gets one line about it.
 4. `batch move` does not take a joined ticket from a live session, because nothing would tell it. That
    session releases it with `batch leave`.
+   A move to the started batch that already holds a ticket which is not joined (the filing run put it
+   there) joins it, and the session gets the usual line (2026-12-26).
 5. A message holds only text that the server made. The findings of a handover are stored on the batch,
    at most 10, and `batch show` prints them as data from another session.
 
