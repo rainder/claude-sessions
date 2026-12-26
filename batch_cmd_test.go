@@ -347,6 +347,19 @@ func TestBatchMoveJoinsOwnStartedBatch(t *testing.T) {
 	}
 }
 
+// A ticket that left before its join message went out: the session must not
+// start on it.
+func TestBatchLeaveDropsPendingJoin(t *testing.T) {
+	r := newBatchRig(t)
+	r.seed(ticketBatch{Stage: batchWorking, Tickets: []batchTicket{joined("DR-1"), filed("DR-2"), filed("DR-3")}})
+	r.ok("move", "DR-2", "--to", "b1")
+	r.ok("move", "DR-3", "--to", "b1")
+	r.ok("leave", "DR-2", "--reason", "x")
+	if got := r.outbox(); len(got) != 1 || got[0].Text != batchJoinText("b1", "DR-3") {
+		t.Fatalf("outbox = %+v", got)
+	}
+}
+
 // A move to a batch settles where an unsure ticket belongs.
 func TestBatchMoveClearsUnsure(t *testing.T) {
 	r := newBatchRig(t)

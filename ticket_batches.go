@@ -314,6 +314,8 @@ func (l *batchLedger) moveTicket(ticketID, toID string) *batchTicket {
 		to.addNotes(from.Notes...)
 		from.Notes = nil
 		l.redirectMessages(from.ID, to.ID)
+	} else {
+		l.dropLeftJoins(from)
 	}
 	return &to.Tickets[len(to.Tickets)-1]
 }
