@@ -26,6 +26,7 @@ const batchUsage = `usage: claude-sessions batch COMMAND
   handover bN --to bM --note TEXT
   leave DR-n --reason TEXT [--to bM]
   move DR-n --to bM|new
+      to a started bM, also the one that holds it: its session gets the ticket
   model bN Fable|Opus|Sonnet|none
   stage bN working|review|done [--tickets DR-1,DR-2] [--pr N]
       review and done need --tickets: the tickets that the session worked on.
@@ -858,7 +859,16 @@ func (c *batchCmd) moveTicket(pos []string, to, reason string, check func(*ticke
 			return refuseBatch("%s is not in an open batch", id)
 		}
 		if to == from.ID {
-			return refuseBatch("%s is already in %s", id, to)
+			t := &from.Tickets[slices.Index(batchTicketIDs(from), id)]
+			// The filing run put it there, and its session has not got it yet. A
+			// leave (it has a reason) gives a ticket away, so it never joins one.
+			if t.Joined || reason != "" || from.Stage == batchWaiting || !from.canJoin() {
+				return refuseBatch("%s is already in %s", id, to)
+			}
+			t.Joined, t.Flag = true, false
+			l.queueMessage(to, batchJoinText(to, id), c.store.clock().UTC())
+			line = fmt.Sprintf("%s joined %s (%s)", id, to, from.Stage)
+			return nil
 		}
 		if to != "" {
 			if dst, err := l.openBatch(to); err != nil {

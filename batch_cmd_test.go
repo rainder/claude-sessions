@@ -306,6 +306,7 @@ func TestBatchMove(t *testing.T) {
 	)
 	r.refused(1, "b3 is in review", "move", "DR-1", "--to", "b3")
 	r.refused(1, "DR-1 is already in b1", "move", "DR-1", "--to", "b1")
+	r.refused(1, "DR-3 is already in b2", "move", "DR-3", "--to", "b2") // waiting: nobody to join
 	r.refused(1, "no batch b9", "move", "DR-1", "--to", "b9")
 	r.refused(2, "usage", "move", "DR-1")
 	r.refused(2, "usage", "move", "DR-1", "--to", "somewhere")
@@ -323,6 +324,27 @@ func TestBatchMove(t *testing.T) {
 	}
 	r.ok("move", "DR-3", "--to", "new")
 	r.want("b4", batchWaiting, "DR-3")
+}
+
+// The filing run can put a ticket in a started batch. A move to that same batch
+// gives it to the session, once.
+func TestBatchMoveJoinsOwnStartedBatch(t *testing.T) {
+	for _, stage := range []batchStage{batchStarting, batchWorking} {
+		t.Run(string(stage), func(t *testing.T) {
+			r := newBatchRig(t)
+			r.seed(ticketBatch{Stage: stage, Tickets: []batchTicket{joined("DR-1"), {ID: "DR-2", Flag: true, Reason: "same guide"}, filed("DR-3")}})
+			r.refused(1, "DR-2 is already in b1", "leave", "DR-2", "--reason", "x", "--to", "b1")
+			r.ok("move", "DR-2", "--to", "b1")
+			b := r.want("b1", stage, "DR-1+ DR-2+ DR-3")
+			if b.Tickets[1].Flag || b.Tickets[1].Reason != "same guide" {
+				t.Errorf("ticket = %+v", b.Tickets[1])
+			}
+			r.refused(1, "DR-2 is already in b1", "move", "DR-2", "--to", "b1")
+			if got := r.outbox(); len(got) != 1 || got[0].BatchID != "b1" || got[0].Text != batchJoinText("b1", "DR-2") {
+				t.Fatalf("outbox = %+v", got)
+			}
+		})
+	}
 }
 
 // A move to a batch settles where an unsure ticket belongs.
