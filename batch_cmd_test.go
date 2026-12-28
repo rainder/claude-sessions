@@ -1152,7 +1152,7 @@ func TestBatchStageNamesTheTickets(t *testing.T) {
 				t.Errorf("printed %q", out)
 			}
 			want := []batchMessage{
-				{BatchID: "b1", At: r.now, Text: batchJoinText("b1", "DR-3", "DR-1")},
+				{BatchID: "b1", At: r.now, Text: batchJoinText("b1", "DR-1")},
 				{At: r.now, Text: "[batches] b1 (" + string(stage) + ") without DR-3 → b2 (waiting)"},
 			}
 			if got := r.outbox(); !reflect.DeepEqual(got, want) {

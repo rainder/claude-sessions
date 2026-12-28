@@ -63,16 +63,19 @@ type batchDeps struct {
 	resume func(tool, sessionID, cwd, tmux string) (string, error) // nil = resumeSessionAt
 
 	// The rest is the server loop's (batch_worker.go).
-	sleep func(time.Duration)   // nil = time.Sleep
-	logMu sync.Mutex            // guards logAt: the filing runs beside the tick
-	logAt map[string]time.Time  // last log line per key
-	sent  []batchMessage        // typed, but still in the ledger
-	pids  map[string]int        // session id -> its PID when the loop last saw it
-	moves sessionMoves          // the ids that the loop replaced
-	stale batchStale            // tickets that left the backlog
-	stuck map[string]batchStuck // target -> the message whose Enter did not take
-	filer batchFiler            // batch_filer.go
-	spawn func(run func())      // starts the filing run; nil = a goroutine
+	sleep   func(time.Duration)                             // nil = time.Sleep
+	logMu   sync.Mutex                                      // guards logAt: the filing runs beside the tick
+	logAt   map[string]time.Time                            // last log line per key
+	sent    []batchMessage                                  // typed, but still in the ledger
+	pids    map[string]int                                  // session id -> its PID when the loop last saw it
+	moves   sessionMoves                                    // the ids that the loop replaced
+	stale   batchStale                                      // tickets that left the backlog
+	prs     func(repo string, pages int) ([]batchPR, error) // nil = GitHub is not asked
+	prsAt   time.Time                                       // when it was asked last
+	prsRead bool                                            // one whole answer is in the ledger since the start
+	stuck   map[string]batchStuck                           // target -> the message whose Enter did not take
+	filer   batchFiler                                      // batch_filer.go
+	spawn   func(run func())                                // starts the filing run; nil = a goroutine
 }
 
 func (d *batchDeps) loadConfig() (batchConfig, error) {

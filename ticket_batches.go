@@ -330,13 +330,22 @@ func batchJoinText(batchID string, ticketIDs ...string) string {
 // batchJoinedRe finds the ticket ids in it.
 var batchJoinedRe = regexp.MustCompile(`DR-\d+`)
 
-// dropLeftJoins removes the join messages of a batch that name none of its
-// tickets any more: its session must not start on those.
+// dropLeftJoins takes the tickets that left a batch out of its join messages,
+// and removes a message that names none any more: its session must not start on
+// those.
 func (l *batchLedger) dropLeftJoins(b *ticketBatch) {
 	ids := batchTicketIDs(b)
 	l.Outbox = slices.DeleteFunc(l.Outbox, func(m batchMessage) bool {
 		return m.BatchID == b.ID && !slices.ContainsFunc(batchJoinedRe.FindAllString(m.Text, -1), func(id string) bool { return slices.Contains(ids, id) })
 	})
+	for i, m := range l.Outbox {
+		named := batchJoinedRe.FindAllString(m.Text, -1)
+		if m.BatchID != b.ID || m.Text != batchJoinText(b.ID, named...) {
+			continue
+		}
+		named = slices.DeleteFunc(named, func(id string) bool { return !slices.Contains(ids, id) })
+		l.Outbox[i].Text = batchJoinText(b.ID, named...)
+	}
 }
 
 func (l *batchLedger) queueMessage(batchID, text string, at time.Time) {

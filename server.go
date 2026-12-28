@@ -2720,6 +2720,7 @@ func cmdServer(args []string) int {
 	go s.runClickupEvents()
 	// Ticket batches: follows their live sessions and types the waiting
 	// messages. A tick without a ledger is one failed open.
+	s.batches.prs = fetchBatchPRs
 	go s.runBatches()
 	// Permission-prompt events for FLEET: off until blocked-events.json
 	// enables them; same one-stat cost while off.
