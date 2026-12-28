@@ -121,7 +121,7 @@ func (s *server) batchTick() {
 		return
 	}
 	stale := d.staleTickets(seen)
-	prs := d.shippedPRs(seen, cfg)
+	prs, whole := d.shippedPRs(seen, cfg)
 	if len(stale) == 0 && len(seen.Outbox) == 0 && len(d.stuck) == 0 && !slices.ContainsFunc(seen.Batches, func(b ticketBatch) bool { return b.started() }) {
 		return
 	}
@@ -184,8 +184,11 @@ func (s *server) batchTick() {
 	if len(prs) > 0 {
 		var ids []string
 		follow := func(l *batchLedger) bool { ids = l.followPRs(prs, d.store.clock().UTC()); return len(ids) > 0 }
-		if update(follow) && len(ids) > 0 {
-			d.logf("pull requests moved batches=%s", strings.Join(ids, ","))
+		if update(follow) {
+			d.prsRead = d.prsRead || whole
+			if len(ids) > 0 {
+				d.logf("pull requests moved batches=%s", strings.Join(ids, ","))
+			}
 		}
 	}
 

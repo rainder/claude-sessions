@@ -72,7 +72,7 @@ type batchDeps struct {
 	stale   batchStale                                      // tickets that left the backlog
 	prs     func(repo string, pages int) ([]batchPR, error) // nil = GitHub is not asked
 	prsAt   time.Time                                       // when it was asked last
-	prsRead bool                                            // it has answered since the start
+	prsRead bool                                            // one whole answer is in the ledger since the start
 	stuck   map[string]batchStuck                           // target -> the message whose Enter did not take
 	filer   batchFiler                                      // batch_filer.go
 	spawn   func(run func())                                // starts the filing run; nil = a goroutine

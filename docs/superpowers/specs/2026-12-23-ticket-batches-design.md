@@ -110,14 +110,15 @@ would wait for ever, and filing would add new tickets to finished work (37 of 54
 A session can open and merge a PR without `batch stage`. On 2026-12-28 most `working` batches had their
 PRs out already, and went on taking new tickets.
 
-- Every 5 minutes the server loop asks GitHub (`gh`, one call) for the account's newest PRs into
-  `develop`. A PR ships the tickets in the `(DR-n)` that ends its title or a commit subject, else the
+- Every 5 minutes the server loop asks GitHub (`gh`, one call) for the account's open and newest merged
+  PRs into `develop`. A PR ships the tickets in the `(DR-n)` that ends its title or a commit subject, else the
   one in its branch name.
 - A ticket with a PR is joined. When every joined ticket of a batch has one, the batch goes to `review`,
   or to `done` when all are merged. Tickets that nobody worked on move to a new waiting batch.
 - While another joined ticket has no PR, the batch stays `working`, and only its merged tickets leave,
   into a `done` batch.
-- A draft, or a PR younger than 10 minutes, changes nothing: the session is still at it. A PR that merged
+- A draft, or a PR younger than 10 minutes, changes nothing: the session is still at it, so its ticket is joined and keeps the batch
+  `working`. A batch whose launch is under way is left alone. A PR that merged
   before the ticket was filed does not count.
 
 ### The launch check

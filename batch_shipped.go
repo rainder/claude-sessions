@@ -19,9 +19,9 @@ import (
 const (
 	batchPREvery      = 5 * time.Minute  // GitHub is asked this often
 	batchPRGrace      = 10 * time.Minute // a session has this long to report its new PR itself
-	batchPRTimeout    = 20 * time.Second
-	batchPRFirstPages = 6         // about four days
-	batchPRBase       = "develop" // a promotion PR goes elsewhere and names everybody's tickets
+	batchPRTimeout    = 20 * time.Second // per page
+	batchPRFirstPages = 6                // about four days
+	batchPRBase       = "develop"        // a promotion PR goes elsewhere and names everybody's tickets
 )
 
 // batchPR is a PR and the tickets it ships.
@@ -33,9 +33,26 @@ type batchPR struct {
 	Tickets        []string
 }
 
-const batchPRQuery = `query($after:String){viewer{pullRequests(first:60,after:$after,states:[OPEN,MERGED],orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{endCursor} nodes{` +
-	`number title headRefName baseRefName isDraft state createdAt mergedAt repository{name} ` +
-	`commits(last:100){nodes{commit{messageHeadline}}}}}}}`
+const batchPRFields = `number title headRefName baseRefName isDraft state createdAt mergedAt repository{name} ` +
+	`commits(last:100){nodes{commit{messageHeadline}}}`
+
+// Every answer has all open PRs: a ticket with an open one is not done.
+const batchPRQuery = `query($after:String){viewer{` +
+	`open:pullRequests(first:100,states:OPEN,orderBy:{field:CREATED_AT,direction:DESC}){nodes{` + batchPRFields + `}} ` +
+	`merged:pullRequests(first:60,after:$after,states:MERGED,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{endCursor} nodes{` + batchPRFields + `}}}}`
+
+type batchPRNode struct {
+	Number                                 int
+	Title, HeadRefName, BaseRefName, State string
+	IsDraft                                bool
+	CreatedAt, MergedAt                    time.Time
+	Repository                             struct{ Name string }
+	Commits                                struct {
+		Nodes []struct {
+			Commit struct{ MessageHeadline string }
+		}
+	}
+}
 
 var (
 	batchPRListRe   = regexp.MustCompile(`\(([^()]*DR-\d+[^()]*)\)\s*$`)
@@ -68,20 +85,9 @@ func parseBatchPRs(data []byte, repo string) (prs []batchPR, next string, err er
 	var a struct {
 		Data struct {
 			Viewer struct {
-				PullRequests struct {
+				Open, Merged struct {
 					PageInfo struct{ EndCursor string }
-					Nodes    []struct {
-						Number                                 int
-						Title, HeadRefName, BaseRefName, State string
-						IsDraft                                bool
-						CreatedAt, MergedAt                    time.Time
-						Repository                             struct{ Name string }
-						Commits                                struct {
-							Nodes []struct {
-								Commit struct{ MessageHeadline string }
-							}
-						}
-					}
+					Nodes    []batchPRNode
 				}
 			}
 		}
@@ -89,7 +95,7 @@ func parseBatchPRs(data []byte, repo string) (prs []batchPR, next string, err er
 	if err := json.Unmarshal(data, &a); err != nil {
 		return nil, "", errors.New("answer cannot be decoded")
 	}
-	for _, n := range a.Data.Viewer.PullRequests.Nodes {
+	for _, n := range slices.Concat(a.Data.Viewer.Open.Nodes, a.Data.Viewer.Merged.Nodes) {
 		merged := n.State == "MERGED"
 		if n.Repository.Name != repo || n.BaseRefName != batchPRBase || !merged && n.State != "OPEN" {
 			continue
@@ -100,14 +106,13 @@ func parseBatchPRs(data []byte, repo string) (prs []batchPR, next string, err er
 		}
 		prs = append(prs, batchPR{n.Number, merged, n.IsDraft, n.CreatedAt, n.MergedAt, batchPRTickets(n.HeadRefName, subjects)})
 	}
-	return prs, a.Data.Viewer.PullRequests.PageInfo.EndCursor, nil
+	return prs, a.Data.Viewer.Merged.PageInfo.EndCursor, nil
 }
 
-// fetchBatchPRs asks GitHub for the newest PRs of the account that gh uses, 60
-// to a page.
+// fetchBatchPRs asks GitHub for the PRs of the account that gh uses: the open
+// ones and the newest merged ones, 60 to a page. With an error it returns the
+// pages before it.
 func fetchBatchPRs(repo string, pages int) ([]batchPR, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), batchPRTimeout)
-	defer cancel()
 	var all []batchPR
 	after := ""
 	for range pages {
@@ -115,13 +120,15 @@ func fetchBatchPRs(repo string, pages int) ([]batchPR, error) {
 		if after != "" {
 			args = append(args, "-f", "after="+after)
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), batchPRTimeout)
 		out, err := exec.CommandContext(ctx, "gh", args...).Output()
+		cancel()
 		if err != nil {
-			return nil, err
+			return all, err
 		}
 		prs, next, err := parseBatchPRs(out, repo)
 		if err != nil {
-			return nil, err
+			return all, err
 		}
 		all = append(all, prs...)
 		if after = next; after == "" {
@@ -132,12 +139,12 @@ func fetchBatchPRs(repo string, pages int) ([]batchPR, error) {
 }
 
 // shippedPRs asks at most once per batchPREvery, and only while a batch is
-// started. The first good answer after a start reaches further back.
-func (d *batchDeps) shippedPRs(l batchLedger, cfg batchConfig) []batchPR {
+// started. Until one answer is in the ledger it reaches further back.
+func (d *batchDeps) shippedPRs(l batchLedger, cfg batchConfig) (prs []batchPR, whole bool) {
 	now := d.store.clock()
 	if d.prs == nil || now.Sub(d.prsAt) < batchPREvery ||
 		!slices.ContainsFunc(l.Batches, func(b ticketBatch) bool { return b.started() }) {
-		return nil
+		return nil, false
 	}
 	d.prsAt = now
 	pages := 1
@@ -147,29 +154,27 @@ func (d *batchDeps) shippedPRs(l batchLedger, cfg batchConfig) []batchPR {
 	prs, err := d.prs(filepath.Base(cfg.Dir), pages)
 	if err != nil {
 		d.logErr("pull requests cannot be read", err)
-		return nil
 	}
-	d.prsRead = true
-	return prs
+	return prs, err == nil
 }
 
-// shippedBy is the PR that has the ticket. An open one wins: the ticket is not
+// shippedBy is the PR that has the ticket; atWork = its session is still at it. An open one wins: the ticket is not
 // done while it has one. A draft or a brand new one says that the session is
 // still at it. One that merged before the ticket was filed is older work.
-func (b *ticketBatch) shippedBy(t batchTicket, prs []batchPR, now time.Time) (pr batchPR, ok bool) {
+func (b *ticketBatch) shippedBy(t batchTicket, prs []batchPR, now time.Time) (pr batchPR, ok, atWork bool) {
 	for _, p := range prs {
 		mine := slices.Contains(p.Tickets, t.ID) || t.Joined && b.Stage == batchReview && b.PR == p.Number
 		if !mine || p.Merged && !p.Merge.After(t.FiledAt) {
 			continue
 		}
 		if !p.Merged && (p.Draft || now.Sub(p.Created) < batchPRGrace) {
-			return batchPR{}, false
+			return batchPR{}, false, true
 		}
 		if !ok || pr.Merged && !p.Merged || pr.Merged == p.Merged && p.Number > pr.Number {
 			pr, ok = p, true
 		}
 	}
-	return pr, ok
+	return pr, ok, false
 }
 
 // followPRs brings the started batches in line with GitHub. A ticket with a PR
@@ -180,15 +185,15 @@ func (b *ticketBatch) shippedBy(t batchTicket, prs []batchPR, now time.Time) (pr
 func (l *batchLedger) followPRs(prs []batchPR, now time.Time) (changed []string) {
 	for i := range len(l.Batches) { // newBatchFrom appends, and can move the slice
 		b := &l.Batches[i]
-		if !b.started() {
+		if !b.started() || b.claimIsFresh(now) { // a launch has its tickets in a prompt already
 			continue
 		}
 		var merged, open, busy, idle []batchTicket
 		pr, touched := 0, false
 		mergedPR := 0
 		for _, t := range b.Tickets {
-			p, ok := b.shippedBy(t, prs, now)
-			if ok && !t.Joined {
+			p, ok, atWork := b.shippedBy(t, prs, now)
+			if (ok || atWork) && !t.Joined {
 				t.Joined, t.Flag, touched = true, false, true
 			}
 			switch {
@@ -202,7 +207,7 @@ func (l *batchLedger) followPRs(prs []batchPR, now time.Time) (changed []string)
 				idle = append(idle, t)
 			}
 		}
-		if len(merged)+len(open) == 0 {
+		if len(merged)+len(open) == 0 && !touched {
 			continue
 		}
 		id := b.ID
