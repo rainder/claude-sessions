@@ -226,6 +226,9 @@ func scanCostIncremental(path string) (cost float64, tokens int) {
 		}
 	}
 	e.offset = off
+	if costSaveDue(e) {
+		saveCostEntry(path, f, e)
+	}
 	return e.costUSD, e.tokens
 }
 

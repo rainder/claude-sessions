@@ -19,14 +19,25 @@ import (
 // transcript from its first byte: tens of GB on a busy host, during which
 // GET /sessions has no list to serve and the host reads as unreachable.
 //
-// One file per transcript, written by scanCostIncremental each time another
-// costSaveStep bytes have been counted, so a restart re-reads at most that much
-// of each file and a short transcript is never stored. Best effort: a missing,
+// One file per transcript, written by scanCostIncremental every costSaveStep
+// bytes of a long scan and, after a scan, once costSaveDue. Small files matter:
+// a busy host has thousands of finished subagent transcripts that add up to
+// gigabytes. Best effort: a missing,
 // torn or outdated file only costs the full scan. No lock: the server and a TUI
 // on one host may both write, each a whole valid file (temp-then-rename).
 
 // costSaveStep is a var so tests can shorten it.
 var costSaveStep int64 = 16 << 20
+
+// costSaveMin is the growth below which a finished scan is not worth a write.
+const costSaveMin = 256 << 10
+
+// costSaveDue reports whether the bytes counted since the last save are an
+// eighth of the file, within costSaveMin and costSaveStep. The share keeps a
+// growing transcript, whose dedup set is written whole, from a write per tick.
+func costSaveDue(e *costCacheEntry) bool {
+	return e.offset-e.savedOffset >= min(costSaveStep, max(costSaveMin, e.offset/8))
+}
 
 const (
 	costStoreMaxAge = 30 * 24 * time.Hour

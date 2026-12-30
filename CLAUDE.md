@@ -71,7 +71,7 @@ answered with the last good list, at most 60s old. Everything else uses
 `cachedSessions`. `invalidateSessions` drops the list, so a killed row never
 returns that way.
 Claude cost totals are saved per transcript under `cost-cache/` in the state
-directory (cost_store.go, every 16 MB counted), so a restart does not re-read
+directory (cost_store.go; `costSaveDue`, so finished subagent files too), so a restart does not re-read
 every transcript before the first list. A changed price table, a rewritten or
 shrunk file, or a torn store file means a full scan.
 Previews: identical overlapping `GET .../preview` requests share one load

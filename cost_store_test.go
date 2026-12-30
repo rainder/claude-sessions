@@ -119,3 +119,22 @@ func TestScanCostDoesNotRescanAfterWaitingForTheLock(t *testing.T) {
 		t.Fatalf("cost = %v, want the other scan's 999 (it rescanned the file)", c)
 	}
 }
+
+func TestCostSaveDue(t *testing.T) {
+	const mb = 1 << 20
+	for _, c := range []struct {
+		saved, offset int64
+		want          bool
+	}{
+		{0, costSaveMin - 1, false},
+		{0, costSaveMin, true}, // a small finished subagent transcript
+		{8 * mb, 8*mb + costSaveMin, false},
+		{8 * mb, 10 * mb, true},
+		{4000 * mb, 4015 * mb, false},
+		{4000 * mb, 4016 * mb, true},
+	} {
+		if got := costSaveDue(&costCacheEntry{savedOffset: c.saved, offset: c.offset}); got != c.want {
+			t.Errorf("saved %d, offset %d: due = %v, want %v", c.saved, c.offset, got, c.want)
+		}
+	}
+}
