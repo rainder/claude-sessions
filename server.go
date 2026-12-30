@@ -874,6 +874,67 @@ func (s *server) cachedSessions() ([]Session, error) {
 	}
 }
 
+// sessionsStaleWait is how long GET /sessions waits for a fresh collection
+// before it answers with the last good one. It must stay well under the
+// client's 5s timeout (FetchRemote): past that the host reads as unreachable.
+// A var so tests can shorten it.
+var sessionsStaleWait = 2 * time.Second
+
+// sessionsStaleMax is the oldest list GET /sessions may still answer with. Past
+// it the request waits, so a collection that is wedged for good shows up as
+// unreachable instead of as a frozen list.
+const sessionsStaleMax = 60 * time.Second
+
+// recentSessions returns the cached list if it is at most sessionsStaleMax old.
+// invalidateSessions drops the list, so a killed or migrated row never comes
+// back through here.
+func (c *sessionCache) recentSessions() ([]Session, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || c.timeNow().Sub(c.completedAt) > sessionsStaleMax {
+		return nil, false
+	}
+	return c.sessions, true
+}
+
+// sessionsOrRecent is cachedSessions for a display-only reader: when the
+// refresh is slow or fails (an overloaded host), it answers with the last good
+// list while the refresh carries on for the next poll. Callers that act on the
+// list keep using cachedSessions.
+func (s *server) sessionsOrRecent() ([]Session, error) {
+	cache := &s.sessionCache
+	if _, ok := cache.recentSessions(); !ok {
+		return s.cachedSessions()
+	}
+	type result struct {
+		sessions []Session
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		sessions, err := s.cachedSessions()
+		done <- result{sessions, err}
+	}()
+	timer := time.NewTimer(sessionsStaleWait)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		if r.err != nil {
+			if recent, ok := cache.recentSessions(); ok {
+				return recent, nil
+			}
+		}
+		return r.sessions, r.err
+	case <-timer.C:
+		// Read again: the list may have been invalidated or aged out meanwhile.
+		if recent, ok := cache.recentSessions(); ok {
+			return recent, nil
+		}
+		r := <-done
+		return r.sessions, r.err
+	}
+}
+
 func (s *server) invalidateSessions() {
 	cache := &s.sessionCache
 	cache.mu.Lock()
@@ -1146,7 +1207,7 @@ func (s *server) sessions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	sessions, err := s.cachedSessions()
+	sessions, err := s.sessionsOrRecent()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

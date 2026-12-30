@@ -354,6 +354,12 @@ func (s *systemdService) Render(cfg serviceConfig) string {
 	// which is all server.go's own "listening on" line needs — that already
 	// goes to stderr.
 	b.WriteString("StandardOutput=null\n")
+	// CPUWeight: every tmux session's processes sit in a sibling cgroup with the
+	// default weight of 100, so on an overloaded host this server would get one
+	// share among dozens and miss its clients' 5s timeout. It is a share, not a
+	// reservation: it costs nothing while the host is idle, and does not lift a
+	// CPUQuota set on the user slice.
+	b.WriteString("CPUWeight=1000\n")
 	// Restart=always covers the boot race where this starts before tailscaled;
 	// RestartSec=5 keeps the default start limit (5 in 10s) from tripping
 	// before it converges.

@@ -280,6 +280,7 @@ ExecStart="/home/andy/.local/bin/claude-sessions" "-s" "--port" "8765" "--bind" 
 Environment="PATH=/home/andy/.local/bin:/usr/bin:/bin"
 Environment="TMPDIR=/home/andy/tmp"
 StandardOutput=null
+CPUWeight=1000
 Restart=always
 RestartSec=5
 
@@ -325,6 +326,7 @@ Description=claude-sessions server
 ExecStart="/home/andy/.local/bin/claude-sessions" "-s" "--port" "8765" "--bind" "tailscale"
 Environment="PATH=/home/andy/.local/bin:/usr/bin:/bin"
 StandardOutput=null
+CPUWeight=1000
 Restart=always
 RestartSec=5
 
