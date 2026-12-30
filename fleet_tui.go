@@ -1331,7 +1331,10 @@ func fleetHeaderLine(st *fleetViewState, cols int, now time.Time) string {
 		name += "@" + v.Host // a fleetHostName
 	}
 	left := bold(name) + " "
-	if v.Fleet.Alive {
+	if st.missed != "" {
+		// The status and the state's age are as old as the last good poll.
+		left += colorize(fleetSGRRed, "○ "+st.missed) + "  read " + formatAge(now.Sub(st.readAt).Seconds()) + " ago"
+	} else if v.Fleet.Alive {
 		left += colorize(fleetSGRAlive, "●")
 		if v.Fleet.Status != "" {
 			left += " " + v.Fleet.Status
@@ -1348,7 +1351,7 @@ func fleetHeaderLine(st *fleetViewState, cols int, now time.Time) string {
 	} else if v.Stale {
 		stamp = "state stale"
 	}
-	if stamp != "" {
+	if stamp != "" && st.missed == "" {
 		if v.Stale {
 			stamp = colorize(fleetSGRAmber, stamp)
 		}

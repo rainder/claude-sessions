@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -139,12 +140,11 @@ func TestFleetAccountEventVia(t *testing.T) {
 		{"told", true, http.StatusOK, "sent", fleetSwitchNotice{Told: true}, 1},
 		{"FLEET busy", true, http.StatusOK, "busy", fleetSwitchNotice{Reason: "FLEET busy"}, 1},
 		{"old server", true, http.StatusNotFound, "", fleetSwitchNotice{Reason: "FLEET server too old"}, 1},
-		{"not running", false, http.StatusOK, "sent", fleetSwitchNotice{Reason: "no FLEET found"}, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			src, posts := fleetEventRig(t, c.alive, c.status, c.event)
-			if got := fleetAccountEventVia(src)(req); got != c.want || posts.Load() != c.posts {
+			if got := fleetAccountEventVia(src)("", req); got == nil || *got != c.want || posts.Load() != c.posts {
 				t.Fatalf("notice %+v posts %d", got, posts.Load())
 			}
 		})
@@ -153,10 +153,62 @@ func TestFleetAccountEventVia(t *testing.T) {
 		src := &fleetLocal{connect: func() (*fleetClient, fleetStateView, error) {
 			return nil, fleetStateView{}, errors.New("no service")
 		}}
-		if got := fleetAccountEventVia(src)(req); got != (fleetSwitchNotice{Reason: "no FLEET found"}) {
+		if got := fleetAccountEventVia(src)("", req); got == nil || *got != (fleetSwitchNotice{Reason: "no FLEET found"}) {
 			t.Fatalf("notice %+v", got)
 		}
 	})
+}
+
+// Only a switch on the host FLEET runs on is FLEET's business.
+func TestFleetAccountEventOnlyOnFleetHost(t *testing.T) {
+	req := fleetAccountEventRequest{Host: "box", Tool: accountToolClaude, To: "work"}
+	remote := func(alive bool) (*fleetLocal, *atomic.Int32, func()) {
+		var posts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/fleet/account-event" {
+				posts.Add(1)
+				io.WriteString(w, `{"ok":true,"event":"sent"}`)
+				return
+			}
+			fmt.Fprintf(w, `{"fleet":{"alive":%v},"cards":[]}`, alive)
+		}))
+		t.Cleanup(srv.Close)
+		host, port, _ := strings.Cut(strings.TrimPrefix(srv.URL, "http://"), ":")
+		p, _ := strconv.Atoi(port)
+		return &fleetLocal{
+			connect: func() (*fleetClient, fleetStateView, error) {
+				return nil, fleetStateView{}, errors.New("no service")
+			},
+			remotes: func() []ServerConfig { return []ServerConfig{{Name: "My ws", Host: host, Port: p, Token: "tok"}} },
+		}, &posts, srv.Close
+	}
+
+	src, posts, stop := remote(true)
+	tell := fleetAccountEventVia(src)
+	for _, host := range []string{"", "other"} {
+		if got := tell(host, req); got != nil || posts.Load() != 0 {
+			t.Fatalf("switch on %q: notice %+v posts %d", host, got, posts.Load())
+		}
+	}
+	if got := tell("My ws", req); got == nil || !got.Told || posts.Load() != 1 {
+		t.Fatalf("switch on FLEET's host: notice %+v posts %d", got, posts.Load())
+	}
+	stop() // the remembered FLEET host stops answering
+	if got := tell("", req); got != nil {
+		t.Fatalf("host down, switch elsewhere: %+v", got)
+	}
+	if got := tell("My ws", req); got == nil || got.Reason != "FLEET host down" {
+		t.Fatalf("host down, switch there: %+v", got)
+	}
+
+	src, posts, _ = remote(false)
+	if got := fleetAccountEventVia(src)("My ws", req); got != nil || posts.Load() != 0 {
+		t.Fatalf("no live FLEET: notice %+v posts %d", got, posts.Load())
+	}
+	local, lposts := fleetEventRig(t, true, http.StatusOK, "sent")
+	if got := fleetAccountEventVia(local)("other", req); got != nil || lposts.Load() != 0 {
+		t.Fatalf("FLEET here, switch elsewhere: notice %+v posts %d", got, lposts.Load())
+	}
 }
 
 // timeoutErr is a net.Error that timed out, as a client deadline gives.

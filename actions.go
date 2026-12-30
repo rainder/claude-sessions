@@ -74,7 +74,7 @@ type actCtx struct {
 	// notifyFleet tells FLEET about a switch Ctrl+W just made
 	// (fleetAccountEventVia in the TUI). Nil in tests, in which case no one
 	// is told and the toast says nothing about FLEET.
-	notifyFleet func(fleetAccountEventRequest) fleetSwitchNotice
+	notifyFleet func(host string, req fleetAccountEventRequest) *fleetSwitchNotice
 
 	// flags is this host's FlagsStore, written directly for local rows
 	// (Host == ""). Remote rows never write it — they go through

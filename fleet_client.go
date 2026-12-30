@@ -968,8 +968,9 @@ func fleetAskRemotes(cfgs []ServerConfig) []fleetRemoteAnswer {
 }
 
 // fleetHostDownError is the remembered FLEET host not answering. The view
-// shows it instead of falling back to another host's view: one failed poll
-// must not close an open panel or swap the cards under Andy.
+// says so (in the header, once it has cards to keep) instead of falling back
+// to another host's view: one failed poll must not close an open panel or
+// swap the cards under Andy.
 type fleetHostDownError struct{ host string }
 
 func (e *fleetHostDownError) Error() string {

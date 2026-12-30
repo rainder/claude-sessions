@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 
 	"golang.org/x/term"
@@ -250,7 +251,8 @@ type accountSwitchOutcome struct {
 //
 // Switched tells the caller to refresh and kick the account pollers — their
 // snapshots still describe the previous account until they refetch. After a
-// switch FLEET is told (c.notifyFleet), and the toast says whether it was. A
+// switch on FLEET's own host FLEET is told (c.notifyFleet), and the toast says
+// whether it was; a switch on any other host is none of its business. A
 // failed switch opens the error panel, which stays until dismissed.
 //
 // Enter on the already-active account is a true no-op: no request is sent at all,
@@ -301,12 +303,14 @@ func actSwitchAccount(c *actCtx) accountSwitchOutcome {
 		}
 		fmt.Println("ok")
 		if c.notifyFleet != nil {
-			fmt.Print("telling FLEET... ")
-			n := c.notifyFleet(accountSwitchEventRequest(host, choice, rows, liveFrom))
-			notice = &n
-			if n.Told {
+			fmt.Print("checking FLEET... ")
+			notice = c.notifyFleet(host, accountSwitchEventRequest(host, choice, rows, liveFrom))
+			switch {
+			case notice == nil:
+				fmt.Println("not on this host")
+			case notice.Told:
 				fmt.Println("told")
-			} else {
+			default:
 				fmt.Println("not told")
 			}
 		}
@@ -376,27 +380,37 @@ type fleetSwitchNotice struct {
 
 // fleetAccountEventVia is the TUI's notifyFleet: a fresh discovery (this
 // host's service first, then the servers.yaml hosts), then one POST to the
-// host that runs FLEET. It runs inside the Ctrl+W action, never on the render
-// path.
-func fleetAccountEventVia(src *fleetLocal) func(fleetAccountEventRequest) fleetSwitchNotice {
-	return func(req fleetAccountEventRequest) fleetSwitchNotice {
+// host that runs FLEET, and only when the switch was on that host: host is
+// the switched row's ("" for this machine). nil is nothing to tell: FLEET
+// runs elsewhere, or none is live. It runs inside the Ctrl+W action, never
+// on the render path.
+func fleetAccountEventVia(src *fleetLocal) func(host string, req fleetAccountEventRequest) *fleetSwitchNotice {
+	return func(host string, req fleetAccountEventRequest) *fleetSwitchNotice {
 		v, err := src.State()
 		var down *fleetHostDownError
 		switch {
 		case errors.As(err, &down):
-			return fleetSwitchNotice{Reason: "FLEET host down"}
+			if host == "" || fleetHostName(host) != down.host {
+				return nil
+			}
+			return &fleetSwitchNotice{Reason: "FLEET host down"}
 		case err != nil:
-			return fleetSwitchNotice{Reason: "no FLEET found"}
+			// Nothing answered: FLEET may well be on this host.
+			return &fleetSwitchNotice{Reason: "no FLEET found"}
 		case len(v.Ambiguous) > 0:
-			return fleetSwitchNotice{Reason: "two FLEETs live"}
-		case !v.Fleet.Alive:
-			return fleetSwitchNotice{Reason: "no FLEET found"}
+			if host == "" || !slices.Contains(v.Ambiguous, fleetHostName(host)) {
+				return nil
+			}
+			return &fleetSwitchNotice{Reason: "two FLEETs live"}
+		case !v.Fleet.Alive || fleetHostName(host) != v.Host:
+			return nil
 		}
 		c, err := src.Client()
 		if err != nil || c.base != v.Source {
-			return fleetSwitchNotice{Reason: "FLEET moved"}
+			return &fleetSwitchNotice{Reason: "FLEET moved"}
 		}
-		return fleetSwitchNoticeFor(c.AccountEvent(req))
+		n := fleetSwitchNoticeFor(c.AccountEvent(req))
+		return &n
 	}
 }
 
@@ -459,7 +473,7 @@ func fleetDeliveryReason(code string) string {
 
 // accountSwitchResultToast folds the FLEET notice into a success toast. warn
 // (amber, 8 s) is a switch warning or FLEET not told; a nil notice (no
-// notifier) adds nothing.
+// notifier, or FLEET is not on the switched host) adds nothing.
 func accountSwitchResultToast(base string, warnings bool, n *fleetSwitchNotice) (string, bool) {
 	warn := warnings
 	switch {

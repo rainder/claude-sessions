@@ -297,7 +297,8 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `claude-sessions auto-switch off`, which also pins the live account.
 - **Terminal switches:** after a TUI Ctrl+W switch lands (local or remote;
   `POST /account/switch` itself tells no one), the TUI runs `fleetLocal`
-  discovery and posts `POST /fleet/account-event` `{host, tool, from, to}`
+  discovery and, only when the switched host is the one FLEET runs on (else
+  no post and no toast suffix), posts `POST /fleet/account-event` `{host, tool, from, to}`
   (bearer only; strict body like kill/migrate; `to` and a non-empty `from`
   pass `accountNameOK`, else `bad_name`; host `[A-Za-z0-9._-]{1,64}`, which
   the TUI scrubs to with `fleetAccountEventHost`, else `bad_host`). A local
@@ -360,6 +361,12 @@ types into panes. Spec and plan: `docs/superpowers/`.
   servers.yaml host. Views carry `Source`; send, dismiss and attach refuse
   when the chosen host moved. Network calls run only in `fleetJob`s or the
   badge hub, never on the render path.
+- **Failed poll (TUI):** once a state is shown, a poll with no answer keeps
+  the cards, scroll and open panels (the A panel too); only the header changes
+  (`st.missed`: red `not reachable`, `read <age> ago`), so no row moves. `x`
+  waits for a good poll (it carries no card hash). A 401 from the local service
+  still replaces the body, as does any error before the first state; a remote's
+  401 reads as `not reachable` (`fleetAskRemotes` drops the status).
 - **TUI keys:** a digit opens a confirm panel; `R` sends the option whose
   `Key == card.Lean` (exactly one match) with no panel, and only on an
   unanswered card (a correction is `c`, a digit and the panel; plain `r`
