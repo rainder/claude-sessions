@@ -81,6 +81,8 @@ type fleetLeftover struct {
 	// noLoop keeps runFleetLeftovers off it: its sender has its own loop, with
 	// its own checks (batch_worker.go submitStuck).
 	noLoop bool
+	// cookie: a page login sent it. A login revoke forgets it.
+	cookie bool
 }
 
 // sanitizeFleetText makes page text safe to type as one prompt: a literal
@@ -541,6 +543,8 @@ type fleetSayWho struct {
 	leftoverOnly bool
 	// ownLoop: the sender submits its own leftovers (fleetLeftover.noLoop).
 	ownLoop bool
+	// cookie: the text came from a page login (fleetLeftover.cookie).
+	cookie bool
 	// beforeType runs right before the first key goes out.
 	beforeType func()
 }
@@ -681,7 +685,7 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 			if f.leftover == nil {
 				f.leftover = map[string]fleetLeftover{}
 			}
-			f.leftover[key] = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true}
+			f.leftover[key] = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true, cookie: who.cookie}
 		}
 		return refuse("send_failed", "send text: "+err.Error())
 	}
@@ -695,7 +699,7 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 		if !fleetTextLandedFor(row, box, text) {
 			box = ""
 		}
-		f.leftover[key] = fleetLeftover{text: text, box: box, at: s.fleetNow(), sid: row.SessionID, noLoop: who.ownLoop}
+		f.leftover[key] = fleetLeftover{text: text, box: box, at: s.fleetNow(), sid: row.SessionID, noLoop: who.ownLoop, cookie: who.cookie}
 		s.logFleetSendRefusal(who, "not_submitted", row.Tmux, screen, text)
 		return refuse("not_submitted", "Text was typed but not sent. "+who.subject+" changed state. Check the terminal.")
 	}
@@ -1024,7 +1028,9 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 		s.fleetHold(w, text, hold, false, now)
 		return
 	}
-	res := s.fleetTypeInto(*fresh, text, fleetSayFLEET)
+	who := fleetSayFLEET
+	who.cookie = kind == fleetAuthCookie
+	res := s.fleetTypeInto(*fresh, text, who)
 	if cardID == "" && !res.OK && fleetOutboxHoldCode(res.Code) {
 		s.fleetHold(w, text, res.Code, true, now)
 		return

@@ -27,6 +27,7 @@ const (
 	fleetSpoolTry     = 4 * time.Second // one post; the server answers at once
 	fleetSpoolEvery   = time.Second
 	fleetSpoolMaxWait = 10 * time.Second
+	fleetSpoolGiveUp  = 6 * 24 * time.Hour // under fleetOutboxKeepID; then the text comes back
 	// fleetSpoolSettle: a state read this long after the server took an entry
 	// and without it means the server has forgotten it.
 	fleetSpoolSettle = 10 * time.Second
@@ -264,6 +265,11 @@ func (p *fleetSpool) retryDue(now time.Time) {
 		if !e.TakenAt.IsZero() || e.Failed != "" || seen[e.queueKey()] {
 			continue
 		}
+		if !e.busy && now.Sub(e.At) > fleetSpoolGiveUp {
+			e.Failed = "no answer from the server for days, check the chat first"
+			p.saveLocked(e)
+			continue
+		}
 		seen[e.queueKey()] = true
 		if !e.busy && !now.Before(e.next) {
 			e.busy = true
@@ -427,22 +433,14 @@ func (p *fleetSpool) sayEntry(req fleetSayRequest) *fleetSpoolEntry {
 	return e
 }
 
-func (p *fleetSpool) say(c func() (*fleetClient, error), req fleetSayRequest) fleetSendResult {
+// say sends a chat message or a card answer. old: use the path without ids.
+func (p *fleetSpool) say(req fleetSayRequest) (r fleetSendResult, old bool) {
 	o, _, moved, old := p.send(p.sayEntry(req))
-	switch {
-	case moved:
-		return fleetSendResult{CardID: req.CardID, Moved: true}
-	case old:
-		cl, err := c()
-		if err != nil {
-			return fleetSendResult{CardID: req.CardID, CheckErr: err}
-		}
-		return fleetSendJob(cl, req)
-	}
-	return fleetSendResult{CardID: req.CardID, Out: o}
+	return fleetSendResult{CardID: req.CardID, Moved: moved, Out: o}, old
 }
 
-func (p *fleetSpool) sessionSay(c func() (*fleetClient, error), req fleetSessionSayRequest) fleetSendResult {
+// sessionSay sends a message to a session; old as say's.
+func (p *fleetSpool) sessionSay(req fleetSessionSayRequest) (r fleetSendResult, old bool) {
 	e := &fleetSpoolEntry{ID: newFleetSpoolID(), Source: req.Source, Path: "/fleet/session/say", At: time.Now(),
 		Target: req.Target, SID: req.SID, Give: req.Text}
 	e.Payload = fleetSpoolPayload(struct {
@@ -450,17 +448,7 @@ func (p *fleetSpool) sessionSay(c func() (*fleetClient, error), req fleetSession
 		RequestID string `json:"requestId"`
 	}{req, e.ID})
 	o, _, moved, old := p.send(e)
-	switch {
-	case moved:
-		return fleetSendResult{Moved: true}
-	case old:
-		cl, err := c()
-		if err != nil {
-			return fleetSendResult{CheckErr: err}
-		}
-		return fleetSendResult{Out: cl.SessionSay(req)}
-	}
-	return fleetSendResult{Out: o}
+	return fleetSendResult{Moved: moved, Out: o}, old
 }
 
 // batch sends the A panel's answers as one entry. old: use the old path.

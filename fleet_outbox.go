@@ -36,12 +36,15 @@ import (
 // restart loses nothing. The mark "typed" is saved before the first key goes
 // out, so no restart can type a text twice.
 const (
-	fleetOutboxMax       = 200                // queued items; more → outbox_full
-	fleetOutboxKeepDone  = 10 * time.Minute   // finished items stay visible this long
-	fleetOutboxKeepDrop  = 7 * 24 * time.Hour // dropped ones, with their text
-	fleetOutboxKeepID    = 24 * time.Hour     // how long a finished request id is remembered
-	fleetOutboxEvery     = 2 * time.Second    // worker tick
-	fleetOutboxSlowAfter = 10                 // attempts; then one per fleetOutboxSlow
+	fleetOutboxMax      = 200                // queued items; more → outbox_full
+	fleetOutboxKeepDone = 10 * time.Minute   // finished items stay visible this long
+	fleetOutboxKeepDrop = 7 * 24 * time.Hour // dropped ones, with their text
+	// How long a finished request id is remembered. A client stops trying an id
+	// before that (fleetSpoolGiveUp, the page's SEND_GIVEUP), so a late retry
+	// never types a text twice.
+	fleetOutboxKeepID    = 7 * 24 * time.Hour
+	fleetOutboxEvery     = 2 * time.Second // worker tick
+	fleetOutboxSlowAfter = 10              // attempts; then one per fleetOutboxSlow
 	fleetOutboxSlow      = 10 * time.Second
 	fleetOutboxGoneFor   = 2 * time.Minute // a session missing this long has ended
 	fleetOutboxLogEvery  = 10 * time.Minute
@@ -487,9 +490,8 @@ func (o *fleetOutbox) setTyped(id, sid string, typed bool) {
 // in flight, with code. A login revoke uses it: a message queued by a device
 // that was just logged out must not be typed later. An in-flight item is
 // flagged instead: if the attempt in progress does not type it, retry or
-// release drops it. The texts returned are typed already: no Enter may be
-// pressed on them any more (forgetLeftoversLocked).
-func (o *fleetOutbox) dropQueued(code string, at time.Time) (typed []string) {
+// release drops it.
+func (o *fleetOutbox) dropQueued(code string, at time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, it := range o.items {
@@ -500,13 +502,9 @@ func (o *fleetOutbox) dropQueued(code string, at time.Time) (typed []string) {
 			it.Revoked, it.RevokedAt = true, at
 			continue
 		}
-		if it.Typed {
-			typed = append(typed, it.Text)
-		}
 		o.endLocked(it, fleetOutboxDropped, code, at)
 	}
 	o.saveLocked()
-	return typed
 }
 
 func (o *fleetOutbox) isRevoked(id string) bool {
@@ -733,7 +731,7 @@ func (s *server) fleetOutboxSend(target string) bool {
 	defer func() {
 		ob.release(it.ID)
 		if ob.isRevoked(it.ID) {
-			f.forgetLeftoversLocked(it.Text)
+			f.forgetPageLeftoversLocked()
 		}
 	}()
 	if !f.lastSayAt.IsZero() && now.Sub(f.lastSayAt) < fleetSayGap {
@@ -757,7 +755,7 @@ func (s *server) fleetOutboxSend(target string) bool {
 	}
 	who.logGate = func(code string) bool { return ob.logGate(target+"\x00"+code, s.fleetNow()) }
 	who.refuseBusyGrok = !it.Direct
-	who.ownLoop = true
+	who.ownLoop, who.cookie = true, it.Cookie
 	key := tmuxSessionPart(row.Tmux)
 
 	if it.Typed {
@@ -812,15 +810,13 @@ func (s *server) fleetOutboxSend(target string) bool {
 	return false
 }
 
-// forgetLeftoversLocked makes the server press no Enter on texts it typed: a
-// login revoke dropped them. They stay in the box as a stranger's text would.
-// Caller holds sayMu.
-func (f *fleetDeps) forgetLeftoversLocked(texts ...string) {
+// forgetPageLeftoversLocked makes the server press no Enter any more on texts
+// a page login had it type: a revoke ended those logins. They stay in the box
+// as a stranger's text would. Caller holds sayMu.
+func (f *fleetDeps) forgetPageLeftoversLocked() {
 	for key, lo := range f.leftover {
-		for _, t := range texts {
-			if lo.text == t || lo.text == sendKeysFlatten(t) {
-				delete(f.leftover, key)
-			}
+		if lo.cookie {
+			delete(f.leftover, key)
 		}
 	}
 }
@@ -875,7 +871,7 @@ func (s *server) fleetOutboxSubmit(it fleetOutboxItem, row Session, key string, 
 		if f.leftover == nil {
 			f.leftover = map[string]fleetLeftover{}
 		}
-		lo = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true}
+		lo = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true, cookie: it.Cookie}
 		f.leftover[key] = lo
 	}
 	who.leftoverOnly = true

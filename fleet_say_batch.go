@@ -218,7 +218,9 @@ func (s *server) fleetSayBatch(w http.ResponseWriter, r *http.Request) {
 		refuseAll(fleetSayResult{Code: "too_long", Error: "The answers are too long for one message."})
 		return
 	}
-	res := s.fleetTypeInto(*fresh, text, fleetSayFLEET)
+	who := fleetSayFLEET
+	who.cookie = kind == fleetAuthCookie
+	res := s.fleetTypeInto(*fresh, text, who)
 	out.fleetSayResult = res
 	for _, i := range kept {
 		a := answers[i]

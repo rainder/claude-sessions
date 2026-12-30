@@ -1721,6 +1721,158 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     } catch { /* storage off (Safari private mode): nothing to migrate */ }
   }
   loadLegacyPending();
+  // ---- send queue --------------------------------------------------------
+  // Every send (chat, card answer, session message) goes through queueSend:
+  // it is in localStorage before its POST goes out, under a request id. The
+  // server queues it and answers at once (fleet_outbox.go), then types it as
+  // soon as the input box is free. While no answer comes the page posts it
+  // again with the same id, also after a reload; the server knows the id, so
+  // that never doubles a message. An entry goes once a state answer shows
+  // what became of it: sends: id → {id, url, payload, meta, at, takenSeq
+  // (the state request count when the server took it; null: not yet), tries,
+  // next, busy}. meta: {card, key, label, lean} for an answer; give: true
+  // when Andy typed something in it, which comes back when the server
+  // refuses or drops it (giveBack).
+  const SEND_KEY = "fleet.send.", SEND_TRY = 6000;
+  // Under the time the server remembers a request id (fleetOutboxKeepID).
+  const SEND_GIVEUP = 6 * 24 * 3600e3;
+  const sends = new Map();
+  function saveSend(e) {
+    const {id, url, payload, meta, at, takenSeq} = e;
+    try { localStorage.setItem(SEND_KEY + id, JSON.stringify({id, url, payload, meta, at, taken: takenSeq !== null})); e.stored = true; } catch { /* storage off: memory only */ }
+  }
+  function dropSend(e) {
+    sends.delete(e.id);
+    try { localStorage.removeItem(SEND_KEY + e.id); } catch { /* storage off */ }
+  }
+  function loadSends() {
+    const found = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(SEND_KEY)) continue;
+        const o = obj(JSON.parse(localStorage.getItem(k)));
+        if (o && SEND_KEY + str(o.id) === k && str(o.url) && obj(o.payload)) found.push(o);
+      }
+    } catch { /* storage off or a torn entry */ }
+    found.sort((a, b) => (num(a.at) ? a.at : 0) - (num(b.at) ? b.at : 0));
+    for (const o of found) sends.set(o.id, {id: o.id, url: o.url, payload: o.payload, meta: obj(o.meta) || {}, at: num(o.at) ? o.at : Date.now(),
+      stored: true, takenSeq: o.taken === true ? 0 : null, tries: 0, next: 0, busy: false});
+  }
+  loadSends();
+  const sendTarget = e => str(e.payload.target);
+  const newSendID = () => Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  // takeSend applies one POST's answer to its entry: "taken", "again" (no
+  // clear answer, or the server's queue is full) or "refused".
+  function takeSend(e, res) {
+    e.busy = false;
+    if (res.ok) { e.takenSeq = stateReqs; saveSend(e); return "taken"; }
+    if (!res.unclear && !res.busyServer && res.code !== "outbox_full") return "refused";
+    e.tries++;
+    e.next = Date.now() + Math.min(1000 * 2 ** (e.tries - 1), 10000);
+    return "again";
+  }
+  // queueSend answers as postSay does, except that a POST with no clear
+  // answer is {ok, held, spooled}: the page keeps it and tries again.
+  async function queueSend(url, payload, codeText, meta, id) {
+    const e = {id: id || newSendID(), url, payload: {...payload}, meta: meta || {}, at: Date.now(), takenSeq: null, tries: 0, next: 0, busy: false};
+    const spooled = {ok: true, held: true, spooled: true, outboxId: e.id};
+    e.payload.requestId = e.id;
+    const waits = [...sends.values()].some(x => x.takenSeq === null && sendTarget(x) === sendTarget(e));
+    sends.set(e.id, e);
+    saveSend(e);
+    if (waits) return spooled; // behind an older one, so the order stays
+    e.busy = true;
+    const res = await postSay(url, e.payload, codeText, SEND_TRY);
+    const v = takeSend(e, res);
+    if (v === "again") return spooled;
+    if (v === "refused") dropSend(e); // the caller still has the text
+    return res;
+  }
+  // settledElsewhere: another tab of this page finished e.
+  function settledElsewhere(e) {
+    if (!e.stored) return false;
+    try { return localStorage.getItem(SEND_KEY + e.id) === null; } catch { return false; }
+  }
+  // retrySends posts the waiting entries again, the oldest per target first.
+  async function retrySends() {
+    if (expired) return;
+    const seen = new Set(), due = [];
+    for (const e of sends.values()) {
+      if (e.takenSeq !== null || seen.has(sendTarget(e))) continue;
+      if (!e.busy && settledElsewhere(e)) { sends.delete(e.id); continue; }
+      if (!e.busy && Date.now() - e.at > SEND_GIVEUP) {
+        dropSend(e);
+        guard(() => giveBack(e, "The server gave no answer for days. Check the chat first."));
+        continue;
+      }
+      seen.add(sendTarget(e));
+      if (!e.busy && Date.now() >= e.next) { e.busy = true; due.push(e); }
+    }
+    await Promise.all(due.map(async e => {
+      const res = await postSay(e.url, e.payload, null);
+      if (expired) { e.busy = false; return; } // after the next login
+      const v = takeSend(e, res);
+      if (v === "refused") { dropSend(e); guard(() => giveBack(e, res.error)); }
+      if (v === "taken") runNow("state");
+    }));
+  }
+  // settleSends reads what became of the taken entries from a state answer
+  // asked for after the server took them. True when a card changed.
+  function settleSends(list, seq) {
+    if (!Array.isArray(list)) return false;
+    const items = new Map(list.map(obj).filter(o => o && str(o.id)).map(o => [str(o.id), o]));
+    let dirty = false;
+    for (const e of [...sends.values()]) {
+      if (e.takenSeq === null || !(seq > e.takenSeq)) continue;
+      const it = items.get(e.id);
+      if (it && str(it.status) === "queued") continue;
+      dropSend(e);
+      dirty = true;
+      if (it && str(it.status) === "dropped") guard(() => giveBack(e, dropReason(str(it.code))));
+    }
+    return dirty;
+  }
+  function dropReason(code) {
+    if (code === "card_changed" || code === "card_gone") return "The card changed before FLEET could take it.";
+    if (code === "already_answered") return "The card was answered on another device.";
+    if (code === "revoked") return "Logins were revoked.";
+    return svSendErrors[code] || "The server could not deliver it.";
+  }
+  // queuedAnswers: the answers to card id that the state does not show yet.
+  function queuedAnswers(id) {
+    const shown = new Set(arr(state && state.outbox).map(obj).filter(Boolean).map(o => str(o.id)));
+    return [...sends.values()].filter(e => str(e.meta.card) === id && !shown.has(e.id))
+      .map(e => ({key: str(e.meta.key), label: str(e.meta.label), lean: e.meta.lean === true, state: "queued", at: new Date(e.at).toISOString()}));
+  }
+  // ---- end of the send queue ---------------------------------------------
+  // giveBack: e cannot be delivered. A session message goes back into that
+  // session's input; anything else Andy typed shows as a failed bubble in
+  // the FLEET chat.
+  function giveBack(e, why) {
+    const text = str(e.payload.text), t = sendTarget(e);
+    if (t) {
+      const add = v => v.trim() ? v.replace(/\s+$/, "") + "\n" + text : text;
+      const D = targets().find(D => D.tmux === t);
+      if (D) { D.els.say.value = add(D.els.say.value); deskGrow(D); deskApplySend(D); }
+      else if (sv.open && sv.tmux === t) { $("sv-say").value = add($("sv-say").value); svGrow(); svApplySend(); }
+      else sv.drafts.set(t, add(str(sv.drafts.get(t))));
+      toast("Not sent to " + t + ". " + why + " Your text is back in its input.", true);
+      return;
+    }
+    const m = chat.local.find(m => m.outboxId === e.id);
+    if (m) {
+      m.status = "failed"; m.outboxId = "";
+    } else if (e.meta.give === true) {
+      chat.local.push({id: newLocalID(), text, sid: "", ts: Date.now(), status: "failed", outboxId: "", heldSeq: 0, hidden: false, confirm: false, timer: 0, busy: false});
+    }
+    saveChatStore();
+    if (m || e.meta.card) toast("Not sent. " + why + (m || e.meta.give === true ? " Your text is in the chat." : ""), true);
+    renderChat();
+    renderCards();
+  }
+  setInterval(() => { guard(retrySends); }, 2000);
+
   // answerOf: the one read path for a card's answers, as {attempts: [{key,
   // label, lean, state, at}], cardChanged, src}, or null. This page's own
   // request comes after the server's attempts (or a legacy entry's, when the
@@ -1732,15 +1884,15 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     let base = null;
     if (srv) {
       const atts = arr(srv.attempts).map(obj).filter(Boolean).map(a => ({key: str(a.optionKey),
-        label: str(a.label) || str(a.optionKey), lean: false, state: str(a.status) === "sent" ? "sent" : "unconfirmed", at: str(a.at)}));
+        label: str(a.label) || str(a.optionKey), lean: false, state: str(a.status) === "sent" || str(a.status) === "queued" ? str(a.status) : "unconfirmed", at: str(a.at)}));
       if (atts.length) base = {attempts: atts, cardChanged: srv.cardChanged === true, src: "server"};
     }
     const l = base ? null : legacy.get(id);
     if (l) base = {attempts: [{key: l.key, label: l.label, lean: l.lean, state: l.state, at: new Date(l.ts).toISOString()}],
       cardChanged: l.cardChanged, src: "legacy"};
-    const p = pending.get(id);
-    if (!p) return base;
-    return {attempts: [...(base ? base.attempts : []), p.att].slice(-3), cardChanged: false, src: "local"};
+    const p = pending.get(id), own = p ? [p.att] : queuedAnswers(id);
+    if (!own.length) return base;
+    return {attempts: [...(base ? base.attempts : []), ...own].slice(-3), cardChanged: false, src: "local"};
   }
   // hashOf: the server's hash of the card as this state shows it. A send
   // echoes it, and an open confirm sheet compares it to see the card move.
@@ -2610,6 +2762,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   const chosenState = {
     sending: " · sending…",
     sent: " · sent, waiting for FLEET",
+    queued: " · queued, FLEET gets it when its input is free",
     unconfirmed: " · delivery not confirmed — check the chat before you send again",
   };
   function chosenLine(prefix, label, st) {
@@ -2621,7 +2774,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // An unconfirmed answer still counts as open: Andy must check it.
   function answered(c) {
     const a = lastAttempt(answerOf(str(c.id)));
-    return !!(a && (a.state === "sending" || a.state === "sent"));
+    return !!(a && (a.state === "sending" || a.state === "queued" || a.state === "sent"));
   }
   // dismissAnswer removes an unconfirmed answer once Andy checked the chat:
   // the server's entry through the dismiss route, this page's own or a
@@ -3327,7 +3480,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   function inStrip(c) {
     const ans = answerOf(str(c.id));
     const done = ans ? ans.attempts.filter(a => a.state !== "sending") : [];
-    return !!(done.length && done[done.length - 1].state === "sent");
+    return !!(done.length && ["sent", "queued"].includes(done[done.length - 1].state));
   }
 
   // One compact row per answered card in the "Sent" strip: title, the
@@ -3346,7 +3499,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     const l1 = el("div", "row-l1", head.ticket ? el("span", "tk", head.ticket) : null, el("span", "tt", head.title));
     l1.title = cardTitle(c);
     const l2 = el("div", "row-l2",
-      el("span", "", a.state === "sending" ? "Sending: " : "Sent: ", el("b", "", a.label)),
+      el("span", "", a.state === "sending" ? "Sending: " : a.state === "queued" ? "Queued: " : "Sent: ", el("b", "", a.label)),
       a.lean ? el("span", "pick", "FLEET's pick") : null,
       parseTime(a.at) !== null ? relSpan(a.at) : null);
     row.append(el("summary", "", el("div", "row-main", l1, envRow(c), l2), el("span", "chev")));
@@ -3504,7 +3657,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     alive = !!(fl && fl.alive === true);
     start.retryUntil = fl && num(fl.retryAfter) && fl.retryAfter > 0 ? Date.now() + fl.retryAfter * 1000 : 0;
 
-    const dropped = prunePending(seq);
+    const settled = settleSends(st.outbox, seq), dropped = prunePending(seq) || settled;
     if (reconcileOutbox(st.outbox, seq)) guard(renderChat);
     // An open sheet must not send an answer to a card that has moved on.
     if (sheet.card && !sheet.busy && $("sheet").open) {
@@ -3791,12 +3944,13 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     correcting.delete(id);
     guard(renderCards);
     closeSheet();
-    const res = await sayCard(text, id, str(o.key), hash, correction);
+    const res = await sayCard(text, id, str(o.key), hash, correction, {card: id, key: p.att.key, label: p.att.label, lean: p.att.lean, give: text.includes(" Andy adds: ")});
     p.inflight = false;
     p.settled = stateReqs;
     if (res.ok) {
       // Confirmed: the card leaves Decide for the "Sent" strip.
-      p.att.state = "sent";
+      p.att.state = res.held ? "queued" : "sent";
+      if (res.held) pending.delete(id); // the send queue shows it from here
       // A plain success is silent: the card moving to the strip is the signal.
       if (res.queued) toast("Sent. FLEET is busy. It reads your answer next.");
       afterSend();
@@ -4382,27 +4536,27 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // Grok session whose status is unknown or waiting.
   const GROK_BUSY = "The Grok session is busy. Try again when its turn ends.";
   const OUTBOX_FULL = "Too many queued messages. Wait until FLEET reads them.";
-  const say = (text, cardId) => postSay("/fleet/say", {text, cardId}, {busy: GROK_BUSY, outbox_full: OUTBOX_FULL});
+  const say = (text, cardId, reqId) => queueSend("/fleet/say", {text, cardId}, {busy: GROK_BUSY, outbox_full: OUTBOX_FULL}, null, reqId);
   // sayCard sends an answer to a card: the option's key, the card's hash as
   // the page showed it (the server refuses when the card moved since), and
   // whether it replaces an earlier answer.
   const CARD_CHANGED = "The card changed. Check it again.";
-  const sayCard = (text, id, optionKey, cardHash, correction) =>
-    postSay("/fleet/say", {text, cardId: id, optionKey: optionKey, cardHash: cardHash, correction: correction === true}, {
+  const sayCard = (text, id, optionKey, cardHash, correction, meta) =>
+    queueSend("/fleet/say", {text, cardId: id, optionKey: optionKey, cardHash: cardHash, correction: correction === true}, {
       busy: GROK_BUSY,
       already_answered: "Already answered on another device.",
       card_gone: CARD_CHANGED,
       card_changed: CARD_CHANGED,
-    });
+    }, meta);
   // sayOther sends Andy's own answer to a card (the Other button's chat
   // line): no option, recorded as "Other", so the card moves to Sent. The
   // server never refuses it as a second answer.
-  const sayOther = (text, id, cardHash) =>
-    postSay("/fleet/say", {text, cardId: id, cardHash: cardHash, other: true}, {
+  const sayOther = (text, id, cardHash, meta) =>
+    queueSend("/fleet/say", {text, cardId: id, cardHash: cardHash, other: true}, {
       busy: GROK_BUSY,
       card_gone: CARD_CHANGED,
       card_changed: CARD_CHANGED,
-    });
+    }, meta);
   // otherCard is the open decision card a chat line answers, when the line
   // starts with the Other button's prefix ("Andy decides on <id>: ", which
   // Clarify's Use as answer writes too) and the card has options and a
@@ -4415,9 +4569,9 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   }
   // postSay is say for any send endpoint with the /fleet/say envelope.
   // codeText maps a refusal code to Andy's words before the server text.
-  async function postSay(url, payload, codeText) {
+  async function postSay(url, payload, codeText, limit) {
     const ctl = typeof AbortController === "function" ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => ctl.abort(), SAY_TIMEOUT) : 0;
+    const timer = ctl ? setTimeout(() => ctl.abort(), limit || SAY_TIMEOUT) : 0;
     const unclear = {ok: false, unclear: true, error: "The page did not get an answer. Check the chat before you send again."};
     let r;
     try {
@@ -4443,7 +4597,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     msg = friendly[msg] || msg;
     msg = msg.charAt(0).toUpperCase() + msg.slice(1);
     if (!/[.!?]$/.test(msg)) msg += ".";
-    return {ok: false, code, error: msg};
+    return {ok: false, code, error: msg, busyServer: r.status >= 500 || r.status === 408 || r.status === 429};
   }
 
   function afterSend() {
@@ -4621,20 +4775,21 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // heldSeq (the state request count when the hold answer came back),
   // hidden (a first send still in flight: no bubble yet), confirm, timer,
   // busy}. queued: the server holds the text and types it when the FLEET
-  // input box is clear; failed: the server dropped it (expired).
-  const CHAT_KEY = "fleet.chat.v1", CHAT_MAX = 10;
+  // input box is clear; failed: it could not be delivered.
+  const CHAT_KEY = "fleet.chat.v1", CHAT_MAX = 50;
   const normText = t => t.replace(/\s+/g, " ").trim();
   function saveChatStore() {
     const now = Date.now();
-    const out = chat.local.filter(m => now - m.ts <= PEND_MAX).slice(-CHAT_MAX)
+    const out = chat.local.filter(m => m.status === "queued" || now - m.ts <= PEND_MAX).slice(-CHAT_MAX)
       .map(m => ({id: m.id, text: m.text, sessionId: m.sid, at: new Date(m.ts).toISOString(), status: m.status, outboxId: m.outboxId || undefined}));
     try {
       if (out.length) localStorage.setItem(CHAT_KEY, JSON.stringify(out));
       else localStorage.removeItem(CHAT_KEY);
     } catch { /* storage off: memory only */ }
   }
-  // An attempt from an earlier page load never got its answer here, so a
-  // restored "sending" entry is unconfirmed. A queued one keeps its outbox
+  // An attempt from an earlier page load goes on in the send queue, so a
+  // restored "sending" entry is queued (unconfirmed when the send queue has
+  // no copy). A queued one keeps its outbox
   // id: the next state answer says what became of it. A failed one stays
   // failed.
   function loadChatStore() {
@@ -4646,11 +4801,11 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       const o = obj(v);
       if (!o || !str(o.text) || !str(o.id)) continue;
       const ts = Date.parse(str(o.at)), st = str(o.status);
-      if (!isFinite(ts) || now - ts > PEND_MAX || now - ts < -PEND_MAX) continue;
+      if (!isFinite(ts) || (st !== "queued" && now - ts > PEND_MAX) || now - ts < -PEND_MAX) continue;
       if (st !== "sending" && st !== "unconfirmed" && st !== "queued" && st !== "failed") continue;
       if (chat.local.some(m => m.id === str(o.id))) continue;
       const oid = str(o.outboxId);
-      const status = st === "queued" && oid ? "queued" : st === "failed" ? "failed" : "unconfirmed";
+      const status = (st === "queued" && oid) || sends.has(oid) ? "queued" : st === "failed" ? "failed" : "unconfirmed";
       chat.local.push({id: str(o.id), text: str(o.text), sid: str(o.sessionId), ts, status, outboxId: status === "queued" ? oid : "", heldSeq: 0, hidden: false, confirm: false, timer: 0, busy: false});
     }
     chat.local = chat.local.slice(-CHAT_MAX);
@@ -4686,8 +4841,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // reconcileOutbox moves each queued bubble on with the server's outbox,
   // from a state answer asked for after its hold answer came back (an
   // older one may predate the item): sent → gone (the transcript shows
-  // it); unconfirmed → unconfirmed; dropped → failed; missing (the server
-  // restarted, which drops the in-memory outbox) → unconfirmed. A server
+  // it); unconfirmed → unconfirmed; dropped → failed; missing (sent long
+  // ago) → unconfirmed, unless the page still has to post it. A server
   // with no outbox key changes nothing. True when a bubble changed.
   function reconcileOutbox(list, seq) {
     if (!Array.isArray(list)) return false;
@@ -4695,6 +4850,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     let dirty = false, sent = false;
     for (const m of [...chat.local]) {
       if (m.status !== "queued" || m.busy || !(seq > (m.heldSeq || 0))) continue;
+      const own = sends.get(m.outboxId);
+      if (own && (own.takenSeq === null || !(seq > own.takenSeq))) continue;
       const it = items.get(m.outboxId), st = it ? str(it.status) : "";
       if (st === "queued") continue;
       if (st === "sent") {
@@ -4751,7 +4908,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       el("div", "who", el("b", "", "Andy"), el("span", "", clockWithDay(new Date(m.ts).toISOString()))),
       el("div", "body", m.text),
       el("div", "local-warn", el("span", "dot"), el("span", "", m.status === "failed"
-        ? "Not delivered — the FLEET input box did not clear in time"
+        ? "Not delivered"
         : other
           ? "Sent to an earlier FLEET session — not confirmed"
           : "Not confirmed — check the chat before you send it again")),
@@ -4766,10 +4923,11 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // so the draft stays the only copy).
   async function sendAttempt(m) {
     const before = {ts: m.ts, sid: m.sid, status: m.status, known: m.known};
+    m.outboxId = newSendID();
     m.ts = Date.now(); m.sid = chat.sid || ""; m.status = "sending"; m.known = userTurnIDs();
     if (!chat.local.includes(m)) chat.local.push(m);
     saveChatStore();
-    const res = await say(m.text, null);
+    const res = await say(m.text, null, m.outboxId);
     if (res.ok && res.held) {
       // No id to follow is as good as no answer: unconfirmed.
       m.status = res.outboxId ? "queued" : "unconfirmed";
@@ -4787,7 +4945,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     } else if (m.hidden) {
       chat.local = chat.local.filter(x => x !== m);
     } else {
-      Object.assign(m, before);
+      Object.assign(m, before, {outboxId: ""});
     }
     saveChatStore();
     return res;
@@ -5005,8 +5163,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
 
   // sendOtherAnswer sends a chat line as card c's Other answer and tracks it
   // as the sheet tracks an option: sending, then sent (the card moves to
-  // Sent) or unconfirmed (back in Decide). A card answer is never held in
-  // the outbox, so a refusal keeps the draft in the input. done clears it.
+  // Sent) or unconfirmed (back in Decide).
+  // done clears the input; a refusal keeps the draft there.
   async function sendOtherAnswer(c, text, done, label) {
     const id = str(c.id);
     const nextKey = nextOpenKey(id);
@@ -5016,13 +5174,14 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     pending.set(id, p);
     correcting.delete(id);
     guard(renderCards);
-    const res = await sayOther(text, id, hashOf(c));
+    const res = await sayOther(text, id, hashOf(c), {card: id, key: "", label: p.att.label, lean: false, give: !label});
     p.inflight = false;
     p.settled = stateReqs;
     if (res.ok) {
-      p.att.state = "sent";
+      p.att.state = res.held ? "queued" : "sent";
+      if (res.held) pending.delete(id); // the send queue shows it from here
       done();
-      toast(res.queued ? "Sent. FLEET is busy. It reads your answer next." : "Sent to FLEET.");
+      toast(res.held ? HELD_TEXT : res.queued ? "Sent. FLEET is busy. It reads your answer next." : "Sent to FLEET.");
       afterSend();
     } else if (res.unclear || res.code === "not_submitted") {
       p.att.state = "unconfirmed";
@@ -5709,7 +5868,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     const up = imgs.length ? await uploadImages(imgs) : {ok: true, paths: []};
     const full = up.ok ? withImages(text, up.paths) : "";
     const res = !up.ok ? {ok: false, error: up.error} : tooLong(full) ? {ok: false, error: TOO_LONG}
-      : await postSay("/fleet/session/say", {target: tmux, text: full}, svSendErrors);
+      : await queueSend("/fleet/session/say", {target: tmux, text: full}, svSendErrors);
     sv.pending.delete(tmux);
     const here = sv.open && sv.tmux === tmux, gen = sv.gen;
     if (here) sv.sending = false;
@@ -5724,7 +5883,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       }
       sv.warned.delete(tmux);
       if (here) $("sv-warn").hidden = true;
-      toast("Sent to " + tmux + "." + (res.queued ? " It is busy and reads this next." : ""));
+      toast((res.held ? "Queued for " : "Sent to ") + tmux + "." + (res.queued ? " It is busy and reads this next." : ""));
       if (here) setTimeout(() => { if (gen === sv.gen) svPoll(); }, 600);
     } else if (res.unclear) {
       sv.warned.add(tmux);
@@ -6292,13 +6451,13 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     // (the picked slot) one that no longer runs the picked session.
     const res = !up.ok ? {ok: false, error: up.error} : tooLong(full) ? {ok: false, error: TOO_LONG}
       : !(deskCanSend(D) && D.tmux === tmux && (D.pick ? D.pick.sid : "") === pin) ? {ok: false, error: D.name + " changed while the images uploaded. Nothing was sent."}
-      : await postSay("/fleet/session/say", pin ? {target: tmux, text: full, sid: pin} : {target: tmux, text: full, desk: D.name}, D.sendErrors);
+      : await queueSend("/fleet/session/say", pin ? {target: tmux, text: full, sid: pin} : {target: tmux, text: full, desk: D.name}, D.sendErrors);
     D.sending = false;
     if (res.ok) {
       if (e.say.value.trim() === text) { e.say.value = ""; deskGrow(D); }
       D.att.drop(imgs);
       e.warn.hidden = true;
-      toast("Sent to " + D.name + "." + (res.queued ? " It is busy and reads this next." : ""));
+      toast((res.held ? "Queued for " : "Sent to ") + D.name + "." + (res.queued ? " It is busy and reads this next." : ""));
       const gen = D.gen;
       setTimeout(() => { if (gen === D.gen) deskPoll(D); }, 600);
     } else if (res.unclear) {

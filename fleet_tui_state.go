@@ -423,7 +423,8 @@ func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time)
 	if err != nil && st.keepsCards(err) {
 		// A poll that got no answer says nothing about the cards: they stay,
 		// with the scroll and any open panel, and the header tells their age.
-		// Every send reads the state again first, so an old card is safe.
+		// The server checks a card again before it types an answer, so an old
+		// card is safe.
 		st.missed = "service not answering"
 		var down *fleetHostDownError
 		if errors.As(err, &down) {

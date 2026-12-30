@@ -695,7 +695,9 @@ func (l *fleetLoop) closeAll() {
 func fleetSendVia(src *fleetLocal) func(fleetSayRequest) fleetSendResult {
 	return func(req fleetSayRequest) fleetSendResult {
 		if src.spool != nil {
-			return src.spool.say(src.Client, req)
+			if r, old := src.spool.say(req); !old {
+				return r
+			}
 		}
 		c, err := src.Client()
 		if err != nil {
@@ -819,7 +821,9 @@ func fleetSessionChatVia(src *fleetLocal) func(source string, t fleetChatTarget,
 func fleetSessionSayVia(src *fleetLocal) func(fleetSessionSayRequest) fleetSendResult {
 	return func(req fleetSessionSayRequest) fleetSendResult {
 		if src.spool != nil {
-			return src.spool.sessionSay(src.Client, req)
+			if r, old := src.spool.sessionSay(req); !old {
+				return r
+			}
 		}
 		c, err := src.Client()
 		if err != nil {

@@ -278,7 +278,25 @@ types into panes. Spec and plan: `docs/superpowers/`.
 - **Start FLEET:** a mutex across the handler, a 60s gap, a fresh collect,
   and a pending start blocks a second spawn (two taps must not make two
   FLEETs).
-- **Outbox:** memory only; card answers are never held.
+- **Send queue** (fleet_outbox.go, fleet_spool.go, the page's `queueSend`):
+  no send is ever dropped. A client saves each send (chat, card answer, batch,
+  session message) before it posts it, and posts it again with the same
+  `requestId` until the server answers: the TUI in one file per send under
+  `fleet-sends/` in the state directory, the page in `localStorage`
+  (`fleet.send.<id>`). A `requestId` makes the server queue the send in
+  `fleet-outbox.json` and answer `held` at once, without a session listing;
+  a known id is never queued twice. `runFleetOutbox` types the items in order
+  per target and retries for as long as it takes. `Typed` is saved before the
+  first key, so a restart never types a text twice. The card guards run in the
+  handler and again right before typing. An item ends `sent`, `unconfirmed`,
+  or `dropped` (card gone, changed or answered; session gone for 2 min; logins
+  revoked) with its text: the client puts it back in the input. A queued
+  answer counts as answered (attempt status `queued`, card in SENT). The files
+  hold typed text, mode 0600; logs still never do. Ids are remembered 7 days,
+  a client gives up after 6. A send without an id works as before: typed in
+  the request, held only when it is a plain message. A login revoke drops what
+  page logins queued (`forgetPageLeftoversLocked`: no Enter on it either).
+  Never put a state read or a session listing in front of a send.
 - **Auto switch** (auto_switch.go): `auto-switch.json` (`enabled` false,
   `threshold` 95, `pollSeconds` 120, optional `accountThresholds`
   `{name: pct}`; parsed like the event configs). Every threshold rule below
@@ -385,9 +403,9 @@ types into panes. Spec and plan: `docs/superpowers/`.
   lists it with the skipped ones on a confirm panel (option panel's arming;
   Enter also waits until a frame drew the last card line, `seenAll`; a new
   state that moves FLEET or any listed card closes it), and sends it as ONE
-  message (`fleetBatchVia` → `fleetBatchJob`): one state re-read drops
-  stale or answered cards, then one `POST /fleet/say/batch` (strict body,
-  `{"answers":[{text,cardId,cardHash,optionKey}]}`, all four required, ≤50
+  message (`fleetBatchVia`; `fleetBatchJob` only for a server without the send queue): one
+  `POST /fleet/say/batch` (strict body,
+  `{"answers":[{text,cardId,cardHash,optionKey}],"requestId"}`, all four required, ≤50
   (`leanBatch` skips the rest), no repeats) types the rest into FLEET one answer per line (grok: joined).
   The server runs `/fleet/say`'s card guards per answer under `sayMu`
   (a refused card is left out and reported alone, none left = `no_cards`),
