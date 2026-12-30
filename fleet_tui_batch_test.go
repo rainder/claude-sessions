@@ -202,7 +202,7 @@ func TestFleetBatchPanelKeys(t *testing.T) {
 		v           func() fleetStateView
 		err         error
 	}{
-		{"error", "FLEET is not answering — FLEET's picks cancelled", fleetBatchView, errors.New("down")},
+		{"token rejected", "FLEET is not answering — FLEET's picks cancelled", fleetBatchView, errFleetUnauthorized},
 		{"ambiguous", "FLEET is not answering — FLEET's picks cancelled", func() fleetStateView {
 			v := fleetBatchView()
 			v.Ambiguous = []string{"x", "y"}
@@ -249,6 +249,14 @@ func TestFleetBatchPanelKeys(t *testing.T) {
 		v := fleetBatchView()
 		v.Answered["c"] = fleetAnswerWith(fleetAttemptSent) // a skipped card
 		st.applyState(v, nil, now)
+		if st.batch == nil || st.toast != "" {
+			t.Fatalf("batch = %v toast = %q", st.batch, st.toast)
+		}
+	})
+
+	t.Run("a failed poll keeps the panel", func(t *testing.T) {
+		st := open()
+		st.applyState(fleetStateView{}, errors.New("down"), now)
 		if st.batch == nil || st.toast != "" {
 			t.Fatalf("batch = %v toast = %q", st.batch, st.toast)
 		}

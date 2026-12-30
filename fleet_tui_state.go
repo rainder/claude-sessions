@@ -96,6 +96,8 @@ type fleetViewState struct {
 	usage         *accountUsageLine // the header's weekly usage bar; nil: none
 	loaded        bool
 	err           string      // non-empty: the one line shown instead of the cards
+	missed        string      // non-empty: the last poll failed, and the header says so over the cards of readAt
+	readAt        time.Time   // when view was applied
 	all           []fleetItem // every card fleetItems lists; lookups that must see a hidden card use it
 	items         []fleetItem // the cards the list shows (fleetVisibleItems of all); selection indexes it
 	sentOpen      bool        // s: the SENT section lists every card, not only the newest; memory only
@@ -397,9 +399,26 @@ func (st *fleetViewState) selectVisible(id string, fallback int) {
 	st.sel = max(st.sel, 0)
 }
 
+// keepsCards reports whether a failed poll leaves the screen as it is: a
+// state is on it, and err is not a rejected token, which no retry mends.
+func (st *fleetViewState) keepsCards(err error) bool {
+	return st.loaded && st.err == "" && len(st.view.Ambiguous) == 0 && !errors.Is(err, errFleetUnauthorized)
+}
+
 // applyState takes one /fleet/state result.
 func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time) {
-	st.loaded = true
+	if err != nil && st.keepsCards(err) {
+		// A poll that got no answer says nothing about the cards: they stay,
+		// with the scroll and any open panel, and the header tells their age.
+		// Every send reads the state again first, so an old card is safe.
+		st.missed = "service not answering"
+		var down *fleetHostDownError
+		if errors.As(err, &down) {
+			st.missed = "not reachable"
+		}
+		return
+	}
+	st.loaded, st.missed = true, ""
 	if msg := st.batchCloseReason(v, err); msg != "" {
 		st.batch = nil
 		st.setToast(msg, fleetToastWarn, now)
@@ -426,7 +445,7 @@ func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time)
 	// The ship's body (no card, or only SENT ones and the list not opened),
 	// whatever chat sits over it: shipOn without the overlay checks.
 	wasShip := len(old) == 0 || (!st.listMode && fleetOnlySent(old))
-	st.err, st.view, st.all = "", v, fleetItems(v)
+	st.err, st.view, st.all, st.readAt = "", v, fleetItems(v), now
 	if len(st.all) == 0 || !fleetOnlySent(st.all) {
 		// An open or unconfirmed card shows the list anyway; with no card
 		// at all there is nothing to list. Either way the next all-sent

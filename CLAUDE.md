@@ -360,6 +360,10 @@ types into panes. Spec and plan: `docs/superpowers/`.
   servers.yaml host. Views carry `Source`; send, dismiss and attach refuse
   when the chosen host moved. Network calls run only in `fleetJob`s or the
   badge hub, never on the render path.
+- **Failed poll (TUI):** once a state is shown, a poll with no answer keeps
+  the cards, scroll and open panels (the A panel too); only the header changes
+  (`st.missed`: red `not reachable`, `read <age> ago`), so no row moves. A 401
+  still replaces the body, as does any error before the first state.
 - **TUI keys:** a digit opens a confirm panel; `R` sends the option whose
   `Key == card.Lean` (exactly one match) with no panel, and only on an
   unanswered card (a correction is `c`, a digit and the panel; plain `r`

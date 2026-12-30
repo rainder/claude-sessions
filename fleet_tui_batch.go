@@ -302,8 +302,9 @@ func (st *fleetViewState) applyBatch(r fleetBatchResult, now time.Time) (refetch
 }
 
 // batchCloseReason is why a new state closes the open A panel, "" when it
-// stays: FLEET gone, ambiguous or on another host, or a card it lists no
-// longer asked with its hash or answered since (the option panel's rule).
+// stays: the token rejected, FLEET gone, ambiguous or on another host, or a
+// card it lists no longer asked with its hash or answered since (the option
+// panel's rule).
 // The panel never closes under a running job, whose own re-checks decide.
 func (st *fleetViewState) batchCloseReason(v fleetStateView, err error) string {
 	b := st.batch

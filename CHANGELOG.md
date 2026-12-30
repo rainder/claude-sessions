@@ -524,6 +524,10 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Fleet view (TUI): a failed poll no longer replaces the cards with "FLEET host
+  … is not reachable". The cards, the scroll and an open panel stay, and the
+  header says the host is not reachable and how old the cards are.
+
 - Ticket and conversation summaries cost far less. The `claude -p` call
   runs with `--safe-mode --strict-mcp-config --no-session-persistence`: no
   CLAUDE.md, hooks, skills, plugins or MCP context ($0.005 instead of $0.079

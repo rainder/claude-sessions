@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -363,6 +364,48 @@ func TestFleetViewServiceErrors(t *testing.T) {
 	st.applyState(fleetTestView(fleetTestCard("a", "needs-you")), nil, now)
 	if st.err != "" || len(st.items) != 1 {
 		t.Fatalf("err = %q items = %d", st.err, len(st.items))
+	}
+}
+
+// A poll that fails while Andy reads must change the header only.
+func TestFleetViewFailedPollKeepsCards(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&fleetHostDownError{host: "ws"}, "not reachable"},
+		{errors.New("dial tcp: refused"), "service not answering"},
+		{&fleetStatusError{Status: 503}, "service not answering"},
+	} {
+		st := fleetTestState(fleetTestView(fleetTestCard("a", "needs-you"), fleetTestCard("b", "needs-you")), now)
+		st.sel = 1
+		before := strings.Split(fleetRendered(st, 100, 30, now), "\n")
+		st.handleKey("1", false, now)
+		if st.panel == nil {
+			t.Fatal("no panel")
+		}
+		panel := st.panel
+		st.applyState(fleetStateView{}, tc.err, now.Add(time.Minute))
+		if st.panel != panel || st.sel != 1 || st.selected() == nil {
+			t.Fatalf("%v: panel %v sel %d", tc.err, st.panel, st.sel)
+		}
+		st.panel = nil
+		after := strings.Split(fleetRendered(st, 100, 30, now), "\n")
+		if !strings.Contains(after[0], tc.want) || !strings.Contains(after[0], "read ") {
+			t.Fatalf("%v: header %q", tc.err, after[0])
+		}
+		if !slices.Equal(before[1:], after[1:]) {
+			t.Fatalf("%v: the body moved:\n%s\n---\n%s", tc.err, strings.Join(before, "\n"), strings.Join(after, "\n"))
+		}
+		st.applyState(fleetTestView(fleetTestCard("a", "needs-you")), nil, now)
+		if h := fleetRendered(st, 100, 30, now); strings.Contains(h, tc.want) || len(st.items) != 1 {
+			t.Fatalf("%v: not cleared: %q", tc.err, h)
+		}
+		st.applyState(fleetStateView{}, errFleetUnauthorized, now)
+		if st.err != fleetToastTokenBad {
+			t.Fatalf("401: err = %q", st.err)
+		}
 	}
 }
 

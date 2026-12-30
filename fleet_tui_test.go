@@ -193,7 +193,7 @@ func TestRenderFleetViewGreyedAndNotes(t *testing.T) {
 
 func TestRenderFleetViewNoService(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
-	st := fleetTestState(fleetRenderView(now), now)
+	st := &fleetViewState{} // no state yet: nothing to keep on screen
 	st.applyState(fleetStateView{}, errors.New("dial tcp: refused"), now)
 	out := fleetRendered(st, 120, 30, now)
 	if !strings.Contains(out, "claude-sessions service restart") {
