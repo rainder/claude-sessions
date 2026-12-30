@@ -30,6 +30,7 @@ import (
 // The two real implementations (securityFindPassword / securityAddPassword) are
 // therefore deliberately never executed by any test.
 func TestMain(m *testing.M) {
+	costStoreDir = func() string { return "" } // never the real store; costStoreRig sets one
 	keychainRead = func() ([]byte, error) { panic("test reached the real Keychain (read)") }
 	keychainWrite = func([]byte) error { panic("test reached the real Keychain (write)") }
 	// Same fail-closed rule for the usage endpoint: a test that reaches the
