@@ -131,6 +131,9 @@ func fleetOptionIndex(key string, n int) (int, bool) {
 	return i, i < n
 }
 
+// fleetCommentMark stands between an option's text and the comment.
+const fleetCommentMark = " Andy adds: "
+
 // fleetSendText is the text typed into FLEET: the option's send, plus the
 // comment with every whitespace run collapsed to one space.
 func fleetSendText(send, comment string) string {
@@ -138,7 +141,7 @@ func fleetSendText(send, comment string) string {
 	if c == "" {
 		return send
 	}
-	return send + " Andy adds: " + c
+	return send + fleetCommentMark + c
 }
 
 // fleetOtherText is the text typed into FLEET for an Other answer: Andy's

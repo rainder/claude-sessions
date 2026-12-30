@@ -85,6 +85,11 @@ type fleetStateView struct {
 	Cards       []fleetCardView
 	CardHashes  map[string]string
 	Answered    map[string]fleetAnswer
+	// Outbox is what the server still has to type, and what became of the
+	// rest (fleetSpool.settle). Never drawn.
+	Outbox []fleetOutboxView
+	// ReadFrom is when this read began. Set by the view's loop.
+	ReadFrom time.Time
 	// Sessions is the server's working list, raw and never drawn as is: only
 	// what the attach and session chat keys need, and its length for the
 	// empty view's count. nil
@@ -161,6 +166,7 @@ func decodeFleetStateView(data []byte) (fleetStateView, error) {
 			}
 		}
 	}
+	_ = json.Unmarshal(m["outbox"], &v.Outbox)
 	v.Sessions = decodeFleetWorkSessions(m["sessions"])
 	var holds map[string]json.RawMessage
 	if json.Unmarshal(m["holds"], &holds) == nil {
@@ -480,35 +486,48 @@ type fleetSayBatchOutcome struct {
 // (POST /fleet/say/batch). Each request must be a card option answer: no
 // correction, no Other. A 404 is a server too old for the route.
 func (c *fleetClient) SayBatch(reqs []fleetSayRequest) fleetSayBatchOutcome {
+	o, data := c.postSayData("/fleet/say/batch", fleetBatchPayload(reqs, ""))
+	out := fleetSayBatchOutcome{fleetSayOutcome: o}
+	if o.Status/100 != 2 || o.Unclear {
+		return out
+	}
+	if out.Results = fleetBatchResults(data, len(reqs)); out.Results == nil {
+		out.Unclear = true
+	}
+	return out
+}
+
+// fleetBatchPayload is the body of POST /fleet/say/batch.
+func fleetBatchPayload(reqs []fleetSayRequest, requestID string) any {
 	type answer struct {
 		Text      string `json:"text"`
 		CardID    string `json:"cardId"`
 		CardHash  string `json:"cardHash"`
 		OptionKey string `json:"optionKey"`
 	}
-	payload := struct {
-		Answers []answer `json:"answers"`
-	}{Answers: make([]answer, len(reqs))}
+	answers := make([]answer, len(reqs))
 	for i, r := range reqs {
-		payload.Answers[i] = answer{Text: r.Text, CardID: r.CardID, CardHash: r.CardHash, OptionKey: r.OptionKey}
+		answers[i] = answer{Text: r.Text, CardID: r.CardID, CardHash: r.CardHash, OptionKey: r.OptionKey}
 	}
-	o, data := c.postSayData("/fleet/say/batch", payload)
-	out := fleetSayBatchOutcome{fleetSayOutcome: o}
-	if o.Status/100 != 2 || o.Unclear {
-		return out
-	}
+	return struct {
+		Answers   []answer `json:"answers"`
+		RequestID string   `json:"requestId,omitempty"`
+	}{answers, requestID}
+}
+
+// fleetBatchResults is a batch answer's n results, nil when it has not
+// exactly n good ones.
+func fleetBatchResults(data []byte, n int) []fleetSayResult {
 	var body struct {
 		Results []json.RawMessage `json:"results"`
 	}
-	if json.Unmarshal(data, &body) != nil || len(body.Results) != len(reqs) {
-		out.Unclear = true
-		return out
+	if json.Unmarshal(data, &body) != nil || len(body.Results) != n {
+		return nil
 	}
-	out.Results = make([]fleetSayResult, len(reqs))
+	out := make([]fleetSayResult, n)
 	for i, raw := range body.Results {
-		if !fleetDecodeSayResult(raw, &out.Results[i]) {
-			out.Unclear, out.Results = true, nil
-			return out
+		if !fleetDecodeSayResult(raw, &out[i]) {
+			return nil
 		}
 	}
 	return out
@@ -522,11 +541,15 @@ func (c *fleetClient) postSay(path string, payload any) fleetSayOutcome {
 
 // postSayData is postSay that also returns the body it read.
 func (c *fleetClient) postSayData(path string, payload any) (fleetSayOutcome, []byte) {
+	return c.postSayWithin(path, payload, fleetSayTimeout)
+}
+
+func (c *fleetClient) postSayWithin(path string, payload any, limit time.Duration) (fleetSayOutcome, []byte) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fleetSayOutcome{Unclear: true}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), fleetSayTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	hr, err := c.newRequest(ctx, http.MethodPost, path, body)
 	if err != nil {
@@ -1025,6 +1048,27 @@ type fleetLocal struct {
 	// and so must not wait on mu (a state job holds it for up to 10 s). nil
 	// when chosen is nil.
 	host atomic.Pointer[fleetHostRef]
+
+	// known is every client ever chosen, by base URL, under its own lock: a
+	// send must not wait for a state read (mu) nor fail because the last one
+	// did (clientFor).
+	knownMu sync.Mutex
+	known   map[string]*fleetClient
+
+	// spool keeps the Fleet view's sends until they are delivered
+	// (fleet_spool.go). nil: each is posted once, which only tests do.
+	spool *fleetSpool
+}
+
+// clientFor is the client of the service at base, nil when it was never
+// chosen; moved when FLEET is on another one now. It never waits.
+func (l *fleetLocal) clientFor(base string) (c *fleetClient, moved bool) {
+	if ref, ok := l.chosenHost(); base == "" || ok && ref.base != base {
+		return nil, true
+	}
+	l.knownMu.Lock()
+	defer l.knownMu.Unlock()
+	return l.known[base], false
 }
 
 // fleetHostRef is the host chosen for say, dismiss and attach: its base URL
@@ -1042,6 +1086,12 @@ func (l *fleetLocal) setChosenLocked(c *fleetClient, srv *ServerConfig) {
 		l.host.Store(nil)
 		return
 	}
+	l.knownMu.Lock()
+	if l.known == nil {
+		l.known = map[string]*fleetClient{}
+	}
+	l.known[c.base] = c
+	l.knownMu.Unlock()
 	ref := &fleetHostRef{base: c.base}
 	if srv != nil {
 		cp := *srv

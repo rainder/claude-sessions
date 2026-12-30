@@ -129,6 +129,8 @@ func (st *fleetViewState) openSessionChat(inBatch bool, now time.Time) fleetCmd 
 	return fleetCmdChatGet
 }
 
+const fleetChatNoticePrefix = "Andy opened chat on card "
+
 // chatNoticeFor is the line that tells FLEET Andy chats on card id's
 // session (tmux), as the page's openCardChat does: "Andy opened chat on card
 // <id> (<tmux>)" as a plain message (no card id, so never an answer), to
@@ -143,7 +145,7 @@ func (st *fleetViewState) chatNoticeFor(id, tmux, source string) *fleetSayReques
 		!fleetSessionNameRe.MatchString(id) || !fleetSessionNameRe.MatchString(tmux) {
 		return nil
 	}
-	return &fleetSayRequest{Source: source, Text: "Andy opened chat on card " + id + " (" + tmux + ")"}
+	return &fleetSayRequest{Source: source, Text: fleetChatNoticePrefix + id + " (" + tmux + ")"}
 }
 
 // markChatTold records that FLEET was sent the chat notice for card id.
@@ -388,7 +390,7 @@ func (st *fleetViewState) applyChatSend(d fleetChatSent, now time.Time) {
 	msg, kind, _ := fleetSendToast(r.Out)
 	switch {
 	case r.Out.Result.OK && r.Out.Result.Held:
-		msg, kind = "FLEET is busy — the message waits in the outbox", fleetToastInfo
+		msg, kind = fleetHeldToast(r.Out.Result.Code), fleetToastInfo
 	case r.Out.Result.OK && r.Out.Result.Queued:
 		msg, kind = "FLEET is busy — it reads your message next", fleetToastInfo
 	}
@@ -426,6 +428,8 @@ func fleetSessionSendToast(o fleetSayOutcome) (string, fleetToastKind) {
 		return "delivery not confirmed — check the session", fleetToastWarn
 	case o.Status == 401:
 		return fleetToastTokenBad, fleetToastErr
+	case r.OK && r.Held:
+		return fleetHeldToast(r.Code), fleetToastInfo
 	case r.OK && r.Queued:
 		return "the session is busy — it reads your message next", fleetToastInfo
 	case r.OK:

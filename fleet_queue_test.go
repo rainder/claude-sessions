@@ -305,3 +305,33 @@ func TestFleetQueueRevokeKeepsTheTUIsItems(t *testing.T) {
 		t.Fatalf("%+v", v)
 	}
 }
+
+// A revoke that hits an item while it is being typed holds across a restart,
+// and no later send presses Enter on that text.
+func TestFleetQueueRevokeDuringTyping(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "outbox.json")
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	ob := &rig.s.fleet.outbox
+	ob.path = path
+	p.stuck = true
+	ob.add(&fleetOutboxItem{ID: "from-page", Text: longSay, Cookie: true, Direct: true}, rig.now)
+	enter := rig.s.fleet.pressEnter
+	rig.s.fleet.pressEnter = func(target string) error {
+		ob.dropQueued("revoked", rig.now)
+		return enter(target)
+	}
+	rig.tickAfter(time.Second)
+	if v := ob.view(rig.now); v[0].Status != fleetOutboxDropped || len(rig.s.fleet.leftover) != 0 {
+		t.Fatalf("%+v leftover %+v", v, rig.s.fleet.leftover)
+	}
+
+	ob.items = []*fleetOutboxItem{{ID: "mid-flight", Text: "x", Status: fleetOutboxQueued, Cookie: true, Revoked: true, RevokedAt: rig.now}}
+	ob.mu.Lock()
+	ob.saveLocked()
+	ob.mu.Unlock()
+	fresh := fleetOutbox{path: path}
+	fresh.load()
+	if v := fresh.view(rig.now); len(v) != 1 || v[0].Status != fleetOutboxDropped || v[0].Text != "" {
+		t.Fatalf("%+v", v)
+	}
+}

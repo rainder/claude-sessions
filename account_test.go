@@ -73,6 +73,7 @@ func TestMain(m *testing.M) {
 	batchConfigPath = isolatedBatchPath(realHome, batchConfigPathDefault)
 	batchSnapshotPath = isolatedBatchPath(realHome, batchSnapshotPathDefault)
 	batchPolicyPath = isolatedBatchPath(realHome, batchPolicyPathDefault)
+	fleetSpoolDir = func() string { return "" }
 	batchLogPath = isolatedBatchPath(realHome, batchLogPathDefault)
 	batchEventsPath = isolatedBatchPath(realHome, batchEventsPathDefault)
 	batchTextPath = isolatedBatchPath(realHome, batchTextPathDefault)

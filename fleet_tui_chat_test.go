@@ -246,7 +246,7 @@ func TestChatApplySend(t *testing.T) {
 	}{
 		"sent":    {ok(fleetSayResult{OK: true}), fleetToastSent, true},
 		"queued":  {ok(fleetSayResult{OK: true, Queued: true}), "FLEET is busy — it reads your message next", true},
-		"held":    {ok(fleetSayResult{OK: true, Held: true}), "FLEET is busy — the message waits in the outbox", true},
+		"held":    {ok(fleetSayResult{OK: true, Held: true}), fleetHeldToast(""), true},
 		"refused": {ok(fleetSayResult{Code: "not_submitted"}), "typed but not submitted — check FLEET's pane", false},
 		"400":     {fleetSendResult{Out: fleetSayOutcome{Status: 400, Body: "text must not start with ! or #"}}, "text must not start with ! or #", false},
 		"no conn": {fleetSendResult{CheckErr: errors.New("x")}, "could not reach FLEET's service", false},

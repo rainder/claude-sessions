@@ -36,12 +36,12 @@ import (
 // restart loses nothing. The mark "typed" is saved before the first key goes
 // out, so no restart can type a text twice.
 const (
-	fleetOutboxMax       = 200              // queued items; more → outbox_full
-	fleetOutboxKeepDone  = 10 * time.Minute // finished items stay visible this long
-	fleetOutboxKeepDrop  = 24 * time.Hour   // dropped ones, with their text
-	fleetOutboxKeepID    = 24 * time.Hour   // how long a finished request id is remembered
-	fleetOutboxEvery     = 2 * time.Second  // worker tick
-	fleetOutboxSlowAfter = 10               // attempts; then one per fleetOutboxSlow
+	fleetOutboxMax       = 200                // queued items; more → outbox_full
+	fleetOutboxKeepDone  = 10 * time.Minute   // finished items stay visible this long
+	fleetOutboxKeepDrop  = 7 * 24 * time.Hour // dropped ones, with their text
+	fleetOutboxKeepID    = 24 * time.Hour     // how long a finished request id is remembered
+	fleetOutboxEvery     = 2 * time.Second    // worker tick
+	fleetOutboxSlowAfter = 10                 // attempts; then one per fleetOutboxSlow
 	fleetOutboxSlow      = 10 * time.Second
 	fleetOutboxGoneFor   = 2 * time.Minute // a session missing this long has ended
 	fleetOutboxLogEvery  = 10 * time.Minute
@@ -109,11 +109,12 @@ type fleetOutboxItem struct {
 	// TypedSID is the session it was typed into.
 	TypedSID string `json:"typedSid,omitempty"`
 
-	// inflight: the worker has it now. revoked: a login revoke ran meanwhile;
-	// if that attempt does not type it, it is dropped.
-	inflight  bool
-	revoked   bool
-	revokedAt time.Time
+	// Revoked: a login revoke ran while the worker had it; if that attempt
+	// does not submit it, it is dropped. Saved, so a restart drops it too.
+	Revoked   bool      `json:"revoked,omitempty"`
+	RevokedAt time.Time `json:"revokedAt,omitzero"`
+
+	inflight  bool      // the worker has it now
 	nextAt    time.Time // no attempt before this
 	goneSince time.Time // its session is missing since
 	// seen: this process saw the typed text in the box and pressed Enter on it.
@@ -180,6 +181,7 @@ func (o *fleetOutbox) load() {
 	}
 	for _, it := range f.Items {
 		if it != nil && it.ID != "" && it.Status != "" {
+			o.dropIfRevokedLocked(it)
 			o.items = append(o.items, it)
 		}
 	}
@@ -215,7 +217,8 @@ func (o *fleetOutbox) wakeChan() chan struct{} {
 func (o *fleetOutbox) pruneLocked(now time.Time) {
 	keep := o.items[:0]
 	for _, it := range o.items {
-		if it.Status != fleetOutboxQueued && now.Sub(it.DoneAt) > fleetOutboxKeepID {
+		if it.Status != fleetOutboxQueued && now.Sub(it.DoneAt) > fleetOutboxKeepID &&
+			(it.Status != fleetOutboxDropped || now.Sub(it.DoneAt) > fleetOutboxKeepDrop) {
 			continue
 		}
 		keep = append(keep, it)
@@ -484,8 +487,9 @@ func (o *fleetOutbox) setTyped(id, sid string, typed bool) {
 // in flight, with code. A login revoke uses it: a message queued by a device
 // that was just logged out must not be typed later. An in-flight item is
 // flagged instead: if the attempt in progress does not type it, retry or
-// release drops it.
-func (o *fleetOutbox) dropQueued(code string, at time.Time) {
+// release drops it. The texts returned are typed already: no Enter may be
+// pressed on them any more (forgetLeftoversLocked).
+func (o *fleetOutbox) dropQueued(code string, at time.Time) (typed []string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, it := range o.items {
@@ -493,19 +497,30 @@ func (o *fleetOutbox) dropQueued(code string, at time.Time) {
 			continue
 		}
 		if it.inflight {
-			it.revoked, it.revokedAt = true, at
+			it.Revoked, it.RevokedAt = true, at
 			continue
+		}
+		if it.Typed {
+			typed = append(typed, it.Text)
 		}
 		o.endLocked(it, fleetOutboxDropped, code, at)
 	}
 	o.saveLocked()
+	return typed
+}
+
+func (o *fleetOutbox) isRevoked(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	it := o.findLocked(id)
+	return it != nil && it.Status == fleetOutboxDropped && it.Code == "revoked"
 }
 
 // dropIfRevokedLocked drops a queued item that a revoke flagged while it was
 // in flight. Caller holds o.mu.
 func (o *fleetOutbox) dropIfRevokedLocked(it *fleetOutboxItem) {
-	if it.revoked && it.Status == fleetOutboxQueued {
-		o.endLocked(it, fleetOutboxDropped, "revoked", it.revokedAt)
+	if it.Revoked && it.Status == fleetOutboxQueued {
+		o.endLocked(it, fleetOutboxDropped, "revoked", it.RevokedAt)
 		o.saveLocked()
 	}
 }
@@ -715,7 +730,12 @@ func (s *server) fleetOutboxSend(target string) bool {
 	if !ok {
 		return false
 	}
-	defer ob.release(it.ID)
+	defer func() {
+		ob.release(it.ID)
+		if ob.isRevoked(it.ID) {
+			f.forgetLeftoversLocked(it.Text)
+		}
+	}()
 	if !f.lastSayAt.IsZero() && now.Sub(f.lastSayAt) < fleetSayGap {
 		ob.retry(it.ID, "rate_limited", now)
 		return false
@@ -790,6 +810,19 @@ func (s *server) fleetOutboxSend(target string) bool {
 	}
 	ob.retry(it.ID, res.Code, s.fleetNow())
 	return false
+}
+
+// forgetLeftoversLocked makes the server press no Enter on texts it typed: a
+// login revoke dropped them. They stay in the box as a stranger's text would.
+// Caller holds sayMu.
+func (f *fleetDeps) forgetLeftoversLocked(texts ...string) {
+	for key, lo := range f.leftover {
+		for _, t := range texts {
+			if lo.text == t || lo.text == sendKeysFlatten(t) {
+				delete(f.leftover, key)
+			}
+		}
+	}
 }
 
 // fleetOutboxTarget resolves the session an item goes to. nil with the code

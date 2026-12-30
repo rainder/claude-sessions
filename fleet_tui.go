@@ -212,6 +212,12 @@ type fleetLoop struct {
 
 	// sendBatch is the A job body (fleetBatchVia).
 	sendBatch func([]fleetBatchItem) fleetBatchResult
+
+	// spool holds the sends on their way (nil: none); raw is the last state as
+	// read, before its overlay; spoolRev is the spool revision last shown.
+	spool    *fleetSpool
+	raw      *fleetStateView
+	spoolRev int
 }
 
 // startState starts one state fetch.
@@ -219,7 +225,9 @@ func (l *fleetLoop) startState() {
 	l.seq++
 	seq, fetch := l.seq, l.state
 	l.states = append(l.states, startFleetJob(func() fleetStateFetch {
+		from := time.Now()
 		v, err := fetch()
+		v.ReadFrom = from
 		return fleetStateFetch{seq: seq, view: v, err: err}
 	}))
 }
@@ -269,8 +277,15 @@ func (l *fleetLoop) reap(now time.Time) {
 			continue
 		}
 		l.applied = f.seq
+		if l.spool != nil && f.err == nil {
+			l.spool.settle(f.view)
+			l.raw = &f.view
+			l.spoolRev = l.spool.revision()
+			f.view = l.spool.overlay(f.view)
+		}
 		l.st.applyState(f.view, f.err, now)
 	}
+	l.showSpool(now)
 	var asked []fleetClarifyDone
 	l.clarifies, asked = reapFleetJobs(l.clarifies)
 	for _, d := range asked {
@@ -311,6 +326,25 @@ func (l *fleetLoop) reap(now time.Time) {
 	if c := l.st.clarify; c != nil && !c.loaded && c.err == "" && len(l.clarifies) == 0 {
 		l.startClarify(fleetCmdClarifyGet)
 	}
+}
+
+// showSpool brings the view up to date with the spool: a card whose answer is
+// on its way moves to SENT at once, whatever the next poll does, and a send
+// that could not be delivered gives its text back.
+func (l *fleetLoop) showSpool(now time.Time) {
+	if l.spool == nil {
+		return
+	}
+	l.st.applySpool(l.spool, now)
+	rev := l.spool.revision()
+	if rev == l.spoolRev || l.raw == nil || l.st.err != "" || l.st.sending {
+		return
+	}
+	l.spoolRev = rev
+	// Not a new reading: the header keeps the age of the one shown.
+	readAt, missed := l.st.readAt, l.st.missed
+	l.st.applyState(l.spool.overlay(*l.raw), nil, now)
+	l.st.readAt, l.st.missed = readAt, missed
 }
 
 // tellFleetChat sends FLEET the card's chat notice (chatNoticeFor) after a
@@ -660,6 +694,9 @@ func (l *fleetLoop) closeAll() {
 // Moved: FLEET moved, and the card on the new host is another card.
 func fleetSendVia(src *fleetLocal) func(fleetSayRequest) fleetSendResult {
 	return func(req fleetSayRequest) fleetSendResult {
+		if src.spool != nil {
+			return src.spool.say(src.Client, req)
+		}
 		c, err := src.Client()
 		if err != nil {
 			return fleetSendResult{CardID: req.CardID, CheckErr: err}
@@ -675,6 +712,11 @@ func fleetSendVia(src *fleetLocal) func(fleetSayRequest) fleetSendResult {
 // the items' Source like a send, read the state once, then fleetBatchJob.
 func fleetBatchVia(src *fleetLocal) func([]fleetBatchItem) fleetBatchResult {
 	return func(items []fleetBatchItem) fleetBatchResult {
+		if src.spool != nil && len(items) > 0 {
+			if res, old := src.spool.batch(items); !old {
+				return res
+			}
+		}
 		c, err := src.Client()
 		if err != nil {
 			return fleetBatchAll(items, fleetSendResult{CheckErr: err})
@@ -776,6 +818,9 @@ func fleetSessionChatVia(src *fleetLocal) func(source string, t fleetChatTarget,
 // card answer: a failed connect sent nothing, another host is Moved.
 func fleetSessionSayVia(src *fleetLocal) func(fleetSessionSayRequest) fleetSendResult {
 	return func(req fleetSessionSayRequest) fleetSendResult {
+		if src.spool != nil {
+			return src.spool.sessionSay(src.Client, req)
+		}
 		c, err := src.Client()
 		if err != nil {
 			return fleetSendResult{CheckErr: err}
@@ -935,6 +980,7 @@ func runFleetView(src *fleetLocal, wakes []wakeFD, usage func(host string) *acco
 		sessionGet: fleetSessionChatVia(src),
 		sessionSay: fleetSessionSayVia(src),
 		interval:   fleetBadgeInterval,
+		spool:      src.spool,
 	}
 	if attach != nil {
 		l.attach = fleetAttachVia(src, attach)
@@ -1716,6 +1762,9 @@ func fleetExpandedLines(st *fleetViewState, it fleetItem, cols int, now time.Tim
 				word = "You chose: "
 			}
 			out = append(out, fleetIndent+word+fleetAttemptLabel(a.Attempts[i]))
+		}
+		if a.latest().Status == fleetAttemptQueued {
+			out = append(out, fleetIndent+dim("queued — FLEET gets it as soon as its input is free"))
 		}
 		if a.latest().Status == fleetAttemptUnconfirmed {
 			out = append(out, fleetIndent+colorize(fleetSGRAmber, fleetToastUnclear))
