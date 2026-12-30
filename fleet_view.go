@@ -16,7 +16,7 @@ const (
 	fleetSecInbox   fleetSection = iota // not from a ticket (fleetCardOrigin), either kind
 	fleetSecApprove                     // explicit-yes
 	fleetSecDecide                      // needs-you
-	fleetSecSent                        // latest attempt sent
+	fleetSecSent                        // latest attempt sent, or queued on the server
 )
 
 // fleetItem is one decision card with its section and answer entry.
@@ -47,7 +47,7 @@ func fleetItems(v fleetStateView) []fleetItem {
 		if c.ID != "" {
 			if a, ok := v.Answered[c.ID]; ok {
 				it.Answer = &a
-				if a.latest().Status == fleetAttemptSent {
+				if s := a.latest().Status; s == fleetAttemptSent || s == fleetAttemptQueued {
 					it.Section = fleetSecSent
 				}
 			}
@@ -131,6 +131,9 @@ func fleetOptionIndex(key string, n int) (int, bool) {
 	return i, i < n
 }
 
+// fleetCommentMark stands between an option's text and the comment.
+const fleetCommentMark = " Andy adds: "
+
 // fleetSendText is the text typed into FLEET: the option's send, plus the
 // comment with every whitespace run collapsed to one space.
 func fleetSendText(send, comment string) string {
@@ -138,7 +141,7 @@ func fleetSendText(send, comment string) string {
 	if c == "" {
 		return send
 	}
-	return send + " Andy adds: " + c
+	return send + fleetCommentMark + c
 }
 
 // fleetOtherText is the text typed into FLEET for an Other answer: Andy's

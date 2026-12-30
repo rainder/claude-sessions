@@ -258,13 +258,16 @@ func fleetBatchReason(r fleetSendResult) string {
 func (st *fleetViewState) applyBatch(r fleetBatchResult, now time.Time) (refetch bool) {
 	st.sending = false
 	selID, _ := st.selectedIdentity()
-	sent, failure := 0, ""
+	sent, failure, verb := 0, "", "sent"
 	for i, res := range r.Results {
 		id := r.Items[i].Req.CardID
 		ok := res.CheckErr == nil && !res.Stale && !res.Moved && !res.Out.Unclear &&
 			res.Out.Status/100 == 2 && res.Out.Result.OK
 		if ok {
 			sent++
+			if res.Out.Result.Held {
+				verb = "queued"
+			}
 			if id == selID {
 				st.nextAfter = id
 			}
@@ -289,7 +292,7 @@ func (st *fleetViewState) applyBatch(r fleetBatchResult, now time.Time) (refetch
 			st.batchSent[id] = true
 		}
 	}
-	msg := fmt.Sprintf("sent %d of %d", sent, len(r.Items))
+	msg := fmt.Sprintf("%s %d of %d", verb, sent, len(r.Items))
 	kind := fleetToastInfo
 	if failure != "" || sent < len(r.Items) {
 		kind = fleetToastWarn

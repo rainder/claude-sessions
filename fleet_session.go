@@ -427,7 +427,10 @@ type fleetSessionSayBody struct {
 	Text   string          `json:"text"`
 	Desk   json.RawMessage `json:"desk"`
 	SID    *string         `json:"sid"`
-	desk   string
+	// RequestID, when set, queues the message and answers at once
+	// (fleet_outbox.go); the target is then checked only when it is typed.
+	RequestID *string `json:"requestId"`
+	desk      string
 }
 
 func decodeFleetSessionSayBody(w http.ResponseWriter, r *http.Request) (fleetSessionSayBody, error) {
@@ -445,6 +448,9 @@ func decodeFleetSessionSayBody(w http.ResponseWriter, r *http.Request) (fleetSes
 		return fleetSessionSayBody{}, errors.New("bad desk")
 	}
 	body.desk = desk
+	if body.RequestID != nil && !fleetRequestIDRe.MatchString(*body.RequestID) {
+		return fleetSessionSayBody{}, errors.New("bad requestId")
+	}
 	return *body, nil
 }
 
@@ -491,6 +497,13 @@ func (s *server) fleetSessionSay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if body.RequestID != nil {
+		res := s.fleetQueue(&fleetOutboxItem{ID: *body.RequestID, Text: text, Target: name, SID: sid, Desk: body.desk},
+			fleetQueueLogin(r, kind))
+		writeJSON(w, fleetQueueStatus(res), fleetSessionSayResult{res, name})
+		return
+	}
+
 	f := &s.fleet
 	f.sayMu.Lock()
 	defer f.sayMu.Unlock()
@@ -516,7 +529,9 @@ func (s *server) fleetSessionSay(w http.ResponseWriter, r *http.Request) {
 		writeFleetSessionErr(w, rerr, name)
 		return
 	}
-	res := s.fleetTypeInto(row, text, fleetSayOther)
+	who := fleetSayOther
+	who.cookie, who.gen = kind == fleetAuthCookie, f.revokes.Load()
+	res := s.fleetTypeInto(row, text, who)
 	if res.OK {
 		done := s.fleetSayDoneLocked(key)
 		s.logFleetSessionSend(done, name, text)

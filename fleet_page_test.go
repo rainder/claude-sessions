@@ -82,7 +82,7 @@ func TestFleetPageIsSelfContainedAndSafe(t *testing.T) {
 		"/fleet/card/dismiss", "state.answered", "state.cardHashes", "optionKey:", "correction:",
 		"already_answered:", "card_changed:", "card_gone:", "Already answered on another device",
 		"function loadLegacyPending(", "function answerOf(", "function hashOf(", `" + tm + ")", null)`,
-		"sheet.correction = correcting.has(id) || answerOf(id) !== null", "correction = sheet.correction;", "sayCard(text, id, str(o.key), hash, correction)", "!sheet.correction && answerOf(", `"Already answered on another device.", true)`,
+		"sheet.correction = correcting.has(id) || answerOf(id) !== null", "correction = sheet.correction;", "sayCard(text, id, str(o.key), hash, correction, {card: id,", "!sheet.correction && answerOf(", `"Already answered on another device.", true)`,
 		// Both composers take images: paste, drop and a file picker. The
 		// picker has no capture attribute (a phone must offer its photo
 		// library and screenshots), the images upload first, and the text
@@ -273,7 +273,7 @@ function world(pref, pick) {
     const sid = p ? decodeURIComponent(p[1]) : "sid-" + (m ? m[1] : "");
     return {body: {target: {canSend: true, sessionId: sid}, source: "transcript", turns: [], pos: 1}};
   }
-  async function postSay(url, payload) { said.push(payload); return {ok: true}; }
+  async function queueSend(url, payload) { said.push(payload); return {ok: true}; }
   async function uploadImages() { return {ok: true, paths: []}; }
   const withImages = t => t, tooLong = () => false, TOO_LONG = "too long";
   const mergeSession = (v, d) => { v.target = d.target; v.source = d.source; return false; }, renderSessionLog = () => {};

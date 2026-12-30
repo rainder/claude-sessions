@@ -189,6 +189,9 @@ func fleetSendToast(o fleetSayOutcome) (msg string, kind fleetToastKind, refetch
 	case o.Status/100 == 2:
 		r := o.Result
 		if r.OK {
+			if r.Held {
+				return fleetHeldToast(r.Code), fleetToastInfo, true
+			}
 			if r.Queued {
 				return "FLEET is busy — it reads your answer next", fleetToastInfo, true
 			}
@@ -221,7 +224,17 @@ func fleetSendToast(o fleetSayOutcome) (msg string, kind fleetToastKind, refetch
 	return fmt.Sprintf("HTTP %d", o.Status), fleetToastErr, false
 }
 
-// fleetSendJob re-reads the state, refuses locally when the card is gone or
+// fleetHeldToast is the toast of a queued send: with the server, or, when it
+// did not answer yet, with this TUI's spool.
+func fleetHeldToast(code string) string {
+	if code == fleetCodeSpooled {
+		return "queued here — the server is slow; it goes out by itself"
+	}
+	return "queued — typed as soon as the input is free"
+}
+
+// fleetSendJob is the send to a server that knows no request ids (else
+// fleetSpool.say). It re-reads the state, refuses locally when the card is gone or
 // changed, and only then posts the answer. A request with no card id is a
 // plain line: it has no card to check, so it is posted at once. Runs off the
 // UI goroutine.
@@ -410,7 +423,8 @@ func (st *fleetViewState) applyState(v fleetStateView, err error, now time.Time)
 	if err != nil && st.keepsCards(err) {
 		// A poll that got no answer says nothing about the cards: they stay,
 		// with the scroll and any open panel, and the header tells their age.
-		// Every send reads the state again first, so an old card is safe.
+		// The server checks a card again before it types an answer, so an old
+		// card is safe.
 		st.missed = "service not answering"
 		var down *fleetHostDownError
 		if errors.As(err, &down) {
