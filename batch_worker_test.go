@@ -718,7 +718,7 @@ func TestBatchOutboxLoneLeftover(t *testing.T) {
 	// The limit of the recovery holds.
 	r, p = setup()
 	p.stuck = true
-	for range 5 {
+	for range fleetLeftoverTries + 3 {
 		r.tick()
 	}
 	check("stuck", r, p, fleetLeftoverTries, text)

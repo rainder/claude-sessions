@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -235,7 +236,7 @@ func TestFleetSayLeftoverRecoveryIsCapped(t *testing.T) {
 	p.stuck = true
 	rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil)
 	p.enters = 0
-	for i := 0; i < 4; i++ {
+	for i := range fleetLeftoverTries + 2 {
 		rig.now = rig.now.Add(time.Minute)
 		if _, res := rig.post(t, cardHi, nil); res.Code != "input_busy" {
 			t.Fatalf("%d: %+v", i, res)
@@ -790,5 +791,84 @@ func TestFleetOutboxRevokeOutlastsInFlightAttempt(t *testing.T) {
 		if v.ID == c && v.Status != fleetOutboxSent {
 			t.Fatalf("delivered in-flight item = %+v, want sent", v)
 		}
+	}
+}
+
+// A text taller than the box scrolls it and hides the ❯ line.
+func TestPaneInputTextScrolledNoPrompt(t *testing.T) {
+	got, found := paneInputText(readFixture(t, "pane-scrolled-no-prompt.ansi"))
+	if !found || !strings.HasPrefix(got, "Andy decides on ey-test-card-number-15:") || !strings.HasSuffix(got, "number-40: OPTION40") {
+		t.Fatalf("found %v %q", found, got)
+	}
+	// The same rule left in old output above a live box is not the box.
+	old := "─── ↑ 3 more ──────────────\n  old\n──────────────\n" + boxCapture("live")
+	if got, found := paneInputText(old); !found || got != "live" {
+		t.Fatalf("old rule: found %v %q", found, got)
+	}
+}
+
+func TestFleetSayScrolledNoPromptIsSubmitted(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 40; i++ {
+		lines = append(lines, fmt.Sprintf("Andy decides on ey-test-card-number-%d: OPTION%d", i, i))
+	}
+	rig := newSayRig(t, []Session{fleetRow()})
+	rig.captures = []string{emptyBoxCapture, readFixture(t, "pane-scrolled-no-prompt.ansi"), emptyBoxCapture}
+	if _, res := rig.post(t, sayBody(t, map[string]any{"text": strings.Join(lines, "\n")}), nil); !res.OK || rig.enters != 1 {
+		t.Fatalf("%+v enters %d", res, rig.enters)
+	}
+}
+
+// The box is read half drawn, then holds the whole text: Enter did not take.
+func TestFleetSayHalfDrawnTextGetsAnotherEnter(t *testing.T) {
+	rig := newSayRig(t, []Session{fleetRow()})
+	rig.captures = []string{emptyBoxCapture, boxCapture(longSay[:20]), boxCapture(longSay), boxCapture(longSay), emptyBoxCapture}
+	if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); !res.OK || rig.enters != 2 {
+		t.Fatalf("%+v enters %d", res, rig.enters)
+	}
+}
+
+// A text drawn after the send gave up is submitted with no further send, and
+// a person's text never is.
+func TestFleetLeftoverTickSubmits(t *testing.T) {
+	for box, want := range map[string]int{longSay: 1, longSay + " and more": 0, "my own draft": 0} {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		p.hideTyped = true
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+			t.Fatalf("%+v", res)
+		}
+		p.box = box
+		rig.now = rig.now.Add(fleetLeftoverEvery)
+		rig.s.fleetLeftoverTick()
+		rig.now = rig.now.Add(time.Minute)
+		rig.s.fleetLeftoverTick()
+		if p.enters != want || len(p.typed) != 1 {
+			t.Errorf("%q: enters %d typed %d", box, p.enters, len(p.typed))
+		}
+		if _, left := rig.s.fleet.leftover["fleet"]; left != (want == 0) {
+			t.Errorf("%q: leftover kept = %v", box, left)
+		}
+	}
+}
+
+// Enters that do not take back off and stop at the cap.
+func TestFleetLeftoverTickBacksOff(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	p.stuck = true
+	rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil)
+	p.enters = 0
+	rig.now = rig.now.Add(fleetLeftoverEvery)
+	rig.s.fleetLeftoverTick()
+	rig.now = rig.now.Add(time.Second)
+	rig.s.fleetLeftoverTick()
+	if p.enters != 1 {
+		t.Fatalf("enters %d, want 1 before the wait is over", p.enters)
+	}
+	for range 20 {
+		rig.now = rig.now.Add(time.Minute)
+		rig.s.fleetLeftoverTick()
+	}
+	if p.enters >= fleetLeftoverTries+1 || p.enters < 4 {
+		t.Fatalf("enters %d", p.enters)
 	}
 }
