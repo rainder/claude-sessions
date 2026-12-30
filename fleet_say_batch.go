@@ -222,7 +222,7 @@ func (s *server) fleetSayBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	who := fleetSayFLEET
-	who.cookie = kind == fleetAuthCookie
+	who.cookie, who.gen = kind == fleetAuthCookie, f.revokes.Load()
 	res := s.fleetTypeInto(*fresh, text, who)
 	out.fleetSayResult = res
 	for _, i := range kept {

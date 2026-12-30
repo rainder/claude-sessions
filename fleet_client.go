@@ -1053,7 +1053,9 @@ type fleetLocal struct {
 	// send must not wait for a state read (mu) nor fail because the last one
 	// did (clientFor).
 	knownMu sync.Mutex
-	known   map[string]*fleetClient
+	// live: the chosen host is one FLEET runs on, not a fallback.
+	live  atomic.Bool
+	known map[string]*fleetClient
 
 	// spool keeps the Fleet view's sends until they are delivered
 	// (fleet_spool.go). nil: each is posted once, which only tests do.
@@ -1145,7 +1147,9 @@ func (l *fleetLocal) localStateLocked() (fleetStateView, error) {
 // cards when some remote answered, else the local error.
 func (l *fleetLocal) discoverLocked() (fleetStateView, error) {
 	lv, lerr := l.localStateLocked()
+	l.live.Store(false)
 	if lerr == nil && lv.Fleet.Alive {
+		defer l.live.Store(true)
 		l.setChosenLocked(l.c, nil)
 		l.sticky, l.stickyName, l.stickySrv = nil, "", ServerConfig{}
 		lv.Source = l.c.base
@@ -1180,6 +1184,7 @@ func (l *fleetLocal) discoverLocked() (fleetStateView, error) {
 	}
 	switch {
 	case len(live) == 1:
+		defer l.live.Store(true)
 		l.sticky, l.stickyName, l.stickySrv = live[0].c, live[0].name, live[0].srv
 		return pick(live[0])
 	case len(live) > 1:

@@ -9,6 +9,12 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- FLEET send queue: a chat message, card answer, batch or session message sent
+  from the Fleet view (TUI) or the page is saved at once, queued on the server
+  and retried until it is typed. A slow or restarting server no longer loses it
+  ("deadline exceeded"). A queued answer shows as answered; a text that can no
+  longer be delivered comes back to the user.
+
 - FLEET INBOX: a new first list, in the Fleet view (TUI) and on the page, for
   open cards that did not come from a ClickUp ticket. A card's new optional
   `source` (`ticket`, `slack`, `dm`, `email`, `reminder`, `session`) decides,

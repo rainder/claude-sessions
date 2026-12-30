@@ -1751,10 +1751,11 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (!k || !k.startsWith(SEND_KEY)) continue;
-        const o = obj(JSON.parse(localStorage.getItem(k)));
+        let o = null;
+        try { o = obj(JSON.parse(localStorage.getItem(k))); } catch { continue; }
         if (o && SEND_KEY + str(o.id) === k && str(o.url) && obj(o.payload)) found.push(o);
       }
-    } catch { /* storage off or a torn entry */ }
+    } catch { /* storage off */ }
     found.sort((a, b) => (num(a.at) ? a.at : 0) - (num(b.at) ? b.at : 0));
     for (const o of found) sends.set(o.id, {id: o.id, url: o.url, payload: o.payload, meta: obj(o.meta) || {}, at: num(o.at) ? o.at : Date.now(),
       stored: true, takenSeq: o.taken === true ? 0 : null, tries: 0, next: 0, busy: false});
@@ -1858,7 +1859,14 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       const D = targets().find(D => D.tmux === t);
       if (D) { D.els.say.value = add(D.els.say.value); deskGrow(D); deskApplySend(D); }
       else if (sv.open && sv.tmux === t) { $("sv-say").value = add($("sv-say").value); svGrow(); svApplySend(); }
-      else sv.drafts.set(t, add(str(sv.drafts.get(t))));
+      else {
+        // That input may never open again: a bubble in the FLEET chat stays.
+        chat.local.push({id: newLocalID(), text, target: t, sid: "", ts: Date.now(), status: unsure ? "unconfirmed" : "failed", outboxId: "", heldSeq: 0, hidden: false, confirm: false, timer: 0, busy: false});
+        saveChatStore();
+        renderChat();
+        toast((unsure ? "Delivery to " + t + " is not confirmed." : "Not sent to " + t + ". " + why) + " Your text is in the FLEET chat.", true);
+        return;
+      }
       toast(unsure ? "Delivery to " + t + " is not confirmed. Check it before you send again. Your text is back in its input."
         : "Not sent to " + t + ". " + why + " Your text is back in its input.", true);
       return;
@@ -4786,7 +4794,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   function saveChatStore() {
     const now = Date.now();
     const out = chat.local.filter(m => m.status === "queued" || now - m.ts <= PEND_MAX).slice(-CHAT_MAX)
-      .map(m => ({id: m.id, text: m.text, sessionId: m.sid, at: new Date(m.ts).toISOString(), status: m.status, outboxId: m.outboxId || undefined}));
+      .map(m => ({id: m.id, text: m.text, target: m.target || undefined, sessionId: m.sid, at: new Date(m.ts).toISOString(), status: m.status, outboxId: m.outboxId || undefined}));
     try {
       if (out.length) localStorage.setItem(CHAT_KEY, JSON.stringify(out));
       else localStorage.removeItem(CHAT_KEY);
@@ -4811,7 +4819,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       if (chat.local.some(m => m.id === str(o.id))) continue;
       const oid = str(o.outboxId);
       const status = (st === "queued" && oid) || sends.has(oid) ? "queued" : st === "failed" ? "failed" : "unconfirmed";
-      chat.local.push({id: str(o.id), text: str(o.text), sid: str(o.sessionId), ts, status, outboxId: status === "queued" ? oid : "", heldSeq: 0, hidden: false, confirm: false, timer: 0, busy: false});
+      chat.local.push({id: str(o.id), text: str(o.text), target: str(o.target), sid: str(o.sessionId), ts, status, outboxId: status === "queued" ? oid : "", heldSeq: 0, hidden: false, confirm: false, timer: 0, busy: false});
     }
     chat.local = chat.local.slice(-CHAT_MAX);
     saveChatStore();
@@ -4830,7 +4838,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     if (!chat.local.length) return false;
     const users = [...chat.turns.values()].filter(t => t.role === "user").map(t => ({id: t.uuid, n: normText(t.text), at: Date.parse(t.at)}));
     const confirms = (m, u) => u.n === normText(m.text) && (m.known ? !m.known.has(u.id) : isFinite(u.at) && u.at >= m.ts);
-    const keep = chat.local.filter(m => m.busy || m.hidden || !users.some(u => confirms(m, u)));
+    const keep = chat.local.filter(m => m.busy || m.hidden || m.target || !users.some(u => confirms(m, u)));
     if (keep.length === chat.local.length) return false;
     for (const m of chat.local) if (!keep.includes(m)) clearTimeout(m.timer);
     chat.local = keep;
@@ -4912,12 +4920,14 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     const w = el("div", "turn user local",
       el("div", "who", el("b", "", "Andy"), el("span", "", clockWithDay(new Date(m.ts).toISOString()))),
       el("div", "body", m.text),
-      el("div", "local-warn", el("span", "dot"), el("span", "", m.status === "failed"
+      el("div", "local-warn", el("span", "dot"), el("span", "", m.target
+        ? (m.status === "failed" ? "Not delivered to " : "Not confirmed: check ") + m.target
+        : m.status === "failed"
         ? "Not delivered"
         : other
           ? "Sent to an earlier FLEET session — not confirmed"
           : "Not confirmed — check the chat before you send it again")),
-      el("div", "local-acts", again, dis));
+      el("div", "local-acts", m.target ? null : again, dis));
     w.dataset.local = m.id;
     return w;
   }

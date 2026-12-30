@@ -560,7 +560,7 @@ func TestFleetOutboxFIFO(t *testing.T) {
 	if len(p.typed) != 1 {
 		t.Fatalf("typed %q", p.typed)
 	}
-	if ob, _ := rigOutbox(t, rig); ob[1]["code"] != "rate_limited" || ob[1]["status"] != "queued" {
+	if ob, _ := rigOutbox(t, rig); ob[1]["attempts"] != 0.0 || ob[1]["status"] != "queued" {
 		t.Fatalf("outbox %v", ob)
 	}
 	rig.now = rig.now.Add(2 * time.Second)

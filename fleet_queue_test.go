@@ -318,6 +318,7 @@ func TestFleetQueueRevokeDuringTyping(t *testing.T) {
 	ob.add(&fleetOutboxItem{ID: "from-page", Text: longSay, Cookie: true, Direct: true}, rig.now)
 	enter := rig.s.fleet.pressEnter
 	rig.s.fleet.pressEnter = func(target string) error {
+		rig.s.fleet.revokes.Add(1)
 		ob.dropQueued("revoked", rig.now)
 		return enter(target)
 	}
@@ -377,7 +378,57 @@ func TestFleetQueueNoSaveNoKeys(t *testing.T) {
 	}
 	ob.path = ""
 	ob.items[0].Revoked = true
-	if code := ob.setTyped("saved-one", "s", true); code != "revoked" {
+	if code := ob.setTyped("saved-one", "s", true, rig.now); code != "revoked" {
 		t.Fatalf("code %q", code)
+	}
+}
+
+// A typed text that stays in the box past the leftover's life ends as
+// unconfirmed: never as sent, and it does not block the queue again.
+func TestFleetQueueStuckTextEndsUnconfirmed(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		ob := &rig.s.fleet.outbox
+		p.stuck = true
+		rig.s.fleetQueue(&fleetOutboxItem{ID: "stuck-one", Text: longSay}, "")
+		rig.tickAfter(time.Second)
+		if !ob.items[0].Typed {
+			t.Fatal("not typed")
+		}
+		if restart {
+			ob.items[0].seen, rig.s.fleet.leftover = false, nil
+			rig.tickAfter(time.Minute)
+		}
+		rig.now = rig.now.Add(fleetLeftoverTTL + time.Minute)
+		rig.s.fleetLeftoverTick() // forgets the leftover first
+		rig.tickAfter(time.Second)
+		if v := ob.view(rig.now); v[0].Status != fleetOutboxUnconfirmed {
+			t.Fatalf("restart %v: %+v", restart, v)
+		}
+	}
+}
+
+// The same words for another card, or a while later, are another message.
+func TestFleetQueueSameTextTwice(t *testing.T) {
+	var o fleetOutbox
+	now := time.Now()
+	item := func(id, card string) *fleetOutboxItem {
+		it := &fleetOutboxItem{ID: id, Text: "Approve", Direct: true}
+		if card != "" {
+			it.Answers = []fleetQueuedAnswer{{CardID: card, Text: "Approve"}}
+		}
+		return it
+	}
+	for _, tc := range []struct {
+		id, card string
+		after    time.Duration
+		want     string
+	}{
+		{"a", "c1", 0, ""}, {"b", "c2", 0, ""}, {"c", "", 0, ""},
+		{"d", "", time.Second, "double_tap"}, {"e", "", time.Minute, ""},
+	} {
+		if got := o.add(item(tc.id, tc.card), now.Add(tc.after)); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.id, got, tc.want)
+		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,6 +70,7 @@ type fleetDeps struct {
 	// Login (fleet_login.go). secretMu guards all three: revoke rotates the
 	// secret and drops the codes in one step.
 	secretMu   sync.Mutex
+	revokes    atomic.Int64     // login revokes so far (fleetSayWho.gen)
 	secret     string           // cookie value; "" → cookie auth off
 	secretPath string           // where revoke saves a new secret; "" → memory only
 	codes      []fleetLoginCode // live one-time codes, oldest first

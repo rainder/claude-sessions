@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -111,7 +112,8 @@ type fleetOutboxItem struct {
 	// is never typed again; only Enter may still be pressed on it.
 	Typed bool `json:"typed,omitempty"`
 	// TypedSID is the session it was typed into.
-	TypedSID string `json:"typedSid,omitempty"`
+	TypedSID string    `json:"typedSid,omitempty"`
+	TypedAt  time.Time `json:"typedAt,omitzero"`
 
 	// Revoked: a login revoke ran while the worker had it; if that attempt
 	// does not submit it, it is dropped. Saved, so a restart drops it too.
@@ -309,7 +311,8 @@ func (o *fleetOutbox) add(it *fleetOutboxItem, now time.Time) string {
 		if old.Status == fleetOutboxQueued {
 			n++
 		}
-		if it.Direct && old.Status == fleetOutboxQueued && old.Target == it.Target && old.Text == it.Text {
+		if it.Direct && old.Status == fleetOutboxQueued && old.Target == it.Target && old.Text == it.Text &&
+			now.Sub(old.QueuedAt) < fleetSayDoubleTap && slices.Equal(old.cardIDs(), it.cardIDs()) {
 			return "double_tap"
 		}
 	}
@@ -458,6 +461,7 @@ func (o *fleetOutbox) endLocked(it *fleetOutboxItem, status, code string, at tim
 	it.Status, it.Code, it.DoneAt = status, code, at
 	if status != fleetOutboxDropped || code == "revoked" {
 		it.Text = ""
+		it.Answers = slices.Clone(it.Answers) // the worker's copy still reads them
 		for i := range it.Answers {
 			it.Answers[i].Text = ""
 		}
@@ -486,7 +490,7 @@ func (o *fleetOutbox) keepAnswers(id, text string, kept, refused []fleetQueuedAn
 //
 // The code is why the text must not be typed now: its login was revoked, or
 // the mark is not on disk, so a restart could type it a second time.
-func (o *fleetOutbox) setTyped(id, sid string, typed bool) (code string) {
+func (o *fleetOutbox) setTyped(id, sid string, typed bool, at time.Time) (code string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	it := o.findLocked(id)
@@ -497,7 +501,7 @@ func (o *fleetOutbox) setTyped(id, sid string, typed bool) (code string) {
 		return "revoked"
 	}
 	was, wasSID := it.Typed, it.TypedSID
-	it.Typed, it.TypedSID = typed, sid
+	it.Typed, it.TypedSID, it.TypedAt = typed, sid, at
 	if o.saveLocked() != nil && typed {
 		it.Typed, it.TypedSID = was, wasSID
 		return "save_failed"
@@ -788,10 +792,11 @@ func (s *server) fleetOutboxSend(target string) bool {
 		}
 	}()
 	if !f.lastSayAt.IsZero() && now.Sub(f.lastSayAt) < fleetSayGap {
-		ob.retry(it.ID, "rate_limited", now)
+		ob.delay(it.ID, f.lastSayAt.Add(fleetSayGap)) // not an attempt
 		return false
 	}
 
+	gen := f.revokes.Load()
 	row, who, code, gone := s.fleetOutboxTarget(it)
 	if row == nil {
 		switch {
@@ -808,7 +813,7 @@ func (s *server) fleetOutboxSend(target string) bool {
 	}
 	who.logGate = func(code string) bool { return ob.logGate(target+"\x00"+code, s.fleetNow()) }
 	who.refuseBusyGrok = !it.Direct
-	who.ownLoop, who.cookie = true, it.Cookie
+	who.ownLoop, who.cookie, who.gen = true, it.Cookie, gen
 	key := tmuxSessionPart(row.Tmux)
 
 	if it.Typed {
@@ -846,7 +851,7 @@ func (s *server) fleetOutboxSend(target string) bool {
 		}
 	}
 
-	who.beforeType = func() string { return ob.setTyped(it.ID, row.SessionID, true) }
+	who.beforeType = func() string { return ob.setTyped(it.ID, row.SessionID, true, s.fleetNow()) }
 	res := s.fleetTypeInto(*row, it.Text, who)
 	switch {
 	case res.OK:
@@ -854,7 +859,7 @@ func (s *server) fleetOutboxSend(target string) bool {
 	case res.Code == "send_failed":
 		// tmux took no Enter, so nothing was submitted. The next attempt types
 		// it into an empty box, or finds it there as our leftover.
-		ob.setTyped(it.ID, "", false)
+		ob.setTyped(it.ID, "", false, time.Time{})
 	}
 	if res.Code == "not_submitted" && f.leftover[key].box != "" {
 		ob.markSeen(it.ID)
@@ -913,6 +918,15 @@ func (s *server) fleetOutboxSubmit(it fleetOutboxItem, row Session, key string, 
 	if it.TypedSID != row.SessionID {
 		return s.fleetOutboxEnd(it, false, "session_changed")
 	}
+	if it.Cookie && who.gen != f.revokes.Load() {
+		return false // release drops it
+	}
+	if !it.TypedAt.IsZero() && s.fleetNow().Sub(it.TypedAt) > fleetLeftoverTTL {
+		// Checked here first: fleetLeftoverTick forgets the leftover too, and
+		// a missing one reads as submitted below.
+		delete(f.leftover, key)
+		return s.fleetOutboxEnd(it, false, "not_submitted")
+	}
 	lo, ok := f.leftover[key]
 	if (!ok || lo.text != text) && it.seen {
 		// Another send found the box empty, or submitted our text on its way.
@@ -924,13 +938,16 @@ func (s *server) fleetOutboxSubmit(it fleetOutboxItem, row Session, key string, 
 		if f.leftover == nil {
 			f.leftover = map[string]fleetLeftover{}
 		}
-		lo = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true, cookie: it.Cookie}
+		lo = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true, cookie: it.Cookie, gen: who.gen}
 		f.leftover[key] = lo
 	}
 	who.leftoverOnly = true
 	res := s.fleetTypeInto(row, text, who)
 	if res.OK {
 		return s.fleetOutboxEnd(it, true, "")
+	}
+	if it.Cookie && who.gen != f.revokes.Load() {
+		return false
 	}
 	after, still := f.leftover[key]
 	if res.Code == "no_leftover" && !still {
@@ -1051,4 +1068,12 @@ func (s *server) runFleetOutbox() {
 		case <-time.After(fleetOutboxEvery):
 		}
 	}
+}
+
+func (it *fleetOutboxItem) cardIDs() []string {
+	ids := make([]string, len(it.Answers))
+	for i, a := range it.Answers {
+		ids[i] = a.CardID
+	}
+	return ids
 }

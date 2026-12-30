@@ -64,6 +64,7 @@ type fleetSpoolEntry struct {
 	At      time.Time        `json:"at"`
 	TakenAt time.Time        `json:"takenAt,omitzero"` // the server has it
 	Failed  string           `json:"failed,omitempty"` // why it cannot be delivered
+	Lost    bool             `json:"lost,omitempty"`   // its session cannot be opened any more
 
 	tries int
 	next  time.Time
@@ -151,7 +152,7 @@ const (
 
 func fleetSpoolJudge(o fleetSayOutcome) fleetSpoolVerdict {
 	switch {
-	case o.Unclear, o.Status == 0, o.Status/100 == 5, o.Status == http.StatusUnauthorized,
+	case o.Unclear, o.Status == 0, o.Status/100 == 5,
 		o.Status == http.StatusRequestTimeout, o.Status == http.StatusTooManyRequests,
 		o.Result.Code == "outbox_full", o.Result.Code == "save_failed":
 		return fleetSpoolAgain
@@ -290,6 +291,9 @@ func (p *fleetSpool) retryDue(now time.Time) {
 		var o fleetSayOutcome
 		var data []byte
 		switch {
+		case moved && !p.src.live.Load():
+			// FLEET is not live anywhere: its host may only be down.
+			o.Unclear = true
 		case moved:
 			o = fleetSayOutcome{Status: http.StatusConflict, Body: errFleetMoved.Error()}
 		case c == nil:
@@ -318,6 +322,7 @@ func (p *fleetSpool) settle(v fleetStateView) {
 		case ok && o.Status == fleetOutboxQueued:
 		case ok && o.Status == fleetOutboxDropped:
 			e.Failed = fleetDropReason(o.Code)
+			e.Lost = e.Target != ""
 			p.saveLocked(e)
 		case ok && o.Status == fleetOutboxUnconfirmed && e.Give != "" && len(e.Cards) == 0:
 			e.Failed = fleetSpoolUnsure // a card shows it itself
@@ -501,8 +506,13 @@ func (st *fleetViewState) applySpool(p *fleetSpool, now time.Time) {
 			box, where = st.sessionDraft(fleetChatTarget{Tmux: e.Target, SID: e.SID}.key()), "i on its card"
 		}
 		text := e.Give
+		if e.Lost {
+			// No chat opens on that session: FLEET's box is the one within reach.
+			box, where = &st.chatDraft, "f"
+			text = "(for " + fleetDisplayText(e.Target) + ", not sent) " + text
+		}
 		if !box.Empty() {
-			text = box.Text() + "\n" + e.Give
+			text = box.Text() + "\n" + text
 		}
 		if len(text) > box.maxBytes {
 			return false // later, when the box has room

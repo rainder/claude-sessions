@@ -296,7 +296,10 @@ types into panes. Spec and plan: `docs/superpowers/`.
   first key, so a restart never types a text twice. The card guards run in the
   handler and again right before typing. An item ends `sent`, `unconfirmed`,
   or `dropped` (card gone, changed or answered; session gone for 2 min; logins
-  revoked) with its text: the client puts it back in the input. A queued
+  revoked) with its text: the client puts it back in the input, or in the
+  FLEET chat when that session cannot be opened any more. A typed text still in
+  the box after 30 min (`TypedAt`) ends `unconfirmed`. A page login's text gets
+  no Enter once `revokes` moved on from the send's `gen`. A queued
   answer counts as answered (attempt status `queued`, card in SENT). The files
   hold typed text, mode 0600; logs still never do. Ids are remembered 7 days,
   a client gives up after 6. A send without an id works as before: typed in

@@ -179,6 +179,7 @@ func (s *server) fleetLoginRevoke(w http.ResponseWriter, r *http.Request) {
 	// back. A server with no secretPath (tests) rotates in memory only.
 	f.secret, f.codes = sec, nil
 	// Messages queued by the devices just logged out are not typed later.
+	f.revokes.Add(1)
 	f.outbox.dropQueued("revoked", s.fleetNow())
 	// Not here: a send can hold sayMu for many seconds.
 	go func() {

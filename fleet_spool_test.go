@@ -187,8 +187,9 @@ func TestFleetSpoolGivesTextBack(t *testing.T) {
 	id := h.seen()[1]["requestId"].(string)
 	src.spool.settle(fleetStateView{Source: h.srv.URL, Outbox: []fleetOutboxView{{ID: id, Status: fleetOutboxDropped, Code: "gone"}}})
 	st.applySpool(src.spool, now)
-	if got := st.sessionDraft(fleetChatTarget{Tmux: "dr-1", SID: "s1"}.key()).Text(); got != "do it" {
-		t.Fatalf("session draft %q", got)
+	// No chat opens on it any more, so the text goes to the FLEET chat.
+	if got := st.chatDraft.Text(); !strings.HasSuffix(got, "\n(for dr-1, not sent) do it") {
+		t.Fatalf("draft %q", got)
 	}
 }
 

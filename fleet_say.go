@@ -83,6 +83,7 @@ type fleetLeftover struct {
 	noLoop bool
 	// cookie: a page login sent it. A login revoke forgets it.
 	cookie bool
+	gen    int64 // fleetSayWho.gen
 }
 
 // sanitizeFleetText makes page text safe to type as one prompt: a literal
@@ -545,6 +546,9 @@ type fleetSayWho struct {
 	ownLoop bool
 	// cookie: the text came from a page login (fleetLeftover.cookie).
 	cookie bool
+	// gen: fleetDeps.revokes when the send began. A page login's text gets no
+	// Enter after a later revoke.
+	gen int64
 	// beforeType runs right before the first key goes out.
 	// A code stops it: nothing is typed.
 	beforeType func() string
@@ -688,7 +692,7 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 			if f.leftover == nil {
 				f.leftover = map[string]fleetLeftover{}
 			}
-			f.leftover[key] = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true, cookie: who.cookie}
+			f.leftover[key] = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true, cookie: who.cookie, gen: who.gen}
 		}
 		return refuse("send_failed", "send text: "+err.Error())
 	}
@@ -702,7 +706,7 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 		if !fleetTextLandedFor(row, box, text) {
 			box = ""
 		}
-		f.leftover[key] = fleetLeftover{text: text, box: box, at: s.fleetNow(), sid: row.SessionID, noLoop: who.ownLoop, cookie: who.cookie}
+		f.leftover[key] = fleetLeftover{text: text, box: box, at: s.fleetNow(), sid: row.SessionID, noLoop: who.ownLoop, cookie: who.cookie, gen: who.gen}
 		s.logFleetSendRefusal(who, "not_submitted", row.Tmux, screen, text)
 		return refuse("not_submitted", "Text was typed but not sent. "+who.subject+" changed state. Check the terminal.")
 	}
@@ -733,6 +737,9 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	}
 	// A failed Enter is not_submitted too, never send_failed: the text is in
 	// the box, and a later send submits it (fleetRecoverLeftover).
+	if who.cookie && who.gen != f.revokes.Load() {
+		return refuse("revoked", "not submitted: the login was revoked")
+	}
 	if err := sc.pressEnter(pane); err != nil {
 		return notSubmitted(lastScreen)
 	}
@@ -809,6 +816,10 @@ func (s *server) fleetRecoverLeftover(row Session, pane, key, box, screen string
 		return "", false
 	}
 	if s.fleetNow().Sub(lo.at) > fleetLeftoverTTL {
+		delete(f.leftover, key)
+		return "", false
+	}
+	if lo.cookie && lo.gen != f.revokes.Load() {
 		delete(f.leftover, key)
 		return "", false
 	}
@@ -1034,7 +1045,7 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	who := fleetSayFLEET
-	who.cookie = kind == fleetAuthCookie
+	who.cookie, who.gen = kind == fleetAuthCookie, f.revokes.Load()
 	res := s.fleetTypeInto(*fresh, text, who)
 	if cardID == "" && !res.OK && fleetOutboxHoldCode(res.Code) {
 		s.fleetHold(w, text, res.Code, true, now)

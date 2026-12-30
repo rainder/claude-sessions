@@ -530,7 +530,7 @@ func (s *server) fleetSessionSay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	who := fleetSayOther
-	who.cookie = kind == fleetAuthCookie
+	who.cookie, who.gen = kind == fleetAuthCookie, f.revokes.Load()
 	res := s.fleetTypeInto(row, text, who)
 	if res.OK {
 		done := s.fleetSayDoneLocked(key)
