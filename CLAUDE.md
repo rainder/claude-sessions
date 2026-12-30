@@ -220,10 +220,11 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `;` of any argv, so no literal ends in one; those go as `-H 3b`. Press
   Enter only when the box holds a contiguous piece of our text (a claude
   `[Pasted text #N]` placeholder splits it into pieces that each must be
-  ours), then verify Enter took. The land wait (7 s) plus the Enter check
-  (4 s) must stay under the clients' 15 s say timeout. A text still in the box
+  ours), then verify Enter took. The land wait (6 s) plus two Enter checks
+  (3.5 s each) must stay under the clients' 15 s say timeout. A text still in the box
   after that is a leftover: `runFleetLeftovers` presses Enter on it by itself
-  (backoff from 3 s, 6 tries, 30 min), never typing. A box taller than its
+  (backoff from 3 s, 6 tries, 30 min, same session id; batch messages only
+  through `submitStuck`), never typing. A box taller than its
   room hides the `❯` line under a `─── ↑ N more ───` rule (`scrolledBoxText`). Never
   press Enter on text the server did not type. The box parsers
   (`paneInputText`, `grokPaneInputText`) fail closed; when a CLI changes how

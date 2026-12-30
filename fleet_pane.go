@@ -127,7 +127,8 @@ func scrolledBoxText(plain []string) (text string, ok bool) {
 	}
 	var parts []string
 	for i := top + 1; i < len(plain); i++ {
-		if isRuleLine(plain[i]) {
+		// Typed lines are indented, so a drawn line in the text is no border.
+		if strings.HasPrefix(plain[i], "─") && isRuleLine(plain[i]) {
 			for _, l := range plain[i+1:] {
 				if strings.HasPrefix(strings.TrimLeft(l, " "), "❯") {
 					return "", false
@@ -140,6 +141,20 @@ func scrolledBoxText(plain []string) (text string, ok bool) {
 		}
 	}
 	return "", false
+}
+
+// fleetBoxScrolled reports whether row's input box shows only a part of its
+// text. Grok's box is read as not scrolled: the stricter answer.
+func fleetBoxScrolled(row Session, capture string) bool {
+	if row.IsGrok() {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(capture, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = visibleText(l)
+	}
+	_, ok := scrolledBoxText(lines)
+	return ok
 }
 
 // grokBoxMaxLines bounds how far grokPaneInputText walks up from the bottom

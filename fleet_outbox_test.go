@@ -872,3 +872,61 @@ func TestFleetLeftoverTickBacksOff(t *testing.T) {
 		t.Fatalf("enters %d", p.enters)
 	}
 }
+
+// The start of the text is gone from a box that shows everything: an edit.
+func TestFleetSurelyOursEndNeedsScrolledBox(t *testing.T) {
+	text := strings.Repeat("abcdefghij", 40)
+	if fleetSurelyOurs(text[50:], text, false) || !fleetSurelyOurs(text[50:], text, true) || !fleetSurelyOurs(text, text, false) {
+		t.Fatal("wrong")
+	}
+}
+
+func TestFleetLeftoverTickGuards(t *testing.T) {
+	setup := func() (*sayRig, *fakePane) {
+		rig, p := newPaneRig(t, []Session{fleetRow()})
+		p.hideTyped = true
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); res.Code != "not_submitted" {
+			t.Fatalf("%+v", res)
+		}
+		p.hideTyped = false
+		return rig, p
+	}
+	tick := func(rig *sayRig) { rig.now = rig.now.Add(20 * time.Second); rig.s.fleetLeftoverTick() }
+
+	// Drawn only after a tick saw an empty box.
+	rig, p := setup()
+	tick(rig)
+	p.box = longSay
+	tick(rig)
+	if p.enters != 1 {
+		t.Errorf("late draw: enters %d", p.enters)
+	}
+	// The sender tries again after the loop delivered it: not typed twice.
+	rig.now = rig.now.Add(15 * time.Second)
+	if _, res := rig.post(t, sayBody(t, map[string]any{"text": longSay}), nil); !res.OK || len(p.typed) != 1 {
+		t.Errorf("resend: %+v typed %d", res, len(p.typed))
+	}
+
+	// Another session under the same tmux name, and a sender with its own loop.
+	for name, change := range map[string]func(*fleetLeftover){
+		"other session": func(lo *fleetLeftover) { lo.sid = "gone" },
+		"own loop":      func(lo *fleetLeftover) { lo.noLoop = true },
+	} {
+		rig, p := setup()
+		lo := rig.s.fleet.leftover["fleet"]
+		change(&lo)
+		rig.s.fleet.leftover["fleet"] = lo
+		p.box = longSay
+		tick(rig)
+		if p.enters != 0 {
+			t.Errorf("%s: enters %d", name, p.enters)
+		}
+	}
+}
+
+func TestFleetStillDrawing(t *testing.T) {
+	if !fleetStillDrawing(longSay[:20], longSay[:30], longSay) || fleetStillDrawing(longSay[:30], longSay[:20], longSay) ||
+		fleetStillDrawing(longSay[:20], longSay[:30]+"x", longSay) {
+		t.Fatal("wrong")
+	}
+}

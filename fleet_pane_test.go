@@ -384,14 +384,14 @@ func TestFleetLeftoverMatches(t *testing.T) {
 		"Andy decides: no":                   false,
 	} {
 		// The box shows the same now as when the send failed.
-		if got := (fleetLeftover{text: sent, box: box}).matches(box); got != want {
+		if got := (fleetLeftover{text: sent, box: box}).matches(box, false); got != want {
 			t.Errorf("%q: %v, want %v", box, got, want)
 		}
-		if other := (fleetLeftover{text: sent, box: "x"}); other.matches(box) != (box == sent) {
+		if other := (fleetLeftover{text: sent, box: "x"}); other.matches(box, false) != (box == sent) {
 			t.Errorf("%q with another box at the failure: %v", box, box != sent)
 		}
 	}
-	if !(fleetLeftover{text: "ok", box: "ok"}).matches("ok") {
+	if !(fleetLeftover{text: "ok", box: "ok"}).matches("ok", false) {
 		t.Error("the whole text matches however short")
 	}
 }
