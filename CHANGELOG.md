@@ -9,6 +9,11 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- New sessions (new, resume, migrate) get a memory cap on Linux with systemd:
+  24 GiB each, so a runaway job is killed instead of slowing the whole host. The
+  session itself keeps running. `~/.config/claude-sessions/session-memory-max`
+  holds another number of GiB, or `off`.
+
 - FLEET send queue: a chat message, card answer, batch or session message sent
   from the Fleet view (TUI) or the page is saved at once, queued on the server
   and retried until it is typed. A slow or restarting server no longer loses it

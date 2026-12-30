@@ -227,7 +227,11 @@ func tmuxNewDetachedSession(name, cwd string, cols, rows int) error {
 	if cols > 0 && rows > 0 {
 		args = append(args, "-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows))
 	}
-	return exec.Command("tmux", args...).Run()
+	if err := exec.Command("tmux", args...).Run(); err != nil {
+		return err
+	}
+	capSessionMemory(name) // before the caller types anything into the pane
+	return nil
 }
 
 // killTmuxSession tears down a tmux session created moments ago by a spawn or
