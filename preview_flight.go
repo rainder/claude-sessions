@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -38,11 +39,18 @@ func (p *previewFlights) do(ctx context.Context, key previewKey, load func() (Pr
 		}
 		p.flights[key] = f
 		go func() {
+			defer func() {
+				// net/http recovers a handler's panic; out here one would take
+				// the whole server down.
+				if r := recover(); r != nil {
+					f.err = errors.New("preview failed")
+				}
+				p.mu.Lock()
+				delete(p.flights, key)
+				p.mu.Unlock()
+				close(f.done)
+			}()
 			f.result, f.err = load()
-			p.mu.Lock()
-			delete(p.flights, key)
-			p.mu.Unlock()
-			close(f.done)
 		}()
 	}
 	p.mu.Unlock()

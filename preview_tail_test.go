@@ -96,3 +96,13 @@ func TestPreviewFlightsShareOneLoadAndLetAbandonedCallersGo(t *testing.T) {
 		t.Fatalf("after the flight: loads = %d, err = %v; want 2", loads.Load(), err)
 	}
 }
+
+func TestPreviewFlightsSurviveAPanic(t *testing.T) {
+	var p previewFlights
+	if _, err := p.do(context.Background(), previewKey{pid: 7}, func() (PreviewResult, error) { panic("boom") }); err == nil {
+		t.Fatal("err = nil after a panic")
+	}
+	if len(p.flights) != 0 {
+		t.Fatal("the failed flight is still registered")
+	}
+}
