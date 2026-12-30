@@ -113,7 +113,7 @@ func TestSessionsRechecksInvalidationAfterTheWait(t *testing.T) {
 		<-release
 		return []Session{{PID: 2}}, nil
 	})
-	sessionsStaleWait = 200 * time.Millisecond
+	sessionsStaleWait = 700 * time.Millisecond
 	offset.Store(int64(5 * time.Second))
 	done := make(chan []Session, 1)
 	go func() {
@@ -125,7 +125,7 @@ func TestSessionsRechecksInvalidationAfterTheWait(t *testing.T) {
 	select {
 	case got := <-done:
 		t.Fatalf("answered %#v after an invalidation, before a new collection", got)
-	case <-time.After(400 * time.Millisecond):
+	case <-time.After(900 * time.Millisecond):
 	}
 	close(release)
 	if got := <-done; len(got) != 1 || got[0].PID != 2 {
