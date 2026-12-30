@@ -297,7 +297,8 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `claude-sessions auto-switch off`, which also pins the live account.
 - **Terminal switches:** after a TUI Ctrl+W switch lands (local or remote;
   `POST /account/switch` itself tells no one), the TUI runs `fleetLocal`
-  discovery and posts `POST /fleet/account-event` `{host, tool, from, to}`
+  discovery and, only when the switched host is the one FLEET runs on (else
+  no post and no toast suffix), posts `POST /fleet/account-event` `{host, tool, from, to}`
   (bearer only; strict body like kill/migrate; `to` and a non-empty `from`
   pass `accountNameOK`, else `bad_name`; host `[A-Za-z0-9._-]{1,64}`, which
   the TUI scrubs to with `fleetAccountEventHost`, else `bad_host`). A local
