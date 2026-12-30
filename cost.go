@@ -120,7 +120,7 @@ func lineCost(line []byte, e *costCacheEntry) (cost float64, tokens int, ok bool
 	if ev.Type != "assistant" || ev.Message.Usage == nil {
 		return 0, 0, false
 	}
-	key := ev.Message.ID + "\x00" + ev.RequestID
+	key := costKey(ev.Message.ID, ev.RequestID)
 	if e.seen[key] {
 		return 0, 0, false
 	}
@@ -140,16 +140,18 @@ var (
 
 // costCacheEntry holds the incremental scan state for one transcript file: the
 // byte offset consumed so far, the running dollar cost and token count, and
-// the dedup set of message.id+requestId keys already counted.
+// the dedup set of message.id+requestId keys (costKey) already counted.
+// savedOffset is the offset last written to disk (cost_store.go).
 type costCacheEntry struct {
-	offset  int64
-	costUSD float64
-	tokens  int
-	seen    map[string]bool
+	offset      int64
+	savedOffset int64
+	costUSD     float64
+	tokens      int
+	seen        map[uint64]bool
 }
 
 func newCostCacheEntry() *costCacheEntry {
-	return &costCacheEntry{seen: map[string]bool{}}
+	return &costCacheEntry{seen: map[uint64]bool{}}
 }
 
 // costCache and its mutex mirror metaCache's concurrency model: collection can
@@ -167,27 +169,37 @@ var (
 // partially written trailing line is re-read on the next tick. Returns 0, 0
 // on any error.
 func scanCostIncremental(path string) (cost float64, tokens int) {
+	costCacheMu.Lock()
+	defer costCacheMu.Unlock()
+	// Under the lock: a size read before a wait for it can be behind the offset
+	// another scan reached meanwhile. That looks like a truncated file, and the
+	// full rescan it causes takes many seconds on a multi-GB transcript.
 	st, err := os.Stat(path)
 	if err != nil {
 		return 0, 0
 	}
-	costCacheMu.Lock()
-	defer costCacheMu.Unlock()
 
 	e := costCache[path]
-	if e == nil || st.Size() < e.offset {
-		e = newCostCacheEntry()
-		costCache[path] = e
-	}
-	if st.Size() == e.offset {
+	if e != nil && st.Size() == e.offset {
 		return e.costUSD, e.tokens // nothing appended since last scan
 	}
 
 	f, err := os.Open(path)
 	if err != nil {
+		if e == nil {
+			return 0, 0
+		}
 		return e.costUSD, e.tokens
 	}
 	defer f.Close()
+	if e == nil || st.Size() < e.offset {
+		// First look since this process started: continue from the saved totals.
+		// A shrunk file fails the store's own checks and starts over.
+		if e = loadCostEntry(path, f, st.Size()); e == nil {
+			e = newCostCacheEntry()
+		}
+		costCache[path] = e
+	}
 	if _, err := f.Seek(e.offset, io.SeekStart); err != nil {
 		return e.costUSD, e.tokens
 	}
@@ -201,6 +213,10 @@ func scanCostIncremental(path string) (cost float64, tokens int) {
 			if c, tok, ok := lineCost(line, e); ok {
 				e.costUSD += c
 				e.tokens += tok
+			}
+			if off-e.savedOffset >= costSaveStep {
+				e.offset = off
+				saveCostEntry(path, f, e)
 			}
 		}
 		if err != nil {

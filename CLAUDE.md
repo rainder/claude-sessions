@@ -70,6 +70,13 @@ Kill's worktree check still collects on the loop.
 answered with the last good list, at most 60s old. Everything else uses
 `cachedSessions`. `invalidateSessions` drops the list, so a killed row never
 returns that way.
+Claude cost totals are saved per transcript under `cost-cache/` in the state
+directory (cost_store.go, every 16 MB counted), so a restart does not re-read
+every transcript before the first list. A changed price table, a rewritten or
+shrunk file, or a torn store file means a full scan.
+Previews: identical overlapping `GET .../preview` requests share one load
+(preview_flight.go), and the transcript fallback reads backward from the end,
+never the whole file.
 
 `Session.ID()` is `"<pid>"` for local rows and `"<host>:<pid>"` for remote
 rows. Actions route on `s.Host != ""` to `remote_actions.go`.
@@ -134,6 +141,8 @@ rows. Actions route on `s.Host != ""` to `remote_actions.go`.
   Cost and background tasks come from an incremental scan of
   `updates.jsonl` (new bytes only, last-wins per `prompt_id`, subagent
   children summed separately). CTX comes from `signals.json` only.
+- Both cost scans (cost.go, grok_cost.go) stat the file under their lock: a
+  size read before it reads as a truncation and rescans gigabytes.
 - Pid collisions: a claude session file for the same pid wins in
   `CollectLocal` (IDs must be unique). `lookupLiveSessionByPID` tries claude
   first, but grok wins when the leftover claude file would not be listed
