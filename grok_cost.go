@@ -132,15 +132,13 @@ func scanGrokSessionCost(home, cwd, sessionID string) (main, subagents float64, 
 // Any open/seek error returns the cached values so far — never an error to
 // the caller.
 func scanGrokCost(path string) (cost float64, tokens int) {
-	st, err := os.Stat(path)
-	if err != nil {
-		grokCostCacheMu.Lock()
-		delete(grokCostCache, path)
-		grokCostCacheMu.Unlock()
-		return 0, 0
-	}
 	grokCostCacheMu.Lock()
 	defer grokCostCacheMu.Unlock()
+	st, err := os.Stat(path) // under the lock, as in scanCostIncremental
+	if err != nil {
+		delete(grokCostCache, path)
+		return 0, 0
+	}
 
 	e := grokCostCache[path]
 	if e == nil || st.Size() < e.offset {

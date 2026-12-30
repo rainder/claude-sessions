@@ -757,6 +757,7 @@ type server struct {
 	pairing   *pairingCode
 
 	sessionCache sessionCache
+	previews     previewFlights
 
 	// spawns dedupes POST /sessions/new by request_id.
 	spawns spawnDedupe
@@ -1472,8 +1473,13 @@ func (s *server) preview(w http.ResponseWriter, r *http.Request) {
 	if load == nil {
 		load = LoadPreview
 	}
-	result, err := load(pid, limits)
+	result, err := s.previews.do(r.Context(), previewKey{pid, limits}, func() (PreviewResult, error) {
+		return load(pid, limits)
+	})
 	if err != nil {
+		if r.Context().Err() != nil {
+			return // the client is gone; nobody reads an answer
+		}
 		if errors.Is(err, errSessionEnded) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return

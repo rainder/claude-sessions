@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -442,29 +443,39 @@ type transcriptEntry struct {
 	Message json.RawMessage `json:"message"`
 }
 
-// formatTranscriptTail reads the JSONL transcript and renders the last n
-// user/assistant entries, or — when limits.Offset pages back — the window of
-// rendered lines ending Offset lines above the newest one. It returns an error
-// for read failures rather than embedding the message in the output.
+// previewTailWindow is the first stretch of a transcript formatTranscriptTail
+// reads, from the end; it grows fourfold until it holds enough. A var so tests
+// can shorten it.
+var previewTailWindow int64 = 1 << 20
+
+// formatTranscriptTail reads the end of the JSONL transcript and renders the
+// last n user/assistant entries, or — when limits.Offset pages back — the
+// window of rendered lines ending Offset lines above the newest one. It returns
+// an error for read failures rather than embedding the message in the output.
+//
+// It reads backward in growing windows, never the whole file up front: this
+// runs on every preview poll of a session without a tmux pane, and transcripts
+// reach gigabytes.
 func formatTranscriptTail(path string, n int, limits PreviewLimits) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("open transcript: %w", err)
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat transcript: %w", err)
+	}
 
 	var convo []transcriptEntry
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024) // some entries are huge
-	for scanner.Scan() {
-		var e transcriptEntry
-		if err := json.Unmarshal(scanner.Bytes(), &e); err != nil {
-			continue
+	for window := previewTailWindow; ; window *= 4 {
+		start := max(0, st.Size()-window)
+		if convo, err = readTranscriptEntries(f, start, st.Size()); err != nil {
+			return "", fmt.Errorf("read transcript: %w", err)
 		}
-		if e.Type != "user" && e.Type != "assistant" {
-			continue
+		if start == 0 || enoughForPreview(convo, n, limits) {
+			break
 		}
-		convo = append(convo, e)
 	}
 	if limits.Offset > 0 {
 		return transcriptPage(convo, limits), nil
@@ -483,6 +494,54 @@ func formatTranscriptTail(path string, n int, limits PreviewLimits) (string, err
 	return b.String(), nil
 }
 
+// readTranscriptEntries returns the user/assistant entries on the lines that
+// start in [start, end). Unless start is 0 its first line is taken as cut and
+// dropped.
+func readTranscriptEntries(f io.ReaderAt, start, end int64) ([]transcriptEntry, error) {
+	rd := bufio.NewReaderSize(io.NewSectionReader(f, start, end-start), 64*1024)
+	if start > 0 {
+		if _, err := rd.ReadBytes('\n'); err == io.EOF {
+			return nil, nil // one line longer than the window
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	var convo []transcriptEntry
+	for {
+		line, err := rd.ReadBytes('\n')
+		var e transcriptEntry
+		if json.Unmarshal(line, &e) == nil && (e.Type == "user" || e.Type == "assistant") {
+			convo = append(convo, e)
+		}
+		if err == io.EOF {
+			return convo, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+// enoughForPreview reports whether older entries could not change the output:
+// n entries for the live tail, Offset+MaxLines rendered lines for a page back.
+func enoughForPreview(convo []transcriptEntry, n int, limits PreviewLimits) bool {
+	if limits.Offset <= 0 {
+		return len(convo) >= n
+	}
+	if limits.MaxLines <= 0 {
+		return false
+	}
+	lines := 0
+	for i := len(convo) - 1; i >= 0; i-- {
+		var b strings.Builder
+		renderEntry(&b, convo[i].Type, convo[i].Message)
+		if lines += countPreviewLines(b.String()); lines >= limits.Offset+limits.MaxLines {
+			return true
+		}
+	}
+	return false
+}
+
 // transcriptPage renders the window of rendered lines that ends limits.Offset
 // lines above the newest line. It renders entries newest-first and stops as soon
 // as it holds Offset+MaxLines lines, so a page costs the same whether the
@@ -496,10 +555,8 @@ func formatTranscriptTail(path string, n int, limits PreviewLimits) (string, err
 // What a deep offset costs, precisely, because it is the one thing here an
 // unfriendly client controls: the walk stops at Offset+MaxLines lines or at the
 // first entry, whichever comes first, so its ceiling is the transcript itself —
-// which formatTranscriptTail has already read off disk and JSON-scanned line by
-// line before this is called, so a deep page is a constant factor on work the
-// request was always going to do, not a new order of it. The offset cannot
-// outrun that: maxPreviewOffset caps it at the HTTP boundary, the only door
+// which formatTranscriptTail reads only as far back as the page needs. The
+// offset is bounded too: maxPreviewOffset caps it at the HTTP boundary, the only door
 // paging comes through (the other LoadPreview callers — the inspector and the
 // kill confirmation — never set one).
 //

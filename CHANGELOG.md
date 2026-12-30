@@ -530,6 +530,15 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Previews no longer pile up on a slow host: a preview of a session without a
+  tmux pane reads only the end of its transcript, and overlapping requests for
+  the same preview share one read (about 150 full reads of one transcript had
+  been running at once).
+- A server restart continues from saved cost totals instead of re-reading every
+  live transcript before its first answer.
+- Two overlapping refreshes could take a growing transcript for a truncated one
+  and re-read all of it.
+
 - An overloaded host no longer flips to unreachable on one slow refresh:
   `GET /sessions` answers with its last good list (up to 60 s old) when a new
   collection takes over 2 s or fails. The systemd unit also sets
