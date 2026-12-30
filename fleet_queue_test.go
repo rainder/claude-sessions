@@ -335,3 +335,25 @@ func TestFleetQueueRevokeDuringTyping(t *testing.T) {
 		t.Fatalf("%+v", v)
 	}
 }
+
+// A revoke between a page request's login check and its queueing.
+func TestFleetQueueRevokeBeforeQueueing(t *testing.T) {
+	rig, _ := newPaneRig(t, []Session{fleetRow()})
+	ob := &rig.s.fleet.outbox
+	rig.s.fleet.secret = "new-secret"
+	ob.add(&fleetOutboxItem{ID: "from-page", Text: "a", Cookie: true}, rig.now)
+	r := httptest.NewRequest("POST", "/fleet/say", nil)
+	r.AddCookie(&http.Cookie{Name: fleetCookieName, Value: "old-secret"})
+	w := httptest.NewRecorder()
+	if !rig.s.fleetQueueRevoked(w, r, fleetAuthCookie) || w.Code != http.StatusUnauthorized {
+		t.Fatalf("status %d", w.Code)
+	}
+	if v := ob.view(rig.now); v[0].Status != fleetOutboxDropped {
+		t.Fatalf("%+v", v)
+	}
+	r = httptest.NewRequest("POST", "/fleet/say", nil)
+	r.AddCookie(&http.Cookie{Name: fleetCookieName, Value: "new-secret"})
+	if rig.s.fleetQueueRevoked(httptest.NewRecorder(), r, fleetAuthCookie) {
+		t.Fatal("a valid login was refused")
+	}
+}

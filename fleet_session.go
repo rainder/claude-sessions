@@ -500,7 +500,9 @@ func (s *server) fleetSessionSay(w http.ResponseWriter, r *http.Request) {
 	if body.RequestID != nil {
 		res := s.fleetQueue(&fleetOutboxItem{ID: *body.RequestID, Text: text, Target: name, SID: sid, Desk: body.desk,
 			Cookie: kind == fleetAuthCookie})
-		writeJSON(w, http.StatusOK, fleetSessionSayResult{res, name})
+		if !s.fleetQueueRevoked(w, r, kind) {
+			writeJSON(w, http.StatusOK, fleetSessionSayResult{res, name})
+		}
 		return
 	}
 

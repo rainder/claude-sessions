@@ -952,11 +952,17 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 	if body.RequestID != "" {
 		cookie := kind == fleetAuthCookie
 		if cardID == "" {
-			writeJSON(w, http.StatusOK, s.fleetQueue(&fleetOutboxItem{ID: body.RequestID, Text: text, Cookie: cookie}))
+			res := s.fleetQueue(&fleetOutboxItem{ID: body.RequestID, Text: text, Cookie: cookie})
+			if !s.fleetQueueRevoked(w, r, kind) {
+				writeJSON(w, http.StatusOK, res)
+			}
 			return
 		}
-		writeJSON(w, http.StatusOK, s.fleetQueueAnswers(body.RequestID, cookie, []fleetQueuedAnswer{{Text: text, CardID: cardID,
-			CardHash: body.CardHash, OptionKey: body.OptionKey, Correction: body.Correction, Other: body.Other}})[0])
+		res := s.fleetQueueAnswers(body.RequestID, cookie, []fleetQueuedAnswer{{Text: text, CardID: cardID,
+			CardHash: body.CardHash, OptionKey: body.OptionKey, Correction: body.Correction, Other: body.Other}})[0]
+		if !s.fleetQueueRevoked(w, r, kind) {
+			writeJSON(w, http.StatusOK, res)
+		}
 		return
 	}
 	f.sayMu.Lock()

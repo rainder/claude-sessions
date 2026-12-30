@@ -5531,6 +5531,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     not_allowed: "This session is not on a FLEET card or in the session list any more.",
     fleet_self: svOpenErrors.fleet_self,
     gone: svOpenErrors.gone,
+    not_session: "Another session runs there now.",
     ambiguous: svOpenErrors.ambiguous,
     send_unsupported: "Send is not available for Grok sessions.",
     busy: GROK_BUSY,
@@ -5862,13 +5863,15 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // imgs are the pending images that go with text: uploaded first, their
   // paths typed after the words, and dropped from the view once sent.
   async function svSend(text, imgs) {
-    const tmux = sv.tmux;
+    // The session on screen, so a queued text never reaches a later one that
+    // took the same tmux name.
+    const tmux = sv.tmux, sid = str(sv.target && sv.target.sessionId);
     sv.sending = true; sv.pending.add(tmux);
     svApplySend();
     const up = imgs.length ? await uploadImages(imgs) : {ok: true, paths: []};
     const full = up.ok ? withImages(text, up.paths) : "";
     const res = !up.ok ? {ok: false, error: up.error} : tooLong(full) ? {ok: false, error: TOO_LONG}
-      : await queueSend("/fleet/session/say", {target: tmux, text: full}, svSendErrors);
+      : await queueSend("/fleet/session/say", sid ? {target: tmux, text: full, sid} : {target: tmux, text: full}, svSendErrors);
     sv.pending.delete(tmux);
     const here = sv.open && sv.tmux === tmux, gen = sv.gen;
     if (here) sv.sending = false;

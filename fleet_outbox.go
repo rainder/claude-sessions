@@ -652,6 +652,18 @@ func (s *server) fleetAnswerCheck(a fleetQueuedAnswer, cards map[string]fleetDec
 	return card, ""
 }
 
+// fleetQueueRevoked: a login revoke came between the request's login check and
+// the queueing of its text. The revoke may have missed the item, so what page
+// logins queued is dropped once more, and the request gets a 401.
+func (s *server) fleetQueueRevoked(w http.ResponseWriter, r *http.Request, kind fleetAuthKind) bool {
+	if kind != fleetAuthCookie || s.fleetAuth(r) != fleetAuthNone {
+		return false
+	}
+	s.fleet.outbox.dropQueued("revoked", s.fleetNow())
+	http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	return true
+}
+
 // fleetQueueAnswers queues card answers as one item, and returns one result
 // per answer. A refused one stays out. A state.json that cannot be read
 // refuses nothing: the worker checks again before it types.
