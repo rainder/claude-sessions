@@ -354,6 +354,14 @@ func (s *systemdService) Render(cfg serviceConfig) string {
 	// which is all server.go's own "listening on" line needs — that already
 	// goes to stderr.
 	b.WriteString("StandardOutput=null\n")
+	// CPUWeight is a share among the children of one slice, so Slice matters as
+	// much: tmux puts every pane in its own scope directly under the user
+	// manager's root slice (-.slice), where the default app.slice as a whole is
+	// one more child of weight 100. On an overloaded host the server then gets a
+	// small part of one share among dozens and misses its clients' 5s timeout.
+	// Next to those scopes, with ten shares, it does not. It costs nothing while
+	// the host is idle, and does not lift a CPUQuota set on the user slice.
+	b.WriteString("Slice=-.slice\nCPUWeight=1000\n")
 	// Restart=always covers the boot race where this starts before tailscaled;
 	// RestartSec=5 keeps the default start limit (5 in 10s) from tripping
 	// before it converges.
