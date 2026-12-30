@@ -498,11 +498,9 @@ func (s *server) fleetSessionSay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if body.RequestID != nil {
-		res := s.fleetQueue(&fleetOutboxItem{ID: *body.RequestID, Text: text, Target: name, SID: sid, Desk: body.desk,
-			Cookie: kind == fleetAuthCookie})
-		if !s.fleetQueueRevoked(w, r, kind) {
-			writeJSON(w, http.StatusOK, fleetSessionSayResult{res, name})
-		}
+		res := s.fleetQueue(&fleetOutboxItem{ID: *body.RequestID, Text: text, Target: name, SID: sid, Desk: body.desk},
+			fleetQueueLogin(r, kind))
+		writeJSON(w, fleetQueueStatus(res), fleetSessionSayResult{res, name})
 		return
 	}
 

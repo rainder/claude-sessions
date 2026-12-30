@@ -1767,7 +1767,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   function takeSend(e, res) {
     e.busy = false;
     if (res.ok) { e.takenSeq = stateReqs; saveSend(e); return "taken"; }
-    if (!res.unclear && !res.busyServer && res.code !== "outbox_full") return "refused";
+    if (!res.unclear && !res.busyServer && res.code !== "outbox_full" && res.code !== "save_failed") return "refused";
     e.tries++;
     e.next = Date.now() + Math.min(1000 * 2 ** (e.tries - 1), 10000);
     return "again";
@@ -1830,6 +1830,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       dropSend(e);
       dirty = true;
       if (it && str(it.status) === "dropped") guard(() => giveBack(e, dropReason(str(it.code))));
+      // A chat bubble and a card show this themselves.
+      if (it && str(it.status) === "unconfirmed" && sendTarget(e)) guard(() => giveBack(e, "", true));
     }
     return dirty;
   }
@@ -1849,7 +1851,7 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
   // giveBack: e cannot be delivered. A session message goes back into that
   // session's input; anything else Andy typed shows as a failed bubble in
   // the FLEET chat.
-  function giveBack(e, why) {
+  function giveBack(e, why, unsure) {
     const text = str(e.payload.text), t = sendTarget(e);
     if (t) {
       const add = v => v.trim() ? v.replace(/\s+$/, "") + "\n" + text : text;
@@ -1857,7 +1859,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
       if (D) { D.els.say.value = add(D.els.say.value); deskGrow(D); deskApplySend(D); }
       else if (sv.open && sv.tmux === t) { $("sv-say").value = add($("sv-say").value); svGrow(); svApplySend(); }
       else sv.drafts.set(t, add(str(sv.drafts.get(t))));
-      toast("Not sent to " + t + ". " + why + " Your text is back in its input.", true);
+      toast(unsure ? "Delivery to " + t + " is not confirmed. Check it before you send again. Your text is back in its input."
+        : "Not sent to " + t + ". " + why + " Your text is back in its input.", true);
       return;
     }
     const m = chat.local.find(m => m.outboxId === e.id);
@@ -3962,6 +3965,8 @@ dialog.sheet.clarify { height: min(760px, calc(100% - 48px)); }
     } else {
       if (pending.get(id) === p) pending.delete(id);
       toast(res.error, true);
+      // The sheet is closed: words Andy added go to the chat.
+      if (text.includes(" Andy adds: ")) giveBack({id: "none", payload: {text}, meta: {give: true}}, res.error);
       // The server's entry, or the card as it is now, shows on the next state.
       if (res.code === "already_answered" || res.code === "card_gone" || res.code === "card_changed") afterSend();
     }

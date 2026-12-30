@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -336,24 +337,47 @@ func TestFleetQueueRevokeDuringTyping(t *testing.T) {
 	}
 }
 
-// A revoke between a page request's login check and its queueing.
+// A page login revoked between a request's login check and its queueing.
 func TestFleetQueueRevokeBeforeQueueing(t *testing.T) {
 	rig, _ := newPaneRig(t, []Session{fleetRow()})
-	ob := &rig.s.fleet.outbox
 	rig.s.fleet.secret = "new-secret"
-	ob.add(&fleetOutboxItem{ID: "from-page", Text: "a", Cookie: true}, rig.now)
-	r := httptest.NewRequest("POST", "/fleet/say", nil)
-	r.AddCookie(&http.Cookie{Name: fleetCookieName, Value: "old-secret"})
-	w := httptest.NewRecorder()
-	if !rig.s.fleetQueueRevoked(w, r, fleetAuthCookie) || w.Code != http.StatusUnauthorized {
-		t.Fatalf("status %d", w.Code)
+	res := rig.s.fleetQueue(&fleetOutboxItem{ID: "old-login", Text: "a"}, "old-secret")
+	if res.OK || fleetQueueStatus(res) != http.StatusUnauthorized || rig.s.fleet.outbox.has("old-login") {
+		t.Fatalf("%+v", res)
 	}
-	if v := ob.view(rig.now); v[0].Status != fleetOutboxDropped {
-		t.Fatalf("%+v", v)
+	if res := rig.s.fleetQueue(&fleetOutboxItem{ID: "new-login", Text: "a"}, "new-secret"); !res.OK {
+		t.Fatalf("%+v", res)
 	}
-	r = httptest.NewRequest("POST", "/fleet/say", nil)
-	r.AddCookie(&http.Cookie{Name: fleetCookieName, Value: "new-secret"})
-	if rig.s.fleetQueueRevoked(httptest.NewRecorder(), r, fleetAuthCookie) {
-		t.Fatal("a valid login was refused")
+}
+
+// Nothing is accepted, and nothing typed, that is not on disk; and nothing is
+// typed for a login revoked while the worker has the item.
+func TestFleetQueueNoSaveNoKeys(t *testing.T) {
+	rig, _ := newPaneRig(t, []Session{fleetRow()})
+	ob := &rig.s.fleet.outbox
+	typed := 0
+	typeText := rig.s.fleet.typeText
+	rig.s.fleet.typeText = func(pane, text string) error { typed++; return typeText(pane, text) }
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(file, "outbox.json") // its directory is a file
+
+	ob.path = bad
+	if res := rig.s.fleetQueue(&fleetOutboxItem{ID: "not-saved", Text: longSay}, ""); res.OK || res.Code != "save_failed" || ob.has("not-saved") {
+		t.Fatalf("%+v", res)
+	}
+	ob.path = ""
+	rig.s.fleetQueue(&fleetOutboxItem{ID: "saved-one", Text: longSay}, "")
+	ob.path = bad
+	rig.tickAfter(time.Second)
+	if v := ob.view(rig.now); typed != 0 || v[0].Status != fleetOutboxQueued || ob.items[0].Typed {
+		t.Fatalf("typed %d %+v", typed, v)
+	}
+	ob.path = ""
+	ob.items[0].Revoked = true
+	if code := ob.setTyped("saved-one", "s", true); code != "revoked" {
+		t.Fatalf("code %q", code)
 	}
 }

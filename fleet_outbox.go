@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,7 +39,7 @@ import (
 const (
 	fleetOutboxMax      = 200                // queued items; more → outbox_full
 	fleetOutboxKeepDone = 10 * time.Minute   // finished items stay visible this long
-	fleetOutboxKeepDrop = 7 * 24 * time.Hour // dropped ones, with their text
+	fleetOutboxKeepDrop = 7 * 24 * time.Hour // dropped (with their text) and unconfirmed ones
 	// How long a finished request id is remembered. A client stops trying an id
 	// before that (fleetSpoolGiveUp, the page's SEND_GIVEUP), so a late retry
 	// never types a text twice.
@@ -190,9 +191,9 @@ func (o *fleetOutbox) load() {
 	}
 }
 
-func (o *fleetOutbox) saveLocked() {
+func (o *fleetOutbox) saveLocked() error {
 	if o.path == "" {
-		return
+		return nil
 	}
 	data, err := json.Marshal(fleetOutboxFile{Items: o.items})
 	if err == nil {
@@ -204,6 +205,7 @@ func (o *fleetOutbox) saveLocked() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fleet outbox: cannot save the queue: %v\n", err)
 	}
+	return err
 }
 
 func (o *fleetOutbox) wakeChan() chan struct{} {
@@ -321,7 +323,11 @@ func (o *fleetOutbox) add(it *fleetOutboxItem, now time.Time) string {
 	}
 	it.QueuedAt, it.Status = now, fleetOutboxQueued
 	o.items = append(o.items, it)
-	o.saveLocked()
+	if o.saveLocked() != nil {
+		// The client keeps the text and tries again.
+		o.items = o.items[:len(o.items)-1]
+		return "save_failed"
+	}
 	if o.wake != nil {
 		select {
 		case o.wake <- struct{}{}:
@@ -477,13 +483,26 @@ func (o *fleetOutbox) keepAnswers(id, text string, kept, refused []fleetQueuedAn
 
 // setTyped saves that an item's keys are going out, or (false) that tmux took
 // none of them.
-func (o *fleetOutbox) setTyped(id, sid string, typed bool) {
+//
+// The code is why the text must not be typed now: its login was revoked, or
+// the mark is not on disk, so a restart could type it a second time.
+func (o *fleetOutbox) setTyped(id, sid string, typed bool) (code string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if it := o.findLocked(id); it != nil {
-		it.Typed, it.TypedSID = typed, sid
-		o.saveLocked()
+	it := o.findLocked(id)
+	if it == nil {
+		return "gone"
 	}
+	if typed && it.Revoked {
+		return "revoked"
+	}
+	was, wasSID := it.Typed, it.TypedSID
+	it.Typed, it.TypedSID = typed, sid
+	if o.saveLocked() != nil && typed {
+		it.Typed, it.TypedSID = was, wasSID
+		return "save_failed"
+	}
+	return ""
 }
 
 // dropQueued drops every queued item that came from a page login and is not
@@ -532,7 +551,7 @@ func (o *fleetOutbox) view(now time.Time) []fleetOutboxView {
 	out := make([]fleetOutboxView, 0, len(o.items))
 	for _, it := range o.items {
 		age := now.Sub(it.DoneAt)
-		if it.Status != fleetOutboxQueued && age > fleetOutboxKeepDone && (it.Status != fleetOutboxDropped || age > fleetOutboxKeepDrop) {
+		if it.Status != fleetOutboxQueued && age > fleetOutboxKeepDone && (it.Status == fleetOutboxSent || age > fleetOutboxKeepDrop) {
 			continue
 		}
 		v := fleetOutboxView{ID: it.ID, Status: it.Status, Code: it.Code, Target: it.Target, SID: it.SID,
@@ -621,14 +640,27 @@ func fleetQueueRefusal(code string) fleetSayResult {
 		"already_answered": "Already answered.",
 		"card_gone":        "The card is no longer open.",
 		"card_changed":     "The card changed.",
+		"save_failed":      "The server could not save the message.",
+		"revoked":          "Unauthorized",
 	}[code]
 	return fleetSayResult{Code: code, Error: msg}
 }
 
 // fleetQueue puts it in the outbox and is the whole answer to a send with a
 // requestId. It takes no sayMu and reads no session list.
-func (s *server) fleetQueue(it *fleetOutboxItem) fleetSayResult {
-	it.Direct = true
+//
+// login is the page login it came with. It is compared with the secret under
+// the lock a revoke holds: a revoke is either before this (refused) or after
+// it (the item is dropped).
+func (s *server) fleetQueue(it *fleetOutboxItem, login string) fleetSayResult {
+	it.Direct, it.Cookie = true, login != ""
+	if it.Cookie {
+		s.fleet.secretMu.Lock()
+		defer s.fleet.secretMu.Unlock()
+		if subtle.ConstantTimeCompare([]byte(login), []byte(s.fleet.secret)) != 1 {
+			return fleetQueueRefusal("revoked")
+		}
+	}
 	if code := s.fleet.outbox.add(it, s.fleetNow()); code != "" {
 		return fleetQueueRefusal(code)
 	}
@@ -652,22 +684,31 @@ func (s *server) fleetAnswerCheck(a fleetQueuedAnswer, cards map[string]fleetDec
 	return card, ""
 }
 
-// fleetQueueRevoked: a login revoke came between the request's login check and
-// the queueing of its text. The revoke may have missed the item, so what page
-// logins queued is dropped once more, and the request gets a 401.
-func (s *server) fleetQueueRevoked(w http.ResponseWriter, r *http.Request, kind fleetAuthKind) bool {
-	if kind != fleetAuthCookie || s.fleetAuth(r) != fleetAuthNone {
-		return false
+// fleetQueueStatus: 401 for a login revoked meanwhile, as for any other request
+// with it.
+func fleetQueueStatus(res fleetSayResult) int {
+	if res.Code == "revoked" {
+		return http.StatusUnauthorized
 	}
-	s.fleet.outbox.dropQueued("revoked", s.fleetNow())
-	http.Error(w, "Unauthorized", http.StatusUnauthorized)
-	return true
+	return http.StatusOK
+}
+
+// fleetQueueLogin is the page login a request came with, "" for the bearer.
+func fleetQueueLogin(r *http.Request, kind fleetAuthKind) string {
+	if kind != fleetAuthCookie {
+		return ""
+	}
+	c, err := r.Cookie(fleetCookieName)
+	if err != nil {
+		return "none" // not reached: fleetAuth found it
+	}
+	return c.Value
 }
 
 // fleetQueueAnswers queues card answers as one item, and returns one result
 // per answer. A refused one stays out. A state.json that cannot be read
 // refuses nothing: the worker checks again before it types.
-func (s *server) fleetQueueAnswers(id string, cookie bool, answers []fleetQueuedAnswer) []fleetSayResult {
+func (s *server) fleetQueueAnswers(id, login string, answers []fleetQueuedAnswer) []fleetSayResult {
 	out := make([]fleetSayResult, len(answers))
 	accepted := fleetSayResult{OK: true, Held: true, OutboxID: id}
 	if s.fleet.outbox.has(id) {
@@ -698,7 +739,7 @@ func (s *server) fleetQueueAnswers(id string, cookie bool, answers []fleetQueued
 	if len(kept) == 0 {
 		return out
 	}
-	res := s.fleetQueue(&fleetOutboxItem{ID: id, Text: fleetAnswersText(kept), Answers: kept, Cookie: cookie})
+	res := s.fleetQueue(&fleetOutboxItem{ID: id, Text: fleetAnswersText(kept), Answers: kept}, login)
 	for _, i := range at {
 		out[i] = res
 	}
@@ -805,7 +846,7 @@ func (s *server) fleetOutboxSend(target string) bool {
 		}
 	}
 
-	who.beforeType = func() { ob.setTyped(it.ID, row.SessionID, true) }
+	who.beforeType = func() string { return ob.setTyped(it.ID, row.SessionID, true) }
 	res := s.fleetTypeInto(*row, it.Text, who)
 	switch {
 	case res.OK:

@@ -86,7 +86,7 @@ func decodeFleetSayBatch(w http.ResponseWriter, r *http.Request) (answers []flee
 }
 
 // fleetQueueBatch queues a batch as one outbox item, typed as one message.
-func (s *server) fleetQueueBatch(w http.ResponseWriter, r *http.Request, id string, kind fleetAuthKind, answers []fleetSayBatchAnswer) {
+func (s *server) fleetQueueBatch(w http.ResponseWriter, id, login string, answers []fleetSayBatchAnswer) {
 	qs := make([]fleetQueuedAnswer, len(answers))
 	for i, a := range answers {
 		qs[i] = fleetQueuedAnswer{Text: a.Text, CardID: a.CardID, CardHash: a.CardHash, OptionKey: a.OptionKey}
@@ -107,18 +107,18 @@ func (s *server) fleetQueueBatch(w http.ResponseWriter, r *http.Request, id stri
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	out.Results = s.fleetQueueAnswers(id, kind == fleetAuthCookie, qs)
-	if s.fleetQueueRevoked(w, r, kind) {
-		return
-	}
+	out.Results = s.fleetQueueAnswers(id, login, qs)
 	out.fleetSayResult = fleetSayResult{Code: "no_cards", Error: "No card in the batch is still open."}
 	for _, r := range out.Results {
 		if r.OK {
 			out.fleetSayResult = r
 			break
 		}
+		if r.Code == "outbox_full" || r.Code == "save_failed" || r.Code == "revoked" {
+			out.fleetSayResult = r // the client keeps the batch
+		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, fleetQueueStatus(out.fleetSayResult), out)
 }
 
 func (s *server) fleetSayBatch(w http.ResponseWriter, r *http.Request) {
@@ -142,7 +142,7 @@ func (s *server) fleetSayBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if requestID != "" {
-		s.fleetQueueBatch(w, r, requestID, kind, answers)
+		s.fleetQueueBatch(w, requestID, fleetQueueLogin(r, kind), answers)
 		return
 	}
 

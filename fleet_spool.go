@@ -82,6 +82,9 @@ type fleetSpool struct {
 	rev     int                // counts changes, so the view knows when to look
 }
 
+// fleetSpoolUnsure: typed, but nothing shows that it was submitted.
+const fleetSpoolUnsure = "delivery not confirmed, check the session before you send it again"
+
 // newFleetSpool loads what an earlier TUI left.
 func newFleetSpool(src *fleetLocal, dir string) *fleetSpool {
 	p := &fleetSpool{src: src, dir: dir}
@@ -150,7 +153,7 @@ func fleetSpoolJudge(o fleetSayOutcome) fleetSpoolVerdict {
 	switch {
 	case o.Unclear, o.Status == 0, o.Status/100 == 5, o.Status == http.StatusUnauthorized,
 		o.Status == http.StatusRequestTimeout, o.Status == http.StatusTooManyRequests,
-		o.Result.Code == "outbox_full":
+		o.Result.Code == "outbox_full", o.Result.Code == "save_failed":
 		return fleetSpoolAgain
 	case o.Status/100 == 2 && o.Result.OK:
 		return fleetSpoolTaken
@@ -316,6 +319,9 @@ func (p *fleetSpool) settle(v fleetStateView) {
 		case ok && o.Status == fleetOutboxDropped:
 			e.Failed = fleetDropReason(o.Code)
 			p.saveLocked(e)
+		case ok && o.Status == fleetOutboxUnconfirmed && e.Give != "" && len(e.Cards) == 0:
+			e.Failed = fleetSpoolUnsure // a card shows it itself
+			p.saveLocked(e)
 		case ok, v.ReadFrom.After(e.TakenAt.Add(fleetSpoolSettle)):
 			p.removeLocked(e)
 		}
@@ -480,6 +486,9 @@ func (st *fleetViewState) applySpool(p *fleetSpool, now time.Time) {
 	}
 	p.takeFailed(func(e fleetSpoolEntry) bool {
 		reason := "not sent: " + fleetDisplayText(e.Failed)
+		if e.Failed == fleetSpoolUnsure {
+			reason = e.Failed
+		}
 		if e.Give == "" {
 			st.setToast(reason, fleetToastWarn, now)
 			return true

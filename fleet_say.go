@@ -546,7 +546,8 @@ type fleetSayWho struct {
 	// cookie: the text came from a page login (fleetLeftover.cookie).
 	cookie bool
 	// beforeType runs right before the first key goes out.
-	beforeType func()
+	// A code stops it: nothing is typed.
+	beforeType func() string
 }
 
 var fleetSayFLEET = fleetSayWho{subject: "FLEET", pane: "the FLEET pane", paneLog: true}
@@ -676,7 +677,9 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	}
 
 	if who.beforeType != nil {
-		who.beforeType()
+		if code := who.beforeType(); code != "" {
+			return refuse(code, "not typed")
+		}
 	}
 	if err := sc.typeText(pane, text); err != nil {
 		if who.ownLoop {
@@ -950,19 +953,15 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 
 	f := &s.fleet
 	if body.RequestID != "" {
-		cookie := kind == fleetAuthCookie
+		login := fleetQueueLogin(r, kind)
 		if cardID == "" {
-			res := s.fleetQueue(&fleetOutboxItem{ID: body.RequestID, Text: text, Cookie: cookie})
-			if !s.fleetQueueRevoked(w, r, kind) {
-				writeJSON(w, http.StatusOK, res)
-			}
+			res := s.fleetQueue(&fleetOutboxItem{ID: body.RequestID, Text: text}, login)
+			writeJSON(w, fleetQueueStatus(res), res)
 			return
 		}
-		res := s.fleetQueueAnswers(body.RequestID, cookie, []fleetQueuedAnswer{{Text: text, CardID: cardID,
+		res := s.fleetQueueAnswers(body.RequestID, login, []fleetQueuedAnswer{{Text: text, CardID: cardID,
 			CardHash: body.CardHash, OptionKey: body.OptionKey, Correction: body.Correction, Other: body.Other}})[0]
-		if !s.fleetQueueRevoked(w, r, kind) {
-			writeJSON(w, http.StatusOK, res)
-		}
+		writeJSON(w, fleetQueueStatus(res), res)
 		return
 	}
 	f.sayMu.Lock()
