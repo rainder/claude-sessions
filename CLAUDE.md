@@ -104,6 +104,11 @@ rows. Actions route on `s.Host != ""` to `remote_actions.go`.
   `EffectiveSSHTarget()`): tmux sessions are per user.
 - Every `-t` built from a row's `Tmux` goes through `tmuxExactTarget` (`=`
   prefix). A plain name prefix-matches another session when it is gone.
+- Every session this program starts (`tmuxNewDetachedSession`) gets a memory
+  cap on Linux (session_memory.go): the pane's shell moves to its own systemd
+  scope before the command is typed. Never cap tmux's own `tmux-spawn-*` scope:
+  its `OOMPolicy=stop` ends the whole session when one child is killed. Default
+  24 GiB, `~/.config/claude-sessions/session-memory-max` (GiB or `off`).
 - A killed selection lands on its neighbor: `validateTargetSel` takes the
   previous and current target lists. Only `refresh()` passes the real
   previous list; view-filter call sites pass `nil` on purpose.
