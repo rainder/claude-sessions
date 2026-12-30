@@ -409,6 +409,21 @@ func TestFleetViewFailedPollKeepsCards(t *testing.T) {
 	}
 }
 
+func TestFleetViewDismissWaitsForGoodPoll(t *testing.T) {
+	now := time.Unix(1000, 0)
+	v := fleetTestView(fleetTestCard("a", "needs-you"))
+	v.Answered["a"] = fleetAnswerWith(fleetAttemptUnconfirmed)
+	st := fleetTestState(v, now)
+	st.applyState(fleetStateView{}, errors.New("timeout"), now)
+	if cmd := st.handleKey("x", false, now); cmd != fleetCmdNone || st.dismissing {
+		t.Fatalf("x on old cards: cmd %v", cmd)
+	}
+	st.applyState(v, nil, now)
+	if cmd := st.handleKey("x", false, now); cmd != fleetCmdDismiss {
+		t.Fatalf("x after a good poll: cmd %v", cmd)
+	}
+}
+
 func TestFleetViewApplySendFailures(t *testing.T) {
 	now := time.Unix(1000, 0)
 	st := fleetTestState(fleetTestView(fleetTestCard("a", "needs-you")), now)

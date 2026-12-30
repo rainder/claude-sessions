@@ -844,11 +844,12 @@ func (st *fleetViewState) canCorrect() bool {
 }
 
 // canDismiss reports whether x dismisses the selected card's answer: its
-// latest attempt is unconfirmed and no send or dismiss runs. The key help
-// offers x only then.
+// latest attempt is unconfirmed, no send or dismiss runs and the last poll
+// answered: a dismiss names only the card, so on old cards it could clear a
+// newer answer from another device. The key help offers x only then.
 func (st *fleetViewState) canDismiss() bool {
 	it := st.selected()
-	return it != nil && !st.sending && !st.dismissing && it.Answer != nil && it.Answer.latest().Status == fleetAttemptUnconfirmed
+	return it != nil && st.missed == "" && !st.sending && !st.dismissing && it.Answer != nil && it.Answer.latest().Status == fleetAttemptUnconfirmed
 }
 
 // pickRefusal is why no option of it may be picked now, shared by a digit and
