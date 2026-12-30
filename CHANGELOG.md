@@ -524,6 +524,12 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An overloaded host no longer flips to unreachable on one slow refresh:
+  `GET /sessions` answers with its last good list (up to 60 s old) when a new
+  collection takes over 2 s or fails. The systemd unit also sets
+  `CPUWeight=1000` in the slice tmux's pane scopes use (`Slice=-.slice`), so
+  the server gets CPU ahead of the sessions it lists; re-run `claude-sessions service install` to pick it up.
+
 - Fleet view (TUI): a failed poll no longer replaces the cards with "FLEET host
   … is not reachable". The cards, the scroll and an open panel stay, and the
   header says the host is not reachable and how old the cards are.

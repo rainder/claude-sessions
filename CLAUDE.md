@@ -65,6 +65,12 @@ only the first frame collects synchronously (the hub `Start`s after it).
 hidden and refused (`killedLocal`) until a snapshot no longer lists it.
 Kill's worktree check still collects on the loop.
 
+`GET /sessions` alone reads `sessionsOrRecent`: a refresh slower than
+`sessionsStaleWait` (2s, under the client's 5s timeout) or a failed one is
+answered with the last good list, at most 60s old. Everything else uses
+`cachedSessions`. `invalidateSessions` drops the list, so a killed row never
+returns that way.
+
 `Session.ID()` is `"<pid>"` for local rows and `"<host>:<pid>"` for remote
 rows. Actions route on `s.Host != ""` to `remote_actions.go`.
 
