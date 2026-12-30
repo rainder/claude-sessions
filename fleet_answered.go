@@ -14,6 +14,9 @@ const (
 	fleetAnsweredMaxAttempts = 3
 	fleetAttemptSent         = "sent"
 	fleetAttemptUnconfirmed  = "unconfirmed"
+	// fleetAttemptQueued: the answer waits in the outbox. Never in the store:
+	// only /fleet/state shows it (fleetOutbox.mergeQueued).
+	fleetAttemptQueued = "queued"
 )
 
 // fleetAttempt is one answer sent for a card. The text is never stored, only
@@ -23,7 +26,7 @@ type fleetAttempt struct {
 	Label     string `json:"label"`
 	Comment   bool   `json:"comment,omitempty"`
 	At        string `json:"at"`     // RFC3339 UTC
-	Status    string `json:"status"` // fleetAttemptSent | fleetAttemptUnconfirmed
+	Status    string `json:"status"` // fleetAttemptSent | fleetAttemptUnconfirmed | fleetAttemptQueued
 }
 
 // fleetAnswer is a card's answer history: the hash the card had at the last

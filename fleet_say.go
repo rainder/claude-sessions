@@ -161,6 +161,9 @@ const fleetDismissedLabel = "Dismissed"
 type fleetSayBody struct {
 	Text, CardID, OptionKey, CardHash string
 	Correction, Other                 bool
+	// RequestID, when set, queues the send and answers at once
+	// (fleet_outbox.go). A repeat of the same id is the same send.
+	RequestID string
 }
 
 // decodeFleetSayBody reads one strict JSON object. The error text is the 400
@@ -176,6 +179,7 @@ func decodeFleetSayBody(w http.ResponseWriter, r *http.Request) (fleetSayBody, e
 		CardHash   *string `json:"cardHash"`
 		Correction *bool   `json:"correction"`
 		Other      *bool   `json:"other"`
+		RequestID  *string `json:"requestId"`
 	}
 	if err := dec.Decode(&body); err != nil || body == nil {
 		return fleetSayBody{}, errors.New("bad json")
@@ -184,6 +188,11 @@ func decodeFleetSayBody(w http.ResponseWriter, r *http.Request) (fleetSayBody, e
 		return fleetSayBody{}, errors.New("bad json")
 	}
 	out := fleetSayBody{Text: body.Text}
+	if body.RequestID != nil {
+		if out.RequestID = *body.RequestID; !fleetRequestIDRe.MatchString(out.RequestID) {
+			return fleetSayBody{}, errors.New("bad requestId")
+		}
+	}
 	if body.CardID != nil {
 		out.CardID = *body.CardID
 	}
@@ -532,6 +541,8 @@ type fleetSayWho struct {
 	leftoverOnly bool
 	// ownLoop: the sender submits its own leftovers (fleetLeftover.noLoop).
 	ownLoop bool
+	// beforeType runs right before the first key goes out.
+	beforeType func()
 }
 
 var fleetSayFLEET = fleetSayWho{subject: "FLEET", pane: "the FLEET pane", paneLog: true}
@@ -660,7 +671,18 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 		return refuse("pane_mode", strings.ToUpper(who.pane[:1])+who.pane[1:]+" is in scroll mode. Press q in the terminal, then try again.")
 	}
 
+	if who.beforeType != nil {
+		who.beforeType()
+	}
 	if err := sc.typeText(pane, text); err != nil {
+		if who.ownLoop {
+			// The keys may be in the box all the same. The sender tries again:
+			// if the whole text shows then, it is submitted, not typed twice.
+			if f.leftover == nil {
+				f.leftover = map[string]fleetLeftover{}
+			}
+			f.leftover[key] = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true}
+		}
 		return refuse("send_failed", "send text: "+err.Error())
 	}
 	notSubmitted := func(screen string) fleetSayResult {
@@ -923,6 +945,16 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	f := &s.fleet
+	if body.RequestID != "" {
+		cookie := kind == fleetAuthCookie
+		if cardID == "" {
+			writeJSON(w, http.StatusOK, s.fleetQueue(&fleetOutboxItem{ID: body.RequestID, Text: text, Cookie: cookie}))
+			return
+		}
+		writeJSON(w, http.StatusOK, s.fleetQueueAnswers(body.RequestID, cookie, []fleetQueuedAnswer{{Text: text, CardID: cardID,
+			CardHash: body.CardHash, OptionKey: body.OptionKey, Correction: body.Correction, Other: body.Other}})[0])
+		return
+	}
 	f.sayMu.Lock()
 	defer f.sayMu.Unlock()
 	refuse := func(code, msg string) { writeJSON(w, http.StatusOK, fleetSayResult{Error: msg, Code: code}) }
@@ -976,7 +1008,8 @@ func (s *server) fleetSay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		prev, has := f.answered.get(cardID)
-		if fleetAnswerRefused(prev, has, card.Hash, body.Correction || body.Other) {
+		if fleetAnswerRefused(prev, has, card.Hash, body.Correction || body.Other) ||
+			!body.Correction && !body.Other && f.outbox.hasCard(cardID) {
 			refuse("already_answered", "Already answered.")
 			return
 		}
@@ -1049,11 +1082,19 @@ func (s *server) fleetSendTarget() (*Session, string, string) {
 // state.json) prunes nothing. Caller holds sayMu.
 func (s *server) fleetRecordAnswer(cardID string, card fleetDecisionCard, cards map[string]fleetDecisionCard,
 	body fleetSayBody, text string, sent bool) {
-	at := fleetAttempt{OptionKey: body.OptionKey, At: s.fleetNow().UTC().Format(time.RFC3339), Status: fleetAttemptUnconfirmed}
+	at := fleetAttemptFor(card, body, text)
+	at.At, at.Status = s.fleetNow().UTC().Format(time.RFC3339), fleetAttemptUnconfirmed
 	if sent {
 		at.Status = fleetAttemptSent
 	}
-	if body.Other && text == fleetOtherText(cardID, fleetDismissCardText) {
+	s.fleet.answered.record(cardID, card.Hash, at, cards, s.fleetNow())
+}
+
+// fleetAttemptFor is the attempt an answer is recorded as, without its time
+// and status.
+func fleetAttemptFor(card fleetDecisionCard, body fleetSayBody, text string) fleetAttempt {
+	at := fleetAttempt{OptionKey: body.OptionKey}
+	if body.Other && text == fleetOtherText(body.CardID, fleetDismissCardText) {
 		at.Label = fleetDismissedLabel
 	} else if body.Other {
 		at.Label, at.Comment = fleetOtherLabel, true
@@ -1062,7 +1103,7 @@ func (s *server) fleetRecordAnswer(cardID string, card fleetDecisionCard, cards 
 		clean, _, _ := fleetCleanSayText(send)
 		at.Comment = text != clean
 	}
-	s.fleet.answered.record(cardID, card.Hash, at, cards, s.fleetNow())
+	return at
 }
 
 func (s *server) fleetCardDismiss(w http.ResponseWriter, r *http.Request) {

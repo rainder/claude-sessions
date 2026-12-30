@@ -3,30 +3,48 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
-// The outbox holds plain page messages to FLEET (POST /fleet/say with no
-// cardId) that could not be typed at once: the input box held text, a
-// dialog was open, a grok turn was busy, the pane was in copy mode, the say
-// gap had not run, or earlier messages were still held (FIFO). A worker
-// (runFleetOutbox) types the head item when the box is clear. Card answers
-// never come here: their guards must run at the moment of typing, and the
-// answer store has no queued state.
+// The outbox holds what Andy sent until it is typed. Two ways in:
 //
-// In memory only: the text is never written to disk, so a restart drops
-// every queued item. The page then sees the id missing from /fleet/state's
-// outbox and marks the bubble unconfirmed.
+//   - A send with a requestId (the TUI and the page) is always queued: the
+//     handler answers at once, without sayMu and without a session list, both
+//     of which take many seconds on a loaded host. It may be a chat message, a
+//     card answer, an A batch, or a message to another session.
+//   - A plain message with no requestId (an older client) that cannot be typed
+//     at once: the box held text, a dialog was open, and so on.
+//
+// A worker (runFleetOutbox) types the items, in order per target, and tries
+// again for as long as it takes: nothing expires. An item ends as sent; as
+// unconfirmed (typed, and it cannot be told whether it was submitted); or as
+// dropped, with its text and a code, when it must not be typed any more: its
+// card is gone, changed or already answered, or its session has ended.
+//
+// The card guards run twice: in the handler, for a quick refusal, and again
+// right before typing. Queued items are on disk (0600, text included), so a
+// restart loses nothing. The mark "typed" is saved before the first key goes
+// out, so no restart can type a text twice.
 const (
-	fleetOutboxMax      = 20               // queued items; more → outbox_full
-	fleetOutboxTTL      = 60 * time.Minute // a queued item older than this is dropped (expired)
-	fleetOutboxKeepDone = 10 * time.Minute // finished items stay visible this long
-	fleetOutboxEvery    = 2 * time.Second  // worker tick
-	fleetOutboxLogEvery = 10 * time.Minute // one say-log entry per refusal code
+	fleetOutboxMax       = 200              // queued items; more → outbox_full
+	fleetOutboxKeepDone  = 10 * time.Minute // finished items stay visible this long
+	fleetOutboxKeepDrop  = 24 * time.Hour   // dropped ones, with their text
+	fleetOutboxKeepID    = 24 * time.Hour   // how long a finished request id is remembered
+	fleetOutboxEvery     = 2 * time.Second  // worker tick
+	fleetOutboxSlowAfter = 10               // attempts; then one per fleetOutboxSlow
+	fleetOutboxSlow      = 10 * time.Second
+	fleetOutboxGoneFor   = 2 * time.Minute // a session missing this long has ended
+	fleetOutboxLogEvery  = 10 * time.Minute
 )
 
 const (
@@ -35,6 +53,10 @@ const (
 	fleetOutboxUnconfirmed = "unconfirmed"
 	fleetOutboxDropped     = "dropped"
 )
+
+// fleetRequestIDRe is a client-made request id. It becomes the item's id, so a
+// client can post the same send again after a timeout and never double it.
+var fleetRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
 
 // fleetOutboxHoldCode reports a fleetTypeInto refusal that holds a plain
 // page message instead of refusing it: the session is there, only its box
@@ -47,42 +69,136 @@ func fleetOutboxHoldCode(code string) bool {
 	return false
 }
 
-type fleetOutboxItem struct {
-	id       string
-	text     string
-	queuedAt time.Time
-	attempts int
-	lastCode string
-	status   string
-	doneAt   time.Time
-	// inflight: the worker is typing it now (head → retry/finish/release).
-	// pruneLocked never expires it then: an item past the TTL mid-send
-	// would read dropped while it may be landing in the box.
-	inflight bool
-	// revoked: a login revoke ran while the item was in flight. If that
-	// attempt does not deliver it, it is dropped, never queued again.
-	revoked   bool
-	revokedAt time.Time
+// fleetQueuedAnswer is one card answer of an item. Label is the answer's
+// label when it was queued, for the card's queued line.
+type fleetQueuedAnswer struct {
+	Text       string `json:"text"`
+	CardID     string `json:"cardId"`
+	CardHash   string `json:"cardHash,omitempty"`
+	OptionKey  string `json:"optionKey,omitempty"`
+	Label      string `json:"label,omitempty"`
+	Correction bool   `json:"correction,omitempty"`
+	Other      bool   `json:"other,omitempty"`
 }
 
-// fleetOutboxView is one item in /fleet/state's outbox. No text: the page
-// keeps its own copy.
+func (a fleetQueuedAnswer) sayBody() fleetSayBody {
+	return fleetSayBody{Text: a.Text, CardID: a.CardID, CardHash: a.CardHash, OptionKey: a.OptionKey,
+		Correction: a.Correction, Other: a.Other}
+}
+
+type fleetOutboxItem struct {
+	ID       string              `json:"id"`
+	Text     string              `json:"text,omitempty"`    // what is typed; card answers join as lines
+	Answers  []fleetQueuedAnswer `json:"answers,omitempty"` // card answers; none for a chat message
+	Target   string              `json:"target,omitempty"`  // tmux session; "" is FLEET
+	SID      string              `json:"sid,omitempty"`     // the session id Target is pinned to
+	Desk     string              `json:"desk,omitempty"`
+	QueuedAt time.Time           `json:"queuedAt"`
+	Attempts int                 `json:"attempts,omitempty"`
+	Code     string              `json:"code,omitempty"` // the last refusal
+	Status   string              `json:"status"`
+	DoneAt   time.Time           `json:"doneAt,omitzero"`
+	// Direct: a client with a requestId sent it. Enter then goes into a busy
+	// grok turn too, as for any page send. False: held by the old path.
+	Direct bool `json:"direct,omitempty"`
+	// Cookie: it came from a page login, so a login revoke drops it.
+	Cookie bool `json:"cookie,omitempty"`
+	// Typed: its keys went out (or were about to when the server stopped). It
+	// is never typed again; only Enter may still be pressed on it.
+	Typed bool `json:"typed,omitempty"`
+	// TypedSID is the session it was typed into.
+	TypedSID string `json:"typedSid,omitempty"`
+
+	// inflight: the worker has it now. revoked: a login revoke ran meanwhile;
+	// if that attempt does not type it, it is dropped.
+	inflight  bool
+	revoked   bool
+	revokedAt time.Time
+	nextAt    time.Time // no attempt before this
+	goneSince time.Time // its session is missing since
+	// seen: this process saw the typed text in the box and pressed Enter on it.
+	seen bool
+}
+
+// fleetOutboxView is one item in /fleet/state's outbox. Text only on a
+// dropped item: a client that lost its own copy can still show it.
 type fleetOutboxView struct {
-	ID       string `json:"id"`
-	Status   string `json:"status"`
-	Code     string `json:"code,omitempty"`
-	QueuedAt string `json:"queuedAt"`
-	DoneAt   string `json:"doneAt,omitempty"`
-	Attempts int    `json:"attempts"`
+	ID       string   `json:"id"`
+	Status   string   `json:"status"`
+	Code     string   `json:"code,omitempty"`
+	QueuedAt string   `json:"queuedAt"`
+	DoneAt   string   `json:"doneAt,omitempty"`
+	Attempts int      `json:"attempts"`
+	Cards    []string `json:"cards,omitempty"`
+	Target   string   `json:"target,omitempty"`
+	SID      string   `json:"sid,omitempty"`
+	Text     string   `json:"text,omitempty"`
 }
 
 // fleetOutbox: mu guards everything below it. Lock order: sayMu, then mu;
-// /fleet/state takes mu only.
+// /fleet/state and a queueing handler take mu only.
 type fleetOutbox struct {
+	path string // "" → memory only; cmdServer sets it before load
+
 	mu    sync.Mutex
 	items []*fleetOutboxItem // oldest first
 	wake  chan struct{}
 	logAt map[string]time.Time // refusal code → last say-log entry (worker only)
+}
+
+type fleetOutboxFile struct {
+	Items []*fleetOutboxItem `json:"items"`
+}
+
+func fleetOutboxPathDefault() string {
+	if dir := claudeSessionsStateDir(); dir != "" {
+		return filepath.Join(dir, "fleet-outbox.json")
+	}
+	return ""
+}
+
+// load reads the saved items; cmdServer calls it before it serves. A file that
+// does not parse is moved aside, never overwritten: it can hold Andy's words.
+func (o *fleetOutbox) load() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.path == "" {
+		return
+	}
+	data, err := os.ReadFile(o.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	var f fleetOutboxFile
+	if err == nil {
+		err = json.Unmarshal(data, &f)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fleet outbox: cannot read the saved queue; it is kept as fleet-outbox.json.bad")
+		_ = os.Rename(o.path, o.path+".bad")
+		return
+	}
+	for _, it := range f.Items {
+		if it != nil && it.ID != "" && it.Status != "" {
+			o.items = append(o.items, it)
+		}
+	}
+}
+
+func (o *fleetOutbox) saveLocked() {
+	if o.path == "" {
+		return
+	}
+	data, err := json.Marshal(fleetOutboxFile{Items: o.items})
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(o.path), 0o700)
+	}
+	if err == nil {
+		err = writeFileAtomic(o.path, append(data, '\n'), 0o600)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fleet outbox: cannot save the queue: %v\n", err)
+	}
 }
 
 func (o *fleetOutbox) wakeChan() chan struct{} {
@@ -94,15 +210,12 @@ func (o *fleetOutbox) wakeChan() chan struct{} {
 	return o.wake
 }
 
-// pruneLocked drops a queued item past fleetOutboxTTL (dropped, expired) and
-// forgets a finished one fleetOutboxKeepDone after it finished.
+// pruneLocked forgets a finished item once neither its status nor its id is
+// needed any more. A queued one stays for as long as it takes.
 func (o *fleetOutbox) pruneLocked(now time.Time) {
 	keep := o.items[:0]
 	for _, it := range o.items {
-		if it.status == fleetOutboxQueued && !it.inflight && now.Sub(it.queuedAt) > fleetOutboxTTL {
-			it.status, it.lastCode, it.doneAt, it.text = fleetOutboxDropped, "expired", now, ""
-		}
-		if it.status != fleetOutboxQueued && now.Sub(it.doneAt) > fleetOutboxKeepDone {
+		if it.Status != fleetOutboxQueued && now.Sub(it.DoneAt) > fleetOutboxKeepID {
 			continue
 		}
 		keep = append(keep, it)
@@ -113,142 +226,291 @@ func (o *fleetOutbox) pruneLocked(now time.Time) {
 	o.items = keep
 }
 
+func (o *fleetOutbox) findLocked(id string) *fleetOutboxItem {
+	for _, it := range o.items {
+		if it.ID == id {
+			return it
+		}
+	}
+	return nil
+}
+
+func (o *fleetOutbox) has(id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.findLocked(id) != nil
+}
+
+// queuedCount is how many items wait for FLEET itself.
 func (o *fleetOutbox) queuedCount(now time.Time) int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.pruneLocked(now)
 	n := 0
 	for _, it := range o.items {
-		if it.status == fleetOutboxQueued {
+		if it.Status == fleetOutboxQueued && it.Target == "" {
 			n++
 		}
 	}
 	return n
 }
 
-// hasQueued reports a queued item with this exact text.
+// hasQueued reports a chat message to FLEET queued with this exact text.
 func (o *fleetOutbox) hasQueued(text string, now time.Time) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.pruneLocked(now)
 	for _, it := range o.items {
-		if it.status == fleetOutboxQueued && it.text == text {
+		if it.Status == fleetOutboxQueued && it.Target == "" && len(it.Answers) == 0 && it.Text == text {
 			return true
 		}
 	}
 	return false
 }
 
-// enqueue adds text behind the queued items. "" when the outbox is full.
-func (o *fleetOutbox) enqueue(text, code string, tried bool, now time.Time) string {
+func (o *fleetOutbox) hasCardLocked(cardID string) bool {
+	for _, it := range o.items {
+		if it.Status != fleetOutboxQueued {
+			continue
+		}
+		for _, a := range it.Answers {
+			if a.CardID == cardID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasCard reports an answer to the card that still waits to be typed.
+func (o *fleetOutbox) hasCard(cardID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hasCardLocked(cardID)
+}
+
+// add queues it and returns "" or the refusal code. An id that is known
+// already is this very send posted again: accepted, and nothing is added.
+func (o *fleetOutbox) add(it *fleetOutboxItem, now time.Time) string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.pruneLocked(now)
+	if o.findLocked(it.ID) != nil {
+		return ""
+	}
 	n := 0
-	for _, it := range o.items {
-		if it.status == fleetOutboxQueued {
+	for _, old := range o.items {
+		if old.Status == fleetOutboxQueued {
 			n++
+		}
+		if it.Direct && old.Status == fleetOutboxQueued && old.Target == it.Target && old.Text == it.Text {
+			return "double_tap"
 		}
 	}
 	if n >= fleetOutboxMax {
-		return ""
+		return "outbox_full"
 	}
-	it := &fleetOutboxItem{id: newFleetOutboxID(), text: text, queuedAt: now, lastCode: code, status: fleetOutboxQueued}
-	if tried {
-		it.attempts = 1
+	for _, a := range it.Answers {
+		if !a.Correction && !a.Other && o.hasCardLocked(a.CardID) {
+			return "already_answered"
+		}
 	}
+	it.QueuedAt, it.Status = now, fleetOutboxQueued
 	o.items = append(o.items, it)
+	o.saveLocked()
 	if o.wake != nil {
 		select {
 		case o.wake <- struct{}{}:
 		default:
 		}
 	}
-	return it.id
+	return ""
 }
 
-// head returns the oldest queued item's id and text, after pruning, and
-// marks it in flight until retry, finish or release.
-func (o *fleetOutbox) head(now time.Time) (id, text string, ok bool) {
+// enqueue adds a plain message of the old path behind the queued items. ""
+// when the outbox is full.
+func (o *fleetOutbox) enqueue(text, code string, tried bool, now time.Time) string {
+	it := &fleetOutboxItem{ID: newFleetOutboxID(), Text: text, Code: code, Cookie: true}
+	if tried {
+		it.Attempts = 1
+	}
+	if o.add(it, now) != "" {
+		return ""
+	}
+	return it.ID
+}
+
+// targets lists the targets with a queued item, in queue order. The items of
+// one target go out in order; one stuck target never holds up another.
+func (o *fleetOutbox) targets() []string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.pruneLocked(now)
+	var out []string
+	seen := map[string]bool{}
 	for _, it := range o.items {
-		if it.status == fleetOutboxQueued {
-			it.inflight = true
-			return it.id, it.text, true
+		if it.Status == fleetOutboxQueued && !seen[it.Target] {
+			seen[it.Target] = true
+			out = append(out, it.Target)
 		}
 	}
-	return "", "", false
+	return out
+}
+
+// next returns a copy of target's oldest queued item and marks it in flight
+// until retry, finish or release. false when there is none or it is not due.
+func (o *fleetOutbox) next(target string, now time.Time) (fleetOutboxItem, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, it := range o.items {
+		if it.Status != fleetOutboxQueued || it.Target != target {
+			continue
+		}
+		if now.Before(it.nextAt) {
+			return fleetOutboxItem{}, false
+		}
+		it.inflight = true
+		c := *it
+		c.Answers = append([]fleetQueuedAnswer(nil), it.Answers...)
+		return c, true
+	}
+	return fleetOutboxItem{}, false
+}
+
+// head is next for FLEET, as id and text.
+func (o *fleetOutbox) head(now time.Time) (id, text string, ok bool) {
+	it, ok := o.next("", now)
+	return it.ID, it.Text, ok
 }
 
 // release clears an item's in-flight mark (a tick that panicked).
 func (o *fleetOutbox) release(id string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for _, it := range o.items {
-		if it.id == id {
-			it.inflight = false
-			o.dropIfRevokedLocked(it)
-		}
+	if it := o.findLocked(id); it != nil && it.inflight {
+		it.inflight = false
+		o.dropIfRevokedLocked(it)
 	}
 }
 
 // retry records a failed attempt that keeps the item queued.
-func (o *fleetOutbox) retry(id, code string) {
+func (o *fleetOutbox) retry(id, code string, now time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for _, it := range o.items {
-		if it.id == id && it.status == fleetOutboxQueued {
-			it.attempts++
-			it.lastCode = code
-			it.inflight = false
-			o.dropIfRevokedLocked(it)
-		}
+	it := o.findLocked(id)
+	if it == nil || it.Status != fleetOutboxQueued {
+		return
 	}
+	it.Attempts++
+	it.Code = code
+	it.inflight = false
+	it.goneSince = time.Time{}
+	if it.Attempts >= fleetOutboxSlowAfter {
+		it.nextAt = now.Add(fleetOutboxSlow)
+	}
+	o.dropIfRevokedLocked(it)
 }
 
-// finish ends an item: sent or unconfirmed. The text is dropped from memory.
+// gone is retry for a session that cannot take the item (ended, replaced, off
+// the list). true once that lasted fleetOutboxGoneFor and the item must end: a
+// listing can miss a live session for a moment.
+func (o *fleetOutbox) gone(id, code string, now time.Time) bool {
+	o.mu.Lock()
+	since := now
+	if it := o.findLocked(id); it != nil && !it.goneSince.IsZero() {
+		since = it.goneSince
+	}
+	o.mu.Unlock()
+	if now.Sub(since) >= fleetOutboxGoneFor {
+		return true
+	}
+	o.retry(id, code, now)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if it := o.findLocked(id); it != nil {
+		it.goneSince = since
+	}
+	return false
+}
+
+// finish ends an item. Its text stays only on a dropped one.
 func (o *fleetOutbox) finish(id, status, code string, at time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for _, it := range o.items {
-		if it.id == id && it.status == fleetOutboxQueued {
-			it.attempts++
-			it.status, it.lastCode, it.doneAt, it.text = status, code, at, ""
-			it.inflight = false
+	if it := o.findLocked(id); it != nil && it.Status == fleetOutboxQueued {
+		it.Attempts++
+		it.inflight = false
+		o.endLocked(it, status, code, at)
+	}
+	o.saveLocked()
+}
+
+func (o *fleetOutbox) endLocked(it *fleetOutboxItem, status, code string, at time.Time) {
+	it.Status, it.Code, it.DoneAt = status, code, at
+	if status != fleetOutboxDropped || code == "revoked" {
+		it.Text = ""
+		for i := range it.Answers {
+			it.Answers[i].Text = ""
 		}
 	}
 }
 
-// dropQueued drops every queued item that is not in flight, with code. A
-// login revoke uses it: a message queued by a device that was just logged
-// out must not be typed later. An in-flight item is flagged instead: if the
-// attempt in progress does not deliver it, retry or release drops it.
+// keepAnswers sets the answers and the text the worker is about to type. Each
+// refused answer becomes a dropped item of its own, so its text is not lost.
+func (o *fleetOutbox) keepAnswers(id, text string, kept, refused []fleetQueuedAnswer, codes []string, at time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	it := o.findLocked(id)
+	if it == nil {
+		return
+	}
+	it.Answers, it.Text = kept, text
+	for i, a := range refused {
+		o.items = append(o.items, &fleetOutboxItem{ID: newFleetOutboxID(), Text: a.Text, Answers: []fleetQueuedAnswer{a},
+			QueuedAt: it.QueuedAt, Direct: it.Direct, Cookie: it.Cookie, Status: fleetOutboxDropped, Code: codes[i], DoneAt: at})
+	}
+	o.saveLocked()
+}
+
+// setTyped saves that an item's keys are going out, or (false) that tmux took
+// none of them.
+func (o *fleetOutbox) setTyped(id, sid string, typed bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if it := o.findLocked(id); it != nil {
+		it.Typed, it.TypedSID = typed, sid
+		o.saveLocked()
+	}
+}
+
+// dropQueued drops every queued item that came from a page login and is not
+// in flight, with code. A login revoke uses it: a message queued by a device
+// that was just logged out must not be typed later. An in-flight item is
+// flagged instead: if the attempt in progress does not type it, retry or
+// release drops it.
 func (o *fleetOutbox) dropQueued(code string, at time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, it := range o.items {
-		if it.status != fleetOutboxQueued {
+		if it.Status != fleetOutboxQueued || !it.Cookie {
 			continue
 		}
 		if it.inflight {
 			it.revoked, it.revokedAt = true, at
 			continue
 		}
-		it.status, it.lastCode, it.doneAt, it.text = fleetOutboxDropped, code, at, ""
+		o.endLocked(it, fleetOutboxDropped, code, at)
 	}
+	o.saveLocked()
 }
 
 // dropIfRevokedLocked drops a queued item that a revoke flagged while it was
 // in flight. Caller holds o.mu.
 func (o *fleetOutbox) dropIfRevokedLocked(it *fleetOutboxItem) {
-	if it.revoked && it.status == fleetOutboxQueued {
-		it.status, it.lastCode, it.doneAt, it.text = fleetOutboxDropped, "revoked", it.revokedAt, ""
+	if it.revoked && it.Status == fleetOutboxQueued {
+		o.endLocked(it, fleetOutboxDropped, "revoked", it.revokedAt)
+		o.saveLocked()
 	}
 }
 
-// view is /fleet/state's outbox: every item still kept, oldest first, never
+// view is /fleet/state's outbox: every item still shown, oldest first, never
 // nil.
 func (o *fleetOutbox) view(now time.Time) []fleetOutboxView {
 	o.mu.Lock()
@@ -256,14 +518,47 @@ func (o *fleetOutbox) view(now time.Time) []fleetOutboxView {
 	o.pruneLocked(now)
 	out := make([]fleetOutboxView, 0, len(o.items))
 	for _, it := range o.items {
-		v := fleetOutboxView{ID: it.id, Status: it.status, Code: it.lastCode,
-			QueuedAt: it.queuedAt.UTC().Format(time.RFC3339), Attempts: it.attempts}
-		if !it.doneAt.IsZero() {
-			v.DoneAt = it.doneAt.UTC().Format(time.RFC3339)
+		age := now.Sub(it.DoneAt)
+		if it.Status != fleetOutboxQueued && age > fleetOutboxKeepDone && (it.Status != fleetOutboxDropped || age > fleetOutboxKeepDrop) {
+			continue
+		}
+		v := fleetOutboxView{ID: it.ID, Status: it.Status, Code: it.Code, Target: it.Target, SID: it.SID,
+			QueuedAt: it.QueuedAt.UTC().Format(time.RFC3339), Attempts: it.Attempts}
+		if !it.DoneAt.IsZero() {
+			v.DoneAt = it.DoneAt.UTC().Format(time.RFC3339)
+		}
+		for _, a := range it.Answers {
+			v.Cards = append(v.Cards, a.CardID)
+		}
+		if it.Status == fleetOutboxDropped {
+			v.Text = it.Text
 		}
 		out = append(out, v)
 	}
 	return out
+}
+
+// mergeQueued adds the answers that still wait to be typed to answered, the
+// store's view, as attempts with status "queued", so every client shows the
+// card as answered at once.
+func (o *fleetOutbox) mergeQueued(answered map[string]fleetAnswer) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, it := range o.items {
+		if it.Status != fleetOutboxQueued {
+			continue
+		}
+		for _, a := range it.Answers {
+			e := answered[a.CardID]
+			e.Attempts = append(e.Attempts, fleetAttempt{OptionKey: a.OptionKey, Label: a.Label,
+				At: it.QueuedAt.UTC().Format(time.RFC3339), Status: fleetAttemptQueued})
+			if n := len(e.Attempts); n > fleetAnsweredMaxAttempts {
+				e.Attempts = e.Attempts[n-fleetAnsweredMaxAttempts:]
+			}
+			e.CardHash, e.CardChanged = a.CardHash, false
+			answered[a.CardID] = e
+		}
+	}
 }
 
 // logGate lets one say-log entry per refusal code through per
@@ -290,71 +585,363 @@ func newFleetOutboxID() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// fleetHold answers a plain page message that goes to the outbox: 200
-// {ok, held, outboxId}, or outbox_full. code is what held it ("queued" when
-// it only waits behind earlier items); tried says a typing attempt already
-// ran. Caller holds sayMu.
+// fleetHold answers a plain page message of the old path that goes to the
+// outbox: 200 {ok, held, outboxId}, or outbox_full. code is what held it
+// ("queued" when it only waits behind earlier items); tried says a typing
+// attempt already ran. Caller holds sayMu.
 func (s *server) fleetHold(w http.ResponseWriter, text, code string, tried bool, now time.Time) {
 	if code == "queued" {
 		code = ""
 	}
 	id := s.fleet.outbox.enqueue(text, code, tried, now)
 	if id == "" {
-		writeJSON(w, http.StatusOK, fleetSayResult{Code: "outbox_full", Error: "Too many queued messages. Wait until FLEET reads them."})
+		writeJSON(w, http.StatusOK, fleetQueueRefusal("outbox_full"))
 		return
 	}
 	writeJSON(w, http.StatusOK, fleetSayResult{OK: true, Held: true, OutboxID: id})
 }
 
-// fleetOutboxTick tries the head item once, under sayMu: the say gap (not
-// the double tap: the item passed that when it was queued), a fresh FLEET
-// (fleetSendTarget), then fleetTypeInto with refusal logging gated. OK →
-// sent, plus the web-say log line; not_submitted or send_failed →
-// unconfirmed, plus the note line (the text may sit in the box, and typing
-// it again would duplicate it); anything else keeps the item queued.
-func (s *server) fleetOutboxTick() {
+func fleetQueueRefusal(code string) fleetSayResult {
+	msg := map[string]string{
+		"outbox_full":      "Too many queued messages. Wait until FLEET reads them.",
+		"double_tap":       "same text is already queued",
+		"already_answered": "Already answered.",
+		"card_gone":        "The card is no longer open.",
+		"card_changed":     "The card changed.",
+	}[code]
+	return fleetSayResult{Code: code, Error: msg}
+}
+
+// fleetQueue puts it in the outbox and is the whole answer to a send with a
+// requestId. It takes no sayMu and reads no session list.
+func (s *server) fleetQueue(it *fleetOutboxItem) fleetSayResult {
+	it.Direct = true
+	if code := s.fleet.outbox.add(it, s.fleetNow()); code != "" {
+		return fleetQueueRefusal(code)
+	}
+	return fleetSayResult{OK: true, Held: true, OutboxID: it.ID}
+}
+
+// fleetAnswerCheck runs the card guards on one answer: the refusal code, or ""
+// with the card.
+func (s *server) fleetAnswerCheck(a fleetQueuedAnswer, cards map[string]fleetDecisionCard) (fleetDecisionCard, string) {
+	card, ok := cards[a.CardID]
+	if !ok {
+		return card, "card_gone"
+	}
+	if a.CardHash != "" && a.CardHash != card.Hash {
+		return card, "card_changed"
+	}
+	prev, has := s.fleet.answered.get(a.CardID)
+	if fleetAnswerRefused(prev, has, card.Hash, a.Correction || a.Other) {
+		return card, "already_answered"
+	}
+	return card, ""
+}
+
+// fleetQueueAnswers queues card answers as one item, and returns one result
+// per answer. A refused one stays out. A state.json that cannot be read
+// refuses nothing: the worker checks again before it types.
+func (s *server) fleetQueueAnswers(id string, cookie bool, answers []fleetQueuedAnswer) []fleetSayResult {
+	out := make([]fleetSayResult, len(answers))
+	accepted := fleetSayResult{OK: true, Held: true, OutboxID: id}
+	if s.fleet.outbox.has(id) {
+		for i := range out {
+			out[i] = accepted
+		}
+		return out
+	}
+	state, stateErr := s.loadFleetState()
+	cards := fleetDecisionCards(state)
+	var kept []fleetQueuedAnswer
+	var at []int
+	for i, a := range answers {
+		card, code := s.fleetAnswerCheck(a, cards)
+		if code == "" && !a.Correction && !a.Other && s.fleet.outbox.hasCard(a.CardID) {
+			code = "already_answered"
+		}
+		if code != "" && stateErr == "" {
+			out[i] = fleetQueueRefusal(code)
+			continue
+		}
+		if a.CardHash == "" {
+			a.CardHash = card.Hash // the question as it is now is the one answered
+		}
+		a.Label = fleetAttemptFor(card, a.sayBody(), a.Text).Label
+		kept, at = append(kept, a), append(at, i)
+	}
+	if len(kept) == 0 {
+		return out
+	}
+	res := s.fleetQueue(&fleetOutboxItem{ID: id, Text: fleetAnswersText(kept), Answers: kept, Cookie: cookie})
+	for _, i := range at {
+		out[i] = res
+	}
+	return out
+}
+
+// fleetAnswersText is what several answers are typed as: one per line.
+func fleetAnswersText(answers []fleetQueuedAnswer) string {
+	lines := make([]string, len(answers))
+	for i, a := range answers {
+		lines[i] = a.Text
+	}
+	return strings.Join(lines, "\n")
+}
+
+// fleetOutboxTick tries the first due item of every target once. true when one
+// ended and more wait, so the caller goes on without the usual pause.
+func (s *server) fleetOutboxTick() bool {
+	ended := false
+	for _, target := range s.fleet.outbox.targets() {
+		if s.fleetOutboxSend(target) {
+			ended = true
+		}
+	}
+	return ended && len(s.fleet.outbox.targets()) > 0
+}
+
+// fleetOutboxSend tries target's oldest item once, under sayMu: the say gap,
+// a freshly resolved session, the card guards, then fleetTypeInto. A text that
+// was typed before is never typed again: only Enter is pressed on it, by
+// fleetTypeInto's leftover checks. true when the item ended.
+func (s *server) fleetOutboxSend(target string) bool {
 	f := &s.fleet
 	f.sayMu.Lock()
 	defer f.sayMu.Unlock()
 	ob := &f.outbox
 	now := s.fleetNow()
-	id, text, ok := ob.head(now)
+	it, ok := ob.next(target, now)
 	if !ok {
-		return
+		return false
 	}
-	defer ob.release(id)
+	defer ob.release(it.ID)
 	if !f.lastSayAt.IsZero() && now.Sub(f.lastSayAt) < fleetSayGap {
-		ob.retry(id, "rate_limited")
-		return
+		ob.retry(it.ID, "rate_limited", now)
+		return false
 	}
-	row, code, _ := s.fleetSendTarget()
+
+	row, who, code, gone := s.fleetOutboxTarget(it)
 	if row == nil {
-		if code == "" {
-			code = "list_failed"
+		switch {
+		case !gone:
+			ob.retry(it.ID, code, now)
+		case !ob.gone(it.ID, code, now):
+		case it.Typed:
+			return s.fleetOutboxEnd(it, false, code)
+		default:
+			ob.finish(it.ID, fleetOutboxDropped, code, now)
+			return true
 		}
-		ob.retry(id, code)
-		return
+		return false
 	}
-	// An automatic sender: Enter stays out of a busy grok turn, as for
-	// idle events.
-	who := fleetSayFLEET
-	who.refuseBusyGrok = true
-	who.logGate = func(code string) bool { return ob.logGate(code, s.fleetNow()) }
-	res := s.fleetTypeInto(*row, text, who)
+	who.logGate = func(code string) bool { return ob.logGate(target+"\x00"+code, s.fleetNow()) }
+	who.refuseBusyGrok = !it.Direct
+	who.ownLoop = true
+	key := tmuxSessionPart(row.Tmux)
+
+	if it.Typed {
+		return s.fleetOutboxSubmit(it, *row, key, who)
+	}
+
+	if len(it.Answers) > 0 {
+		state, stateErr := s.loadFleetState()
+		if stateErr != "" {
+			ob.retry(it.ID, "state_unreadable", now)
+			return false
+		}
+		cards := fleetDecisionCards(state)
+		var kept, refused []fleetQueuedAnswer
+		var codes []string
+		for _, a := range it.Answers {
+			if _, code := s.fleetAnswerCheck(a, cards); code != "" {
+				refused, codes = append(refused, a), append(codes, code)
+			} else {
+				kept = append(kept, a)
+			}
+		}
+		if len(kept) == 0 {
+			ob.finish(it.ID, fleetOutboxDropped, codes[0], now)
+			return true
+		}
+		if len(refused) > 0 {
+			it.Answers, it.Text = kept, fleetAnswersText(kept)
+			ob.keepAnswers(it.ID, it.Text, kept, refused, codes, now)
+		}
+		// The tag check folds line breaks: it must see the text as typed.
+		if fleetHasEventTag(it.Text) {
+			ob.finish(it.ID, fleetOutboxDropped, "reserved_tag", now)
+			return true
+		}
+	}
+
+	who.beforeType = func() { ob.setTyped(it.ID, row.SessionID, true) }
+	res := s.fleetTypeInto(*row, it.Text, who)
 	switch {
 	case res.OK:
-		done := s.fleetSayDoneLocked(text)
-		ob.finish(id, fleetOutboxSent, "", done)
-		if err := s.appendFleetLog(fleetLogEntry{At: done.UTC().Format(time.RFC3339), Type: "web-say", Text: text}); err != nil {
+		return s.fleetOutboxEnd(it, true, "")
+	case res.Code == "send_failed":
+		// tmux took no Enter, so nothing was submitted. The next attempt types
+		// it into an empty box, or finds it there as our leftover.
+		ob.setTyped(it.ID, "", false)
+	}
+	if res.Code == "not_submitted" && f.leftover[key].box != "" {
+		ob.markSeen(it.ID)
+	}
+	ob.retry(it.ID, res.Code, s.fleetNow())
+	return false
+}
+
+// fleetOutboxTarget resolves the session an item goes to. nil with the code
+// that keeps it queued; gone says the session cannot take it any more.
+func (s *server) fleetOutboxTarget(it fleetOutboxItem) (row *Session, who fleetSayWho, code string, gone bool) {
+	if it.Target == "" {
+		row, code, _ := s.fleetSendTarget()
+		if row == nil && code == "" {
+			code = "list_failed"
+		}
+		return row, fleetSayFLEET, code, false
+	}
+	sessions, err := s.collectLocal()
+	if err != nil {
+		return nil, fleetSayOther, "list_failed", false
+	}
+	sess, _, rerr := s.fleetResolveSession(it.Target, sessions)
+	if rerr == nil && it.Desk != "" {
+		rerr = fleetDeskPin(it.Target, it.Desk, sessions)
+	}
+	if rerr == nil {
+		rerr = fleetSessionPin(sess, it.SID)
+	}
+	if rerr != nil {
+		return nil, fleetSayOther, rerr.code, rerr.code != "ambiguous"
+	}
+	return &sess, fleetSayOther, "", false
+}
+
+// fleetOutboxSubmit goes on with an item whose keys went out before: press
+// Enter while the box still holds exactly our text, and find out what became
+// of it once it does not. Caller holds sayMu.
+func (s *server) fleetOutboxSubmit(it fleetOutboxItem, row Session, key string, who fleetSayWho) bool {
+	f := &s.fleet
+	text := it.Text
+	if row.IsGrok() {
+		text = sendKeysFlatten(text)
+	}
+	if it.TypedSID != row.SessionID {
+		return s.fleetOutboxEnd(it, false, "session_changed")
+	}
+	lo, ok := f.leftover[key]
+	if (!ok || lo.text != text) && it.seen {
+		// Another send found the box empty, or submitted our text on its way.
+		return s.fleetOutboxEnd(it, true, "")
+	}
+	if !ok || lo.text != text {
+		// The server restarted since. Not seen in the box yet: only the whole
+		// text there gets an Enter.
+		if f.leftover == nil {
+			f.leftover = map[string]fleetLeftover{}
+		}
+		lo = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID, noLoop: true}
+		f.leftover[key] = lo
+	}
+	who.leftoverOnly = true
+	res := s.fleetTypeInto(row, text, who)
+	if res.OK {
+		return s.fleetOutboxEnd(it, true, "")
+	}
+	after, still := f.leftover[key]
+	if res.Code == "no_leftover" && !still {
+		// The box is empty. When our text was in it and Enter was pressed on
+		// it, that Enter took, only later than the server waited.
+		return s.fleetOutboxEnd(it, lo.box != "" || lo.tries > 0, "not_submitted")
+	}
+	if !still {
+		return s.fleetOutboxEnd(it, false, "not_submitted") // past fleetLeftoverTTL
+	}
+	now := s.fleetNow()
+	s.fleet.outbox.retry(it.ID, res.Code, now)
+	s.fleet.outbox.delay(it.ID, now.Add(min(fleetLeftoverEvery<<min(after.tries, 4), 30*time.Second)))
+	return false
+}
+
+func (o *fleetOutbox) markSeen(id string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if it := o.findLocked(id); it != nil {
+		it.seen = true
+	}
+}
+
+func (o *fleetOutbox) delay(id string, until time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if it := o.findLocked(id); it != nil {
+		it.nextAt = until
+	}
+}
+
+// fleetOutboxEnd records a typed item's end: sent, or unconfirmed with code.
+// The answer store first and the item after it, so a card never reads as
+// unanswered in between. Caller holds sayMu.
+func (s *server) fleetOutboxEnd(it fleetOutboxItem, sent bool, code string) bool {
+	status := fleetOutboxSent
+	key := it.Text
+	if it.Target != "" {
+		key = it.Target + "\x00" + it.Text
+	}
+	at := s.fleetNow()
+	if sent {
+		at = s.fleetSayDoneLocked(key)
+		code = ""
+	} else {
+		status = fleetOutboxUnconfirmed
+	}
+	if len(it.Answers) > 0 {
+		state, stateErr := s.loadFleetState()
+		cards := fleetDecisionCards(state)
+		prune := cards
+		if stateErr != "" {
+			prune = nil
+		}
+		for _, a := range it.Answers {
+			card, ok := cards[a.CardID]
+			if !ok && stateErr == "" {
+				continue // FLEET read it and closed the card
+			}
+			if a.CardHash != "" {
+				card.Hash = a.CardHash // the question that was answered
+			}
+			s.fleetRecordAnswer(a.CardID, card, prune, a.sayBody(), a.Text, sent)
+		}
+	}
+	s.fleet.outbox.finish(it.ID, status, code, at)
+	s.logFleetOutboxEnd(it, sent, at)
+	return true
+}
+
+func (s *server) logFleetOutboxEnd(it fleetOutboxItem, sent bool, at time.Time) {
+	if it.Target != "" {
+		if sent {
+			s.logFleetSessionSend(at, it.Target, it.Text)
+		} else if path := s.fleetSayLogPath(); path != "" {
+			appendFleetSayLog(path, fmt.Sprintf("%s unconfirmed target=%s len=%d\n",
+				at.UTC().Format(time.RFC3339), it.Target, utf8.RuneCountInString(it.Text)))
+		}
+		return
+	}
+	lines := it.Answers
+	if len(lines) == 0 {
+		lines = []fleetQueuedAnswer{{Text: it.Text}}
+	}
+	for _, a := range lines {
+		e := fleetLogEntry{At: at.UTC().Format(time.RFC3339), Type: "web-say", Text: a.Text, CardID: a.CardID}
+		if !sent {
+			e.Type, e.Text = "note", "web-say typed but not submitted"
+		}
+		if err := s.appendFleetLog(e); err != nil {
 			fmt.Fprintf(os.Stderr, "fleet: web-say log append failed: %v\n", err)
 		}
-	case res.Code == "not_submitted" || res.Code == "send_failed":
-		at := s.fleetNow()
-		ob.finish(id, fleetOutboxUnconfirmed, res.Code, at)
-		_ = s.appendFleetLog(fleetLogEntry{At: at.UTC().Format(time.RFC3339), Type: "note",
-			Text: "web-say typed but not submitted"})
-	default:
-		ob.retry(id, res.Code)
 	}
 }
 
@@ -364,14 +951,19 @@ func (s *server) fleetOutboxTick() {
 func (s *server) runFleetOutbox() {
 	wake := s.fleet.outbox.wakeChan()
 	for {
+		more := false
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
 					fmt.Fprintf(os.Stderr, "fleet outbox: tick failed: %v\n", r)
 				}
 			}()
-			s.fleetOutboxTick()
+			more = s.fleetOutboxTick()
 		}()
+		if more {
+			time.Sleep(fleetSayGap + 10*time.Millisecond)
+			continue
+		}
 		select {
 		case <-wake:
 		case <-time.After(fleetOutboxEvery):

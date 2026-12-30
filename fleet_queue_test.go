@@ -1,0 +1,307 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type queueState struct {
+	Outbox   []fleetOutboxView      `json:"outbox"`
+	Answered map[string]fleetAnswer `json:"answered"`
+}
+
+func readQueueState(t *testing.T, rig *sayRig) queueState {
+	t.Helper()
+	_, raw := rigOutbox(t, rig)
+	var st queueState
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func (rig *sayRig) tickAfter(d time.Duration) {
+	rig.now = rig.now.Add(d)
+	rig.s.fleetOutboxTick()
+}
+
+const queuedCard = `{"text":"hi","cardId":"dr-1","requestId":"req-card-1"}`
+
+// The answer to a queued send may not wait for another send (sayMu) or for a
+// session list: both take longer than a client waits on a loaded host.
+func TestFleetQueueAnswersAtOnceAndShowsTheCardQueued(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	sayCards(t, rig, dr1Card)
+	collect := rig.s.collect
+	rig.s.collect = func() ([]Session, error) { t.Error("a queueing handler listed the sessions"); return nil, nil }
+	rig.s.fleet.sayMu.Lock()
+	done := make(chan fleetSayResult, 1)
+	go func() { _, res := rig.post(t, queuedCard, nil); done <- res }()
+	select {
+	case res := <-done:
+		if !res.OK || !res.Held || res.OutboxID != "req-card-1" {
+			t.Fatalf("%+v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler waited for sayMu")
+	}
+	rig.s.fleet.sayMu.Unlock()
+	rig.s.collect = collect
+
+	st := readQueueState(t, rig)
+	if a := st.Answered["dr-1"]; a.latest().Status != fleetAttemptQueued || a.CardHash == "" {
+		t.Fatalf("answered %+v", st.Answered)
+	}
+	// A second answer from another client is refused, on both paths.
+	if _, res := rig.post(t, `{"text":"hi","cardId":"dr-1","requestId":"req-card-2"}`, nil); res.Code != "already_answered" {
+		t.Fatalf("%+v", res)
+	}
+	if _, res := rig.post(t, cardHi, nil); res.Code != "already_answered" {
+		t.Fatalf("%+v", res)
+	}
+
+	// The box is busy for an hour; the answer still goes out.
+	p.box = "Andy is typing"
+	for i := 0; i < 20; i++ {
+		rig.tickAfter(3 * time.Minute)
+	}
+	if len(p.typed) != 0 {
+		t.Fatalf("typed %q", p.typed)
+	}
+	p.box = ""
+	rig.tickAfter(time.Minute)
+	st = readQueueState(t, rig)
+	if len(p.typed) != 1 || st.Answered["dr-1"].latest().Status != fleetAttemptSent || len(st.Answered["dr-1"].Attempts) != 1 ||
+		st.Outbox[0].Status != fleetOutboxSent {
+		t.Fatalf("typed %q state %+v", p.typed, st)
+	}
+}
+
+// A client that got no answer posts the same id again, for as long as it
+// takes, across a server restart too: one delivery.
+func TestFleetQueueSameIDIsOneSend(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	path := filepath.Join(t.TempDir(), "state", "outbox.json")
+	rig.s.fleet.outbox.path = path
+	const body = `{"text":"hello","requestId":"req-hello"}`
+	for i := 0; i < 2; i++ {
+		if _, res := rig.post(t, body, nil); !res.OK || !res.Held {
+			t.Fatalf("%+v", res)
+		}
+	}
+	restart := func() {
+		rig.s.fleet.outbox = fleetOutbox{path: path}
+		rig.s.fleet.outbox.load()
+		rig.s.fleet.leftover = nil
+	}
+	restart()
+	rig.tickAfter(time.Second)
+	if len(p.typed) != 1 || p.typed[0] != "hello" {
+		t.Fatalf("typed %q", p.typed)
+	}
+	restart()
+	rig.now = rig.now.Add(3 * time.Hour)
+	if _, res := rig.post(t, body, nil); !res.OK {
+		t.Fatalf("%+v", res)
+	}
+	rig.tickAfter(time.Second)
+	if len(p.typed) != 1 {
+		t.Fatalf("typed %q", p.typed)
+	}
+}
+
+// A card that changed while its answer waited is not answered, and the text
+// comes back.
+func TestFleetQueueChangedCardIsDroppedWithItsText(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	sayCards(t, rig, dr1Card)
+	rig.post(t, queuedCard, nil)
+	sayCards(t, rig, strings.Replace(dr1Card, "Merge DR-1?", "Close DR-1?", 1))
+	rig.tickAfter(time.Second)
+	st := readQueueState(t, rig)
+	o := st.Outbox[0]
+	if len(p.typed) != 0 || o.Status != fleetOutboxDropped || o.Code != "card_changed" || o.Text != "hi" || len(st.Answered) != 0 {
+		t.Fatalf("typed %q state %+v", p.typed, st)
+	}
+}
+
+// The server stopped right after the keys went out.
+func TestFleetQueueRestartNeverTypesTwice(t *testing.T) {
+	for _, tc := range []struct{ name, box, want string }{
+		{"the box holds it", longSay, fleetOutboxSent},
+		{"the box is empty", "", fleetOutboxUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig, p := newPaneRig(t, []Session{fleetRow()})
+			rig.s.fleet.outbox.items = []*fleetOutboxItem{{ID: "req-typed", Text: longSay, Status: fleetOutboxQueued,
+				Direct: true, Typed: true, TypedSID: "sid", QueuedAt: rig.now}}
+			p.box = tc.box
+			for i := 0; i < 10; i++ {
+				rig.tickAfter(time.Minute)
+			}
+			st := readQueueState(t, rig)
+			if len(p.typed) != 0 || len(st.Outbox) != 1 || st.Outbox[0].Status != tc.want {
+				t.Fatalf("typed %q outbox %+v", p.typed, st.Outbox)
+			}
+		})
+	}
+}
+
+// Enter takes only after the server stopped looking: that is a delivery.
+func TestFleetQueueLateEnterIsSent(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	p.stuck = true
+	rig.post(t, sayBody(t, map[string]any{"text": longSay, "requestId": "req-late1"}), nil)
+	rig.tickAfter(time.Second)
+	if st := readQueueState(t, rig); st.Outbox[0].Status != fleetOutboxQueued || len(p.typed) != 1 {
+		t.Fatalf("typed %q outbox %+v", p.typed, st.Outbox)
+	}
+	p.box, p.stuck = "", false
+	rig.tickAfter(5 * time.Second)
+	if st := readQueueState(t, rig); st.Outbox[0].Status != fleetOutboxSent || len(p.typed) != 1 {
+		t.Fatalf("typed %q outbox %+v", p.typed, st.Outbox)
+	}
+}
+
+// The box still holds it later: the worker presses Enter by itself.
+func TestFleetQueueStuckTextIsSubmittedLater(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	p.stuck = true
+	rig.post(t, sayBody(t, map[string]any{"text": longSay, "requestId": "req-stuck"}), nil)
+	rig.tickAfter(time.Second)
+	p.stuck = false
+	rig.tickAfter(5 * time.Second)
+	if st := readQueueState(t, rig); st.Outbox[0].Status != fleetOutboxSent || len(p.typed) != 1 || p.box != "" {
+		t.Fatalf("typed %q outbox %+v", p.typed, st.Outbox)
+	}
+}
+
+func TestFleetQueueTmuxErrorIsRetried(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	typeText := rig.s.fleet.typeText
+	rig.s.fleet.typeText = func(string, string) error { return errors.New("tmux is gone") }
+	rig.post(t, `{"text":"hello","requestId":"req-tmux1"}`, nil)
+	rig.tickAfter(time.Second)
+	rig.s.fleet.typeText = typeText
+	rig.tickAfter(5 * time.Second)
+	if st := readQueueState(t, rig); st.Outbox[0].Status != fleetOutboxSent || len(p.typed) != 1 {
+		t.Fatalf("typed %q outbox %+v", p.typed, st.Outbox)
+	}
+}
+
+// One batch is one message; an answer whose card moved meanwhile stays out.
+func TestFleetQueueBatch(t *testing.T) {
+	rig, p := newPaneRig(t, []Session{fleetRow()})
+	one := dr1Card
+	two := one[:len(one)-1] + "," + strings.Replace(one, `"dr-1"`, `"dr-2"`, 1)[1:]
+	sayCards(t, rig, two)
+	state, _ := rig.s.loadFleetState()
+	hashes := fleetCardHashes(fleetDecisionCards(state))
+	body, _ := json.Marshal(map[string]any{"requestId": "req-batch", "answers": []map[string]string{
+		{"text": "first", "cardId": "dr-1", "cardHash": hashes["dr-1"], "optionKey": "yes"},
+		{"text": "second", "cardId": "dr-2", "cardHash": hashes["dr-2"], "optionKey": "yes"},
+		{"text": "third", "cardId": "dr-3", "cardHash": "x", "optionKey": "yes"},
+	}})
+	r := httptest.NewRequest("POST", "/fleet/say/batch", strings.NewReader(string(body)))
+	r.Header.Set("Authorization", "Bearer tok")
+	w := httptest.NewRecorder()
+	fleetMux(rig.s).ServeHTTP(w, r)
+	var res fleetSayBatchResult
+	if json.Unmarshal(w.Body.Bytes(), &res) != nil || !res.OK || len(res.Results) != 3 ||
+		!res.Results[0].Held || !res.Results[1].Held || res.Results[2].Code != "card_gone" {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	sayCards(t, rig, one)
+	rig.tickAfter(time.Second)
+	st := readQueueState(t, rig)
+	if len(p.typed) != 1 || p.typed[0] != "first" || st.Answered["dr-1"].latest().Status != fleetAttemptSent {
+		t.Fatalf("typed %q state %+v", p.typed, st)
+	}
+	var dropped []fleetOutboxView
+	for _, o := range st.Outbox {
+		if o.Status == fleetOutboxDropped {
+			dropped = append(dropped, o)
+		}
+	}
+	if len(dropped) != 1 || dropped[0].Text != "second" || dropped[0].Code != "card_gone" {
+		t.Fatalf("outbox %+v", st.Outbox)
+	}
+}
+
+// A message to another session queues too, is not held up by FLEET's own
+// queue, and comes back when that session has ended.
+func TestFleetQueueSession(t *testing.T) {
+	desk := Session{PID: 9, Name: "CHAT", SessionID: "chat-session-1", Status: "idle", Tmux: "chat:0.0"}
+	rows := []Session{fleetRow(), desk}
+	rig, p := newPaneRig(t, nil)
+	rig.s.collect = func() ([]Session, error) { return rows, nil }
+	var targets []string
+	typeText := rig.s.fleet.typeText
+	rig.s.fleet.typeText = func(target, text string) error { targets = append(targets, target); return typeText(target, text) }
+	capture := rig.s.fleet.capture
+	rig.s.fleet.capture = func(target string) (string, error) {
+		if strings.HasPrefix(target, "=fleet") {
+			return boxCapture("Andy is typing"), nil
+		}
+		return capture(target)
+	}
+	say := func(text, id string) fleetSayResult {
+		t.Helper()
+		b, _ := json.Marshal(map[string]string{"target": "chat", "text": text, "sid": "chat-session-1", "requestId": id})
+		r := httptest.NewRequest("POST", "/fleet/session/say", strings.NewReader(string(b)))
+		r.Header.Set("Authorization", "Bearer tok")
+		w := httptest.NewRecorder()
+		fleetMux(rig.s).ServeHTTP(w, r)
+		var res fleetSayResult
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &res) != nil {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+		return res
+	}
+	rig.post(t, `{"text":"for FLEET","requestId":"req-fleet1"}`, nil)
+	if res := say("for chat", "req-chat-1"); !res.Held {
+		t.Fatalf("%+v", res)
+	}
+	rig.tickAfter(time.Second)
+	if len(targets) != 1 || !strings.HasPrefix(targets[0], "=chat") || p.typed[0] != "for chat" {
+		t.Fatalf("targets %q typed %q", targets, p.typed)
+	}
+
+	say("too late", "req-chat-2")
+	rows = []Session{fleetRow()}
+	rig.tickAfter(time.Second)
+	find := func() fleetOutboxView {
+		for _, o := range readQueueState(t, rig).Outbox {
+			if o.ID == "req-chat-2" {
+				return o
+			}
+		}
+		t.Fatal("item missing")
+		return fleetOutboxView{}
+	}
+	if o := find(); o.Status != fleetOutboxQueued {
+		t.Fatalf("one missed listing dropped it: %+v", o)
+	}
+	rig.tickAfter(fleetOutboxGoneFor + time.Second)
+	if o := find(); o.Status != fleetOutboxDropped || o.Text != "too late" || o.Target != "chat" || o.SID != "chat-session-1" {
+		t.Fatalf("%+v", o)
+	}
+}
+
+func TestFleetQueueRevokeKeepsTheTUIsItems(t *testing.T) {
+	var o fleetOutbox
+	now := time.Now()
+	o.add(&fleetOutboxItem{ID: "from-page", Text: "a", Cookie: true}, now)
+	o.add(&fleetOutboxItem{ID: "from-tui1", Text: "b"}, now)
+	o.dropQueued("revoked", now)
+	v := o.view(now)
+	if v[0].Status != fleetOutboxDropped || v[0].Text != "" || v[1].Status != fleetOutboxQueued {
+		t.Fatalf("%+v", v)
+	}
+}

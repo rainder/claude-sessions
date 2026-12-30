@@ -44,39 +44,78 @@ type fleetSayBatchResult struct {
 // decodeFleetSayBatch reads one strict {"answers": [...]} object and cleans
 // each answer's text as a card answer (one line). The error text is the 400
 // body; code is "reserved_tag" when that is why.
-func decodeFleetSayBatch(w http.ResponseWriter, r *http.Request) (answers []fleetSayBatchAnswer, code, msg string) {
+func decodeFleetSayBatch(w http.ResponseWriter, r *http.Request) (answers []fleetSayBatchAnswer, requestID, code, msg string) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10))
 	dec.DisallowUnknownFields()
 	var body *struct {
-		Answers []fleetSayBatchAnswer `json:"answers"`
+		Answers   []fleetSayBatchAnswer `json:"answers"`
+		RequestID *string               `json:"requestId"`
 	}
 	if err := dec.Decode(&body); err != nil || body == nil {
-		return nil, "", "bad json"
+		return nil, "", "", "bad json"
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, "", "bad json"
+		return nil, "", "", "bad json"
 	}
 	if len(body.Answers) == 0 || len(body.Answers) > fleetSayBatchMax {
-		return nil, "", "bad answers"
+		return nil, "", "", "bad answers"
+	}
+	if body.RequestID != nil {
+		if requestID = *body.RequestID; !fleetRequestIDRe.MatchString(requestID) {
+			return nil, "", "", "bad requestId"
+		}
 	}
 	seen := map[string]bool{}
 	for i, a := range body.Answers {
 		switch {
 		case a.CardID == "" || len(a.CardID) > 200 || seen[a.CardID]:
-			return nil, "", "bad cardId"
+			return nil, "", "", "bad cardId"
 		case a.OptionKey == "" || len(a.OptionKey) > 100:
-			return nil, "", "bad optionKey"
+			return nil, "", "", "bad optionKey"
 		case a.CardHash == "" || len(a.CardHash) > 64:
-			return nil, "", "bad cardHash"
+			return nil, "", "", "bad cardHash"
 		}
 		seen[a.CardID] = true
 		text, c, m := fleetCleanSayText(a.Text)
 		if m != "" {
-			return nil, c, m
+			return nil, "", c, m
 		}
 		body.Answers[i].Text = text
 	}
-	return body.Answers, "", ""
+	return body.Answers, requestID, "", ""
+}
+
+// fleetQueueBatch queues a batch as one outbox item, typed as one message.
+func (s *server) fleetQueueBatch(w http.ResponseWriter, id string, cookie bool, answers []fleetSayBatchAnswer) {
+	qs := make([]fleetQueuedAnswer, len(answers))
+	for i, a := range answers {
+		qs[i] = fleetQueuedAnswer{Text: a.Text, CardID: a.CardID, CardHash: a.CardHash, OptionKey: a.OptionKey}
+	}
+	text := fleetAnswersText(qs)
+	refusal := fleetSayResult{}
+	if fleetHasEventTag(text) {
+		refusal = fleetSayResult{Code: "reserved_tag", Error: fleetReservedTagMsg}
+	} else if len(text) > fleetSayBatchMaxLen {
+		refusal = fleetSayResult{Code: "too_long", Error: "The answers are too long for one message."}
+	}
+	out := fleetSayBatchResult{Results: make([]fleetSayResult, len(answers))}
+	if refusal.Code != "" {
+		out.fleetSayResult = refusal
+		for i := range out.Results {
+			out.Results[i] = refusal
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	out.Results = s.fleetQueueAnswers(id, cookie, qs)
+	out.fleetSayResult = fleetSayResult{Code: "no_cards", Error: "No card in the batch is still open."}
+	for _, r := range out.Results {
+		if r.OK {
+			out.fleetSayResult = r
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *server) fleetSayBatch(w http.ResponseWriter, r *http.Request) {
@@ -89,13 +128,18 @@ func (s *server) fleetSayBatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, fleetSayResult{Error: "origin mismatch", Code: "origin"})
 		return
 	}
-	answers, code, msg := decodeFleetSayBatch(w, r)
+	answers, requestID, code, msg := decodeFleetSayBatch(w, r)
 	if code == "reserved_tag" {
 		writeJSON(w, http.StatusBadRequest, fleetSayResult{Code: code, Error: msg})
 		return
 	}
 	if msg != "" {
 		http.Error(w, msg, http.StatusBadRequest)
+		return
+	}
+
+	if requestID != "" {
+		s.fleetQueueBatch(w, requestID, kind == fleetAuthCookie, answers)
 		return
 	}
 
@@ -142,7 +186,7 @@ func (s *server) fleetSayBatch(w http.ResponseWriter, r *http.Request) {
 		case a.CardHash != card.Hash:
 			out.Results[i] = fleetSayResult{Code: "card_changed", Error: "The card changed."}
 		default:
-			if prev, has := f.answered.get(a.CardID); fleetAnswerRefused(prev, has, card.Hash, false) {
+			if prev, has := f.answered.get(a.CardID); fleetAnswerRefused(prev, has, card.Hash, false) || f.outbox.hasCard(a.CardID) {
 				out.Results[i] = fleetSayResult{Code: "already_answered", Error: "Already answered."}
 				continue
 			}

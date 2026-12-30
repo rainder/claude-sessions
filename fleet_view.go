@@ -16,7 +16,7 @@ const (
 	fleetSecInbox   fleetSection = iota // not from a ticket (fleetCardOrigin), either kind
 	fleetSecApprove                     // explicit-yes
 	fleetSecDecide                      // needs-you
-	fleetSecSent                        // latest attempt sent
+	fleetSecSent                        // latest attempt sent, or queued on the server
 )
 
 // fleetItem is one decision card with its section and answer entry.
@@ -47,7 +47,7 @@ func fleetItems(v fleetStateView) []fleetItem {
 		if c.ID != "" {
 			if a, ok := v.Answered[c.ID]; ok {
 				it.Answer = &a
-				if a.latest().Status == fleetAttemptSent {
+				if s := a.latest().Status; s == fleetAttemptSent || s == fleetAttemptQueued {
 					it.Section = fleetSecSent
 				}
 			}

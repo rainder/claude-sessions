@@ -597,7 +597,7 @@ func TestFleetOutboxFull(t *testing.T) {
 	p.box = "busy"
 	for i := 0; i < fleetOutboxMax; i++ {
 		rig.now = rig.now.Add(2 * time.Second)
-		if _, res := rig.post(t, sayBody(t, map[string]any{"text": "message " + string(rune('a'+i))}), nil); !res.Held {
+		if _, res := rig.post(t, sayBody(t, map[string]any{"text": fmt.Sprintf("message %d", i)}), nil); !res.Held {
 			t.Fatalf("%d: %+v", i, res)
 		}
 	}
@@ -611,44 +611,16 @@ func TestFleetOutboxFull(t *testing.T) {
 	}
 }
 
-func TestFleetOutboxExpires(t *testing.T) {
+// A queued message waits for as long as it takes.
+func TestFleetOutboxNeverExpires(t *testing.T) {
 	rig, p := newPaneRig(t, []Session{fleetRow()})
 	p.box = "busy"
 	rig.post(t, `{"text":"old"}`, nil)
-	rig.now = rig.now.Add(61 * time.Minute)
+	rig.now = rig.now.Add(72 * time.Hour)
 	p.box = ""
 	rig.s.fleetOutboxTick()
-	if len(p.typed) != 0 {
-		t.Fatalf("an expired item must not be typed: %q", p.typed)
-	}
-	ob, _ := rigOutbox(t, rig)
-	if len(ob) != 1 || ob[0]["status"] != "dropped" || ob[0]["code"] != "expired" || ob[0]["doneAt"] != "2026-10-13T11:01:00Z" {
-		t.Fatalf("outbox %v", ob)
-	}
-}
-
-// An item the worker is typing is never expired under it: a view taken
-// mid-send, past the TTL, leaves it in flight, and it ends sent.
-func TestFleetOutboxInFlightNeverExpires(t *testing.T) {
-	rig, p := newPaneRig(t, []Session{fleetRow()})
-	p.box = "busy"
-	rig.post(t, `{"text":"just in time"}`, nil)
-	rig.now = rig.now.Add(59*time.Minute + 59*time.Second)
-	p.box = ""
-	typeText := rig.s.fleet.typeText
-	var mid []fleetOutboxView
-	rig.s.fleet.typeText = func(target, text string) error {
-		rig.now = rig.now.Add(2 * time.Second)
-		mid = rig.s.fleet.outbox.view(rig.now)
-		return typeText(target, text)
-	}
-	rig.s.fleetOutboxTick()
-	if len(mid) != 1 || mid[0].Status != "queued" {
-		t.Fatalf("mid-send view %+v", mid)
-	}
-	ob, _ := rigOutbox(t, rig)
-	if len(ob) != 1 || ob[0]["status"] != "sent" || len(p.typed) != 1 {
-		t.Fatalf("outbox %v typed %q", ob, p.typed)
+	if ob, _ := rigOutbox(t, rig); len(p.typed) != 1 || p.typed[0] != "old" || ob[0]["status"] != "sent" {
+		t.Fatalf("typed %q outbox %v", p.typed, ob)
 	}
 }
 
@@ -661,6 +633,14 @@ func TestFleetOutboxNotSubmittedIsUnconfirmed(t *testing.T) {
 	rig.s.fleetOutboxTick()
 	if p.enters != 0 || len(p.typed) != 1 {
 		t.Fatalf("typed %q enters %d", p.typed, p.enters)
+	}
+	// The text may still be drawn: it stays queued for a while, never typed again.
+	if ob, _ := rigOutbox(t, rig); ob[0]["status"] != "queued" {
+		t.Fatalf("outbox %v", ob)
+	}
+	for i := 0; i < 10; i++ {
+		rig.now = rig.now.Add(30 * time.Second)
+		rig.s.fleetOutboxTick()
 	}
 	ob, _ := rigOutbox(t, rig)
 	if ob[0]["status"] != "unconfirmed" || ob[0]["code"] != "not_submitted" {
@@ -771,8 +751,8 @@ func TestFleetOutboxRevokeOutlastsInFlightAttempt(t *testing.T) {
 	if id, _, ok := o.head(now); !ok || id != a {
 		t.Fatalf("head = %q %v, want %q", id, ok, a)
 	}
-	o.dropQueued("revoked", now) // a is in flight, b is not
-	o.retry(a, "input_busy")     // the attempt in flight did not deliver
+	o.dropQueued("revoked", now)  // a is in flight, b is not
+	o.retry(a, "input_busy", now) // the attempt in flight did not deliver
 	if _, _, ok := o.head(now); ok {
 		t.Fatal("an item survived the revoke")
 	}

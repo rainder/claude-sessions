@@ -62,8 +62,8 @@ type fleetDeps struct {
 	// recovered: tmux session name → the last text runFleetLeftovers submitted
 	// there (fleetRecoveredTTL). Guarded by sayMu.
 	recovered map[string]fleetLeftover
-	// outbox holds plain page messages to FLEET until its box is clear
-	// (fleet_outbox.go). Lock order: sayMu, then outbox.mu.
+	// outbox holds what Andy sent until it is typed (fleet_outbox.go). Lock
+	// order: sayMu, then outbox.mu.
 	outbox fleetOutbox
 
 	// Login (fleet_login.go). secretMu guards all three: revoke rotates the
@@ -496,14 +496,27 @@ func (s *server) fleetState(w http.ResponseWriter, r *http.Request) {
 	if stateErr != "" {
 		cards = nil
 	}
+	// The outbox before the answers: an item leaves it only once its answer is
+	// recorded, so this order never shows an answered card as open.
+	outbox := s.fleet.outbox.view(now)
+	queued := map[string]fleetAnswer{}
+	s.fleet.outbox.mergeQueued(queued)
 	answered := s.fleet.answered.view(cards, now)
-	out["answered"] = answered
 	// Clarify chats go with their card: gone, no longer a decision, or
 	// answered with sent. A running fork for one is killed.
 	s.fleet.clarify.prune(cards, answered, now)
 	out["clarify"] = s.fleet.clarify.summary()
-	// Plain page messages the server holds for FLEET, without their text.
-	out["outbox"] = s.fleet.outbox.view(now)
+	// What still waits to be typed, and what became of the rest. A queued card
+	// answer shows on its card too, after the recorded ones.
+	out["outbox"] = outbox
+	for id, q := range queued {
+		q.Attempts = append(answered[id].Attempts, q.Attempts...)
+		if n := len(q.Attempts); n > fleetAnsweredMaxAttempts {
+			q.Attempts = q.Attempts[n-fleetAnsweredMaxAttempts:]
+		}
+		answered[id] = q
+	}
+	out["answered"] = answered
 	// The Claude auto switch: on or off, its threshold, and the last
 	// successful switch (names and percents only).
 	out["autoSwitch"] = s.autoSwitchView()

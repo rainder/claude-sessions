@@ -2670,6 +2670,8 @@ func cmdServer(args []string) int {
 	// Card answers survive a restart, so an answered card does not come
 	// back to Decide; tests keep the store in memory.
 	s.fleet.answered.path = fleetAnsweredPathDefault()
+	s.fleet.outbox.path = fleetOutboxPathDefault()
+	s.fleet.outbox.load()
 	// Clarify chats survive a restart too; tests keep them in memory.
 	s.fleet.clarify.path = fleetClarifyPathDefault()
 	// Page uploads older than a week go now, and again on each upload.
@@ -2712,8 +2714,8 @@ func cmdServer(args []string) int {
 	// Idle events for FLEET: off until idle-events.json enables them; while
 	// off, each poll is one stat of that file.
 	go s.runIdleEvents()
-	// Plain page messages held for FLEET until its input box is clear
-	// (fleet_outbox.go); a tick is a no-op while nothing is held.
+	// Sends that wait to be typed (fleet_outbox.go), those from before a
+	// restart too; a tick is a no-op while nothing waits.
 	go s.runFleetOutbox()
 	// Texts the server typed but could not submit: pressed again on their own.
 	go s.runFleetLeftovers()
