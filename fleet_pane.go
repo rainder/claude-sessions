@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -53,11 +54,17 @@ func capturePane(target string) (string, error) {
 // "❯ 1. Yes" cursor between two rules reads as non-empty text, so it is
 // refused as a busy box, and the landed check after typing still requires
 // our own text.
+//
+// A text taller than the box scrolls it: the top rule then reads
+// "─── ↑ 14 more ───" and the ❯ line is hidden (scrolledBoxText).
 func paneInputText(capture string) (text string, found bool) {
 	lines := strings.Split(strings.TrimRight(capture, "\n"), "\n")
 	plain := make([]string, len(lines))
 	for i, l := range lines {
 		plain[i] = visibleText(l)
+	}
+	if text, ok := scrolledBoxText(plain); ok {
+		return text, true
 	}
 	p := -1
 	for i := len(plain) - 1; i >= 0; i-- {
@@ -98,6 +105,56 @@ func paneInputText(capture string) (text string, found bool) {
 		}
 	}
 	return strings.Join(parts, " "), true
+}
+
+// scrolledTopRe is the top rule of a Claude Code input box that scrolled.
+var scrolledTopRe = regexp.MustCompile(`^─+ ↑ \d+ more ─+$`)
+
+// scrolledBoxText is the visible text of a scrolled input box: the lines from
+// the last scrolled top rule down to the next rule. ok is false when there is
+// no such box, or when a prompt line stands below it: then the scrolled rule
+// is old output and that prompt is the live box.
+func scrolledBoxText(plain []string) (text string, ok bool) {
+	top := -1
+	for i := len(plain) - 1; i >= 0; i-- {
+		if scrolledTopRe.MatchString(strings.TrimSpace(plain[i])) {
+			top = i
+			break
+		}
+	}
+	if top < 0 {
+		return "", false
+	}
+	var parts []string
+	for i := top + 1; i < len(plain); i++ {
+		// Typed lines are indented, so a drawn line in the text is no border.
+		if strings.HasPrefix(plain[i], "─") && isRuleLine(plain[i]) {
+			for _, l := range plain[i+1:] {
+				if strings.HasPrefix(strings.TrimLeft(l, " "), "❯") {
+					return "", false
+				}
+			}
+			return strings.Join(parts, " "), len(parts) > 0
+		}
+		if l := strings.TrimSpace(strings.ReplaceAll(plain[i], "\u00a0", " ")); l != "" {
+			parts = append(parts, l)
+		}
+	}
+	return "", false
+}
+
+// fleetBoxScrolled reports whether row's input box shows only a part of its
+// text. Grok's box is read as not scrolled: the stricter answer.
+func fleetBoxScrolled(row Session, capture string) bool {
+	if row.IsGrok() {
+		return false
+	}
+	lines := strings.Split(strings.TrimRight(capture, "\n"), "\n")
+	for i, l := range lines {
+		lines[i] = visibleText(l)
+	}
+	_, ok := scrolledBoxText(lines)
+	return ok
 }
 
 // grokBoxMaxLines bounds how far grokPaneInputText walks up from the bottom

@@ -21,14 +21,16 @@ const (
 	fleetSayGap       = 200 * time.Millisecond
 	fleetSayDoubleTap = 10 * time.Second
 	// fleetLandPolls × fleetLandEvery is how long a typed text has to show
-	// in the box before Enter: 3 s, for a slow-to-redraw FLEET.
+	// in the box before Enter: 6 s, for a FLEET on a loaded machine. With the
+	// Enter polls below it must stay under the clients' 15 s say timeout,
+	// also when an older leftover is recovered first (two Enter checks).
 	fleetLandPolls = 30
-	fleetLandEvery = 100 * time.Millisecond
+	fleetLandEvery = 200 * time.Millisecond
 	// After Enter the box is read fleetEnterPolls times, fleetEnterEvery
 	// apart. The exact text that landed still there on two reads in a row
 	// gets one more Enter, at most fleetEnterRetries times (never for grok).
-	fleetEnterPolls   = 10
-	fleetEnterEvery   = 150 * time.Millisecond
+	fleetEnterPolls   = 14
+	fleetEnterEvery   = 250 * time.Millisecond
 	fleetEnterRetries = 2
 	// fleetLeftoverTTL: how long a text this server typed but could not
 	// submit may still be submitted by a later send (fleetRecoverLeftover).
@@ -40,7 +42,19 @@ const (
 	// fleetLeftoverTries: recovery Enters per leftover, across every send.
 	// After that the text is never submitted by the server again; it stays
 	// remembered until the box is empty or the TTL passes.
-	fleetLeftoverTries = 2
+	fleetLeftoverTries = 6
+	// fleetLeftoverTailRunes: a scrolled box shows only the end of a text. An
+	// end at least this long is taken for ours.
+	fleetLeftoverTailRunes = 200
+	// fleetLeftoverEvery is the tick of the loop that submits leftovers on its
+	// own (runFleetLeftovers); each failed Enter doubles the wait to the next.
+	fleetLeftoverEvery = 3 * time.Second
+	// fleetLeftoverUnseen: how long the loop keeps a text that never showed in
+	// the box while that box reads empty: it may still be drawn.
+	fleetLeftoverUnseen = 2 * time.Minute
+	// fleetRecoveredTTL: a resend of a text the loop submitted this recently is
+	// answered as delivered, not typed again: its sender saw not_submitted.
+	fleetRecoveredTTL = 2 * time.Minute
 )
 
 type fleetSayResult struct {
@@ -61,7 +75,12 @@ type fleetLeftover struct {
 	text  string
 	box   string // what the box showed when the send failed, "" = nothing of our text
 	at    time.Time
-	tries int // recovery Enters pressed on it so far (fleetLeftoverTries)
+	tries int       // recovery Enters pressed on it so far (fleetLeftoverTries)
+	last  time.Time // the last recovery Enter
+	sid   string    // the session it was typed into; "" = not known
+	// noLoop keeps runFleetLeftovers off it: its sender has its own loop, with
+	// its own checks (batch_worker.go submitStuck).
+	noLoop bool
 }
 
 // sanitizeFleetText makes page text safe to type as one prompt: a literal
@@ -247,13 +266,32 @@ var fleetPastedRe = regexp.MustCompile(`\[Pasted text #\d+[^\]]*\]`)
 // show exactly what it showed when the send failed, a contiguous piece of our
 // text that is the whole of it or at least that long. A "[Pasted text"
 // placeholder never matches: anyone's paste looks like that.
-func (lo fleetLeftover) matches(box string) bool {
+func (lo fleetLeftover) matches(box string, scrolled bool) bool {
 	b, t := stripSpace(box), stripSpace(lo.text)
 	if b == "" || !strings.Contains(t, b) {
 		return false
 	}
+	if fleetSurelyOurs(b, t, scrolled) {
+		return true
+	}
 	long, same := utf8.RuneCountInString(b) >= fleetLeftoverMinRunes, b == stripSpace(lo.box)
 	return b == t && (long || same) || long && same
+}
+
+// fleetSurelyOurs reports whether a box (b) holds the typed text t beyond
+// doubt, both without whitespace: the whole of a long enough text, or, in a
+// scrolled box only, a long end of it. In a box that shows everything, an end
+// alone is a text whose start a person deleted.
+func fleetSurelyOurs(b, t string, scrolled bool) bool {
+	n := utf8.RuneCountInString(b)
+	return b == t && n >= fleetLeftoverMinRunes || scrolled && n >= fleetLeftoverTailRunes && strings.HasSuffix(t, b)
+}
+
+// fleetStillDrawing reports whether a box went from was to now by showing more
+// of the start of the typed text t.
+func fleetStillDrawing(was, now, t string) bool {
+	return len(now) > len(was) && strings.HasPrefix(now, was) && strings.HasPrefix(t, now) &&
+		utf8.RuneCountInString(now) >= fleetLeftoverMinRunes
 }
 
 func stripSpace(s string) string {
@@ -492,6 +530,8 @@ type fleetSayWho struct {
 	// leftoverOnly submits the text when it is this server's leftover in the
 	// box, and never types it: no_leftover when it is not there any more.
 	leftoverOnly bool
+	// ownLoop: the sender submits its own leftovers (fleetLeftover.noLoop).
+	ownLoop bool
 }
 
 var fleetSayFLEET = fleetSayWho{subject: "FLEET", pane: "the FLEET pane", paneLog: true}
@@ -567,6 +607,12 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	if who.leftoverOnly && f.leftover[key].text != text {
 		return refuse("no_leftover", "")
 	}
+	if done, ok := f.recovered[key]; ok && !who.leftoverOnly && done.text == text && done.sid == row.SessionID {
+		delete(f.recovered, key)
+		if s.fleetNow().Sub(done.at) < fleetRecoveredTTL {
+			return fleetSayResult{OK: true, Queued: row.Status == "busy"}
+		}
+	}
 	sc := s.fleetPaneSeams()
 	screen, err := sc.capture(pane)
 	if err != nil {
@@ -574,11 +620,17 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	}
 	typed, found := paneInputTextFor(row, screen)
 	if found && typed != "" {
-		if old, ok := s.fleetRecoverLeftover(row, pane, key, typed, sc); ok {
+		if old, ok := s.fleetRecoverLeftover(row, pane, key, typed, screen, sc); ok {
 			// The leftover was this very text (a resend after not_submitted):
 			// submitting it was this send's delivery. Typing it again would
 			// deliver it twice.
 			if old == text {
+				if who.leftoverOnly && !who.ownLoop && utf8.RuneCountInString(text) >= fleetLeftoverMinRunes {
+					if f.recovered == nil {
+						f.recovered = map[string]fleetLeftover{}
+					}
+					f.recovered[key] = fleetLeftover{text: text, at: s.fleetNow(), sid: row.SessionID}
+				}
 				return fleetSayResult{OK: true, Queued: row.Status == "busy"}
 			}
 			// Our old text left the box. Read it again for this send.
@@ -594,6 +646,9 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	} else if typed != "" {
 		s.logFleetSendRefusal(who, "input_busy", row.Tmux, screen, text)
 		return refuse("input_busy", "input box not empty")
+	}
+	if lo := f.leftover[key]; who.leftoverOnly && lo.box == "" && s.fleetNow().Sub(lo.at) < fleetLeftoverUnseen {
+		return refuse("no_leftover", "") // never seen in the box: maybe not drawn yet
 	}
 	delete(f.leftover, key) // an empty box holds no leftover
 	if who.leftoverOnly {
@@ -618,7 +673,7 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 		if !fleetTextLandedFor(row, box, text) {
 			box = ""
 		}
-		f.leftover[key] = fleetLeftover{text: text, box: box, at: s.fleetNow()}
+		f.leftover[key] = fleetLeftover{text: text, box: box, at: s.fleetNow(), sid: row.SessionID, noLoop: who.ownLoop}
 		s.logFleetSendRefusal(who, "not_submitted", row.Tmux, screen, text)
 		return refuse("not_submitted", "Text was typed but not sent. "+who.subject+" changed state. Check the terminal.")
 	}
@@ -652,7 +707,7 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 	if err := sc.pressEnter(pane); err != nil {
 		return notSubmitted(lastScreen)
 	}
-	stuck, lastScreen, err := s.fleetVerifyEnter(row, pane, landedBox, true, sc)
+	stuck, lastScreen, err := s.fleetVerifyEnter(row, pane, landedBox, text, true, sc)
 	if err != nil || stuck {
 		return notSubmitted(lastScreen)
 	}
@@ -664,14 +719,15 @@ func (s *server) fleetTypeInto(row Session, text string, who fleetSayWho) fleetS
 // started; an empty box, which includes Claude Code's dim "Press up to edit
 // queued messages" placeholder) → delivered. Any box that is not exactly
 // landed, whitespace ignored (shorter, longer, foreign: someone typing, or
-// an autocomplete) → delivered too: the server presses Enter only on the
+// an autocomplete) → delivered too, unless it is surely all of sent, drawn
+// late (fleetSurelyOurs): the server presses Enter only on the
 // very text it saw before its own Enter, never on anything else. Exactly
 // landed on two reads in a row → Enter again, at most fleetEnterRetries
 // times, when retry is set and the row is not grok: a first Enter can make
 // a grok row busy, and a bare Enter in a busy grok composer can force-send
 // a queued message, so grok is only read. stuck is true when landed is
 // still in the box at the end; screen is the last screen read.
-func (s *server) fleetVerifyEnter(row Session, pane, landed string, retry bool, sc fleetPaneSeams) (stuck bool, screen string, err error) {
+func (s *server) fleetVerifyEnter(row Session, pane, landed, sent string, retry bool, sc fleetPaneSeams) (stuck bool, screen string, err error) {
 	retry = retry && !row.IsGrok()
 	want := stripSpace(landed)
 	ours, retries, lastOurs := 0, 0, false
@@ -684,6 +740,11 @@ func (s *server) fleetVerifyEnter(row Session, pane, landed string, retry bool, 
 		}
 		screen = got
 		box, found := paneInputTextFor(row, got)
+		if now, all := stripSpace(box), stripSpace(sent); found && want != "" && now != want &&
+			(fleetSurelyOurs(now, all, fleetBoxScrolled(row, got)) || fleetStillDrawing(want, now, all)) {
+			// landed was read while the text was still being drawn.
+			want, ours = now, 0
+		}
 		if !found || want == "" || stripSpace(box) != want {
 			return false, screen, nil
 		}
@@ -712,7 +773,7 @@ func (s *server) fleetVerifyEnter(row Session, pane, landed string, retry bool, 
 // left the box (memory dropped, one say-log line); text is the leftover's text,
 // so the caller can tell a resend of the same text from a new one. Caller holds
 // sayMu.
-func (s *server) fleetRecoverLeftover(row Session, pane, key, box string, sc fleetPaneSeams) (text string, ok bool) {
+func (s *server) fleetRecoverLeftover(row Session, pane, key, box, screen string, sc fleetPaneSeams) (text string, ok bool) {
 	f := &s.fleet
 	lo, ok := f.leftover[key]
 	if !ok {
@@ -722,18 +783,22 @@ func (s *server) fleetRecoverLeftover(row Session, pane, key, box string, sc fle
 		delete(f.leftover, key)
 		return "", false
 	}
-	if lo.tries >= fleetLeftoverTries || !lo.matches(box) {
+	if lo.sid != "" && lo.sid != row.SessionID {
+		return "", false // the tmux name holds another session now
+	}
+	if lo.tries >= fleetLeftoverTries || !lo.matches(box, fleetBoxScrolled(row, screen)) {
 		return "", false
 	}
 	if mode, err := sc.inMode(pane); err != nil || mode {
 		return "", false
 	}
 	lo.tries++
+	lo.last = s.fleetNow()
 	f.leftover[key] = lo
 	if err := sc.pressEnter(pane); err != nil {
 		return "", false
 	}
-	if stuck, _, err := s.fleetVerifyEnter(row, pane, box, false, sc); err != nil || stuck {
+	if stuck, _, err := s.fleetVerifyEnter(row, pane, box, lo.text, false, sc); err != nil || stuck {
 		return "", false
 	}
 	delete(f.leftover, key)
@@ -742,6 +807,47 @@ func (s *server) fleetRecoverLeftover(row Session, pane, key, box string, sc fle
 			s.fleetNow().UTC().Format(time.RFC3339), row.Tmux, utf8.RuneCountInString(lo.text)))
 	}
 	return lo.text, true
+}
+
+// fleetLeftoverTick submits every leftover that is due, without waiting for a
+// next send: one Enter each, through fleetTypeInto's own checks, and nothing
+// is ever typed (leftoverOnly). One whose box no longer shows the text is
+// forgotten only when that box is empty or the TTL passes.
+func (s *server) fleetLeftoverTick() {
+	f := &s.fleet
+	due := map[string]string{}
+	f.sayMu.Lock()
+	now := s.fleetNow()
+	for key, lo := range f.leftover {
+		switch {
+		case now.Sub(lo.at) > fleetLeftoverTTL:
+			delete(f.leftover, key)
+		case !lo.noLoop && lo.tries < fleetLeftoverTries && (lo.last.IsZero() || now.Sub(lo.last) >= fleetLeftoverEvery<<lo.tries):
+			due[key] = lo.text
+		}
+	}
+	f.sayMu.Unlock()
+	who := fleetSayIdle
+	who.leftoverOnly = true
+	for key, text := range due {
+		s.idleDeliverAs(key, text, who)
+	}
+}
+
+// runFleetLeftovers ticks forever; started by cmdServer. A tick with no
+// leftover is one lock. A panic in one tick is logged and the loop goes on.
+func (s *server) runFleetLeftovers() {
+	for {
+		time.Sleep(fleetLeftoverEvery)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(os.Stderr, "fleet leftovers: tick failed: %v\n", r)
+				}
+			}()
+			s.fleetLeftoverTick()
+		}()
+	}
 }
 
 func (s *server) fleetSayLogPath() string {

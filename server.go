@@ -2715,6 +2715,8 @@ func cmdServer(args []string) int {
 	// Plain page messages held for FLEET until its input box is clear
 	// (fleet_outbox.go); a tick is a no-op while nothing is held.
 	go s.runFleetOutbox()
+	// Texts the server typed but could not submit: pressed again on their own.
+	go s.runFleetLeftovers()
 	// ClickUp ticket events for FLEET: off until clickup-events.json enables
 	// them; same one-stat cost while off.
 	go s.runClickupEvents()

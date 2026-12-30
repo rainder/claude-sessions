@@ -205,7 +205,9 @@ func (s *server) batchTick() {
 			return
 		}
 		// Outside the lock: this can take seconds.
-		code, _ := s.idleDeliver(target, m.Text)
+		who := fleetSayIdle
+		who.ownLoop = true // submitStuck checks the batch first
+		code, _ := s.idleDeliverAs(target, m.Text, who)
 		if code != "sent" && code != "not_submitted" {
 			d.logOnce("refused:"+code, "refused code=%s batch=%s", code, orDash(m.BatchID))
 			continue
@@ -262,7 +264,7 @@ func (s *server) submitStuck(sessions []Session) {
 			}
 		}
 		who := fleetSayIdle
-		who.leftoverOnly = true
+		who.leftoverOnly, who.ownLoop = true, true
 		code, _ := s.idleDeliverAs(target, lo.text, who)
 		if code == "sent" || code == "no_leftover" || s.fleetNow().Sub(lo.at) > fleetLeftoverTTL {
 			delete(d.stuck, target)

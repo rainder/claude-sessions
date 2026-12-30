@@ -59,6 +59,9 @@ type fleetDeps struct {
 	// leftover: tmux session name → a text this server typed there but
 	// could not submit (fleetRecoverLeftover). Guarded by sayMu.
 	leftover map[string]fleetLeftover
+	// recovered: tmux session name → the last text runFleetLeftovers submitted
+	// there (fleetRecoveredTTL). Guarded by sayMu.
+	recovered map[string]fleetLeftover
 	// outbox holds plain page messages to FLEET until its box is clear
 	// (fleet_outbox.go). Lock order: sayMu, then outbox.mu.
 	outbox fleetOutbox
