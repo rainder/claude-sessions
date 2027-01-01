@@ -784,6 +784,9 @@ type server struct {
 	// Its state is guarded by idle.mu.
 	question questionDeps
 
+	// eventBatch is the sender the four event loops above share (event_batch.go).
+	eventBatch eventBatchDeps
+
 	// auto is the Claude auto-switch loop's seams and state (auto_switch.go).
 	auto autoSwitchDeps
 
@@ -2800,6 +2803,8 @@ func cmdServer(args []string) int {
 	// them. A finished turn that asks for a decision is reported after one
 	// minute, including when a background shell would make the idle loop wait.
 	go s.runQuestionEvents()
+	// Types what the four event loops queued: one message per window.
+	go s.runEventBatch()
 	// Claude account auto switch: off until auto-switch.json enables it; same
 	// one-stat cost while off. It reads the numbers /fleet/accounts shows and
 	// switches through the page chip's own path.

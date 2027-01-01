@@ -606,10 +606,10 @@ func (s *server) fleetSwitchNotify(provider, text string) string {
 	return code
 }
 
-// fleetEventTarget is where every server event line goes (idle events,
-// account switches, ClickUp tickets): idle-events.json's target, enabled or
-// not, read fresh — not the idle loop's copy, since that loop holds its lock
-// across a whole delivery. "" means the FLEET session, which idleDeliver
+// fleetEventTarget is where an account event line goes: idle-events.json's
+// target, enabled or not, as for the event loops' message (event_batch.go).
+// Read fresh, not the idle loop's copy: that loop's lock is held across a whole
+// delivery. "" means the FLEET session, which idleDeliver
 // resolves on its own fresh session list at send time, so a FLEET restarted
 // in a new tmux session is still reached. A missing or bad file is "".
 func (s *server) fleetEventTarget() string {

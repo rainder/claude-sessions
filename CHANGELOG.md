@@ -515,6 +515,13 @@ this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- FLEET gets its events as one message. Blocked, question, ClickUp and idle
+  events that wait are joined into one line (`[claude-sessions event] blocked
+  … | question … | ticket … | idle …`), at most one every 60 s, instead of one
+  message per loop. One kind alone reads as before.
+  `~/.config/claude-sessions/event-batch.json` `{"seconds": 60}` (10 to 600)
+  sets the window. `batchSeconds` in `idle-events.json` is still accepted but
+  has no effect. The `*-events status` commands show the window.
 - Idle events back off their reminders. A session that stays on the same
   last message is reminded 4 h after the report, then the gap doubles (8 h,
   16 h) up to 24 h, so reminders land at about 4 h, 12 h, 28 h, 52 h, …

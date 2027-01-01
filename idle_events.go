@@ -26,14 +26,15 @@ import (
 // not send it again. The same message sends one reminder after
 // idleReminderEvery, then again after a gap that doubles each time, up to
 // idleReminderCap (4h, 8h, 16h, then 24h). A new final message
-// sends a new report after the normal idle or shell wait. Delivery goes
-// through the page's own send pipeline (fleetTypeInto), so every guard that
-// protects a page send protects this one: it types only into an empty,
-// visible input box and presses Enter only once the box holds the text.
+// sends a new report after the normal idle or shell wait. The sender that all
+// event loops share (event_batch.go) types the batch. Delivery goes through the
+// page's own send pipeline (fleetTypeInto), so every guard that protects a page
+// send protects this one: it types only into an empty, visible input box and
+// presses Enter only once the box holds the text.
 //
 // Fail closed everywhere: off by default, off on a bad config, nothing sent
 // when the target is missing or ambiguous, and a refused send keeps the batch
-// for the next poll (not_submitted excepted: see idleSendLocked). A message
+// for the next try (not_submitted excepted: see idleCommitLocked). A message
 // holds pids, a known status word, a plain tmux address, minutes, and a
 // quoted card ticket or user-set name, sanitized — never pane or transcript
 // text.
@@ -54,7 +55,7 @@ type idleConfig struct {
 	IdleSeconds  int      `json:"idleSeconds"`
 	ShellSeconds int      `json:"shellSeconds"`
 	PollSeconds  int      `json:"pollSeconds"`
-	BatchSeconds int      `json:"batchSeconds"`
+	BatchSeconds int      `json:"batchSeconds"` // parsed for old files, not used: event-batch.json has the window
 	Ignore       []string `json:"ignore"`
 }
 
@@ -169,11 +170,10 @@ type idleSentFile struct {
 // pending batch, and when the last message went out. `since` is not kept:
 // a restart starts a clock that had not fired again.
 type idleStateFile struct {
-	Reported    []string       `json:"reported"`
-	Sent        []idleSentFile `json:"sent,omitempty"`
-	Batch       []idleEvent    `json:"batch"`
-	BatchOpened string         `json:"batchOpened,omitempty"`
-	LastSent    string         `json:"lastSent,omitempty"`
+	Reported []string       `json:"reported"`
+	Sent     []idleSentFile `json:"sent,omitempty"`
+	Batch    []idleEvent    `json:"batch"`
+	LastSent string         `json:"lastSent,omitempty"`
 }
 
 // idleDeps is the idle-event loop's seams and state. The zero value is the
@@ -203,7 +203,6 @@ type idleDeps struct {
 	reported   map[string]bool
 	sent       map[string]idleSent // delivered message id; persisted
 	batch      []idleEvent
-	opened     time.Time
 	lastSent   time.Time
 	wasOn      bool // the last tick saw the feature enabled
 
@@ -359,7 +358,6 @@ func (d *idleDeps) loadStateLocked() {
 		d.sent[e.Key] = idleSent{MsgID: e.MsgID, SentAt: at, FirstAt: first, Reminders: max(e.Reminders, 0)}
 	}
 	d.batch = st.Batch
-	d.opened, _ = time.Parse(time.RFC3339, st.BatchOpened)
 	d.lastSent, _ = time.Parse(time.RFC3339, st.LastSent)
 }
 
@@ -394,9 +392,6 @@ func (d *idleDeps) saveStateLocked() {
 	}
 	if st.Batch == nil {
 		st.Batch = []idleEvent{}
-	}
-	if !d.opened.IsZero() {
-		st.BatchOpened = d.opened.UTC().Format(time.RFC3339)
 	}
 	if !d.lastSent.IsZero() {
 		st.LastSent = d.lastSent.UTC().Format(time.RFC3339)
@@ -761,7 +756,7 @@ func (s *server) idleDetectLocked(cfg idleConfig, sessions []Session, now time.T
 					Tmux:     idleTmux(row.Tmux),
 					Since:    since,
 					Label:    idleLabel(row, cards),
-				}, now) {
+				}) {
 					changed = true
 				}
 			}
@@ -810,7 +805,7 @@ func (s *server) idleDetectLocked(cfg idleConfig, sessions []Session, now time.T
 			Tmux:   idleTmux(row.Tmux),
 			Since:  since,
 			Label:  idleLabel(row, cards),
-		}, now) {
+		}) {
 			continue // the batch is full: report it once there is room
 		}
 		d.reported[key] = true
@@ -858,18 +853,15 @@ func idleLabel(row Session, cards map[string]fleetCardInfo) string {
 }
 
 // queueLocked adds e to the batch, replacing an older entry for the same
-// key, and opens the batch window when it was empty. It reports false when
-// the batch is full even after dropping ended episodes.
-func (d *idleDeps) queueLocked(e idleEvent, now time.Time) bool {
+// key. It reports false when the batch is full even after dropping ended
+// episodes.
+func (d *idleDeps) queueLocked(e idleEvent) bool {
 	d.dropFromBatchLocked(e.Key)
 	if len(d.batch) >= idleBatchMax {
 		d.batch = d.liveBatchLocked()
 		if len(d.batch) >= idleBatchMax {
 			return false
 		}
-	}
-	if len(d.batch) == 0 {
-		d.opened = now
 	}
 	d.batch = append(d.batch, e)
 	return true
@@ -1128,36 +1120,50 @@ func idleDelivered(prev idleSent, had bool, e idleEvent, now time.Time) idleSent
 	return idleSent{MsgID: e.MsgID, SentAt: now, FirstAt: now}
 }
 
-// idleSendLocked sends the pending batch when its window has run and the last
-// message is at least batchSeconds old. Ended episodes are dropped first;
-// when none is left, nothing is sent. A refusal keeps the batch for the next
-// poll, except not_submitted: the text sits typed in the box, and sending it
-// again would duplicate it if Andy presses Enter. It reports whether the
-// persisted state changed.
-func (s *server) idleSendLocked(cfg idleConfig, sessions []Session, now time.Time) bool {
+// idleWaitsLocked reports whether the sender (event_batch.go) has an idle line
+// to type. Nothing waits before this loop's first tick, or while it is off.
+func (s *server) idleWaitsLocked() bool {
 	d := &s.idle
-	window := time.Duration(cfg.BatchSeconds) * time.Second
-	if len(d.batch) == 0 || now.Sub(d.opened) < window || (!d.lastSent.IsZero() && now.Sub(d.lastSent) < window) {
-		return false
+	return d.loaded && d.wasOn && len(d.batch) > 0 && d.reloadConfigLocked().Enabled
+}
+
+// idlePartLocked is the pending batch as one line. It polls first, as a tick
+// does, and drops ended episodes, so that a session busy again since then is
+// not reported.
+func (s *server) idlePartLocked(p eventPoll) *eventPart {
+	d := &s.idle
+	if !p.listed {
+		return nil
 	}
-	live := d.liveBatchLocked()
-	if len(live) == 0 {
-		d.batch, d.opened = nil, time.Time{}
-		return true
-	}
-	changed := len(live) != len(d.batch)
-	d.batch = live
-	n := len(live)
 	// Without the ledger nobody knows all tickets of a row: no line says
 	// finished then.
-	known := s.overlayTickets(sessions)
+	known := s.overlayTickets(p.sessions)
+	changed := s.idleDetectLocked(p.idleCfg, p.sessions, p.now)
+	live := d.liveBatchLocked()
+	changed = changed || len(live) != len(d.batch)
+	d.batch = live
+	if changed {
+		d.saveStateLocked()
+	}
+	if len(live) == 0 {
+		return nil
+	}
 	for i := range live {
 		live[i].Tickets = nil
-		if at := slices.IndexFunc(sessions, func(row Session) bool { return idleKey(row) == live[i].Key }); known && at >= 0 {
-			live[i].Tickets = idleOwnTickets(sessions[at])
+		if at := slices.IndexFunc(p.sessions, func(row Session) bool { return idleKey(row) == live[i].Key }); known && at >= 0 {
+			live[i].Tickets = idleOwnTickets(p.sessions[at])
 		}
 	}
-	code, tmux := s.idleDeliver(cfg.Target, idleMessage(live, now, func(t string) string { return s.idleTicketStatus(t, now) }))
+	return &eventPart{kind: "idle", text: idleMessage(live, p.now, func(t string) string { return s.idleTicketStatus(t, p.now) }),
+		commit: func(code, tmux string) { s.idleCommitLocked(code, tmux, p.now) }}
+}
+
+// idleCommitLocked applies the delivery code to the batch. A refusal keeps it
+// for the next try, except not_submitted: the text sits typed in the box, and
+// sending it again would duplicate it if Andy presses Enter.
+func (s *server) idleCommitLocked(code, tmux string, now time.Time) {
+	d := &s.idle
+	n := len(d.batch)
 	switch code {
 	case "sent", "not_submitted":
 		// Delivery, not queue time, starts the reminder gap and counts the
@@ -1186,8 +1192,8 @@ func (s *server) idleSendLocked(cfg idleConfig, sessions []Session, now time.Tim
 			_ = s.appendFleetLog(fleetLogEntry{At: now.UTC().Format(time.RFC3339), Type: "note",
 				Text: "Idle events were typed into FLEET but not submitted"})
 		}
-		d.batch, d.opened, d.lastSent = nil, time.Time{}, now
-		return true
+		d.batch, d.lastSent = nil, now
+		d.saveStateLocked()
 	case "target_missing":
 		if d.logGateLocked("idle:" + code) {
 			d.idleLog("target missing n=%d", n)
@@ -1201,7 +1207,6 @@ func (s *server) idleSendLocked(cfg idleConfig, sessions []Session, now time.Tim
 			d.idleLog("refused code=%s n=%d", code, n)
 		}
 	}
-	return changed
 }
 
 // idleTick is one poll. While disabled it costs one stat of the config file.
@@ -1217,7 +1222,7 @@ func (s *server) idleTick() {
 			// off stretch would describe a world that has moved on.
 			d.wasOn = false
 			if d.loaded && len(d.batch) > 0 {
-				d.batch, d.opened = nil, time.Time{}
+				d.batch = nil
 				d.saveStateLocked()
 			}
 		}
@@ -1240,11 +1245,7 @@ func (s *server) idleTick() {
 	// The page's ended tracker sees this fresh list too, so a session that
 	// ends while nobody has the page open is still caught.
 	s.fleetObserveWork(sessions, now)
-	changed := s.idleDetectLocked(cfg, sessions, now)
-	if s.idleSendLocked(cfg, sessions, now) {
-		changed = true
-	}
-	if changed {
+	if s.idleDetectLocked(cfg, sessions, now) {
 		d.saveStateLocked()
 	}
 }
@@ -1354,9 +1355,10 @@ func printIdleStatus(cfgPath, note string, cfg idleConfig, st idleStateFile, sta
 	fmt.Printf("config:     %s (%s)\n", cfgPath, note)
 	fmt.Printf("state:      %s\n", state)
 	fmt.Printf("target:     %s\n", target)
-	fmt.Printf("thresholds: idle %ds, shell %ds, poll %ds, batch %ds\n", cfg.IdleSeconds, cfg.ShellSeconds, cfg.PollSeconds, cfg.BatchSeconds)
+	fmt.Printf("thresholds: idle %ds, shell %ds, poll %ds\n", cfg.IdleSeconds, cfg.ShellSeconds, cfg.PollSeconds)
 	fmt.Printf("ignore:     %s\n", ignore)
 	fmt.Printf("reported:   %d%s\n", len(st.Reported), stateNote)
 	fmt.Printf("pending:    %d\n", len(st.Batch))
 	fmt.Printf("last sent:  %s\n", last)
+	fmt.Printf("window:     %s\n", eventBatchStatus())
 }

@@ -30,8 +30,8 @@ import (
 // WaitingFor "permission prompt", so the blocked loop owns it and this loop
 // does not. Claude's question is the last assistant text in the session
 // transcript. Grok writes no such transcript line the server can trust, so
-// Grok's question is read from the pane. Delivery is idleDeliver. The FLEET
-// row is excluded by the same idleSkipped check.
+// Grok's question is read from the pane. Delivery is the shared sender's
+// (event_batch.go). The FLEET row is excluded by the same idleSkipped check.
 //
 // A row this loop owns is not also reported as idle. The question line is
 // the one report for that episode. Off until question-events.json enables it.
@@ -344,7 +344,6 @@ type questionDeps struct {
 	now        func() time.Time
 	sleep      func(time.Duration)
 	capture    func(target string) (string, error)
-	deliver    func(target, text string) (string, string)
 
 	cfg        questionConfig
 	cfgSeen    bool
@@ -583,7 +582,8 @@ func (d *questionDeps) dropPendingLocked(key string) bool {
 func (d *questionDeps) dropEpisodeLocked(key string) bool {
 	_, had := d.episodes[key]
 	delete(d.episodes, key)
-	return had || d.dropPendingLocked(key)
+	dropped := d.dropPendingLocked(key)
+	return had || dropped
 }
 
 func (d *questionDeps) enqueueLocked(e questionEvent) bool {
@@ -837,33 +837,46 @@ func questionMessage(events []questionEvent, now time.Time) string {
 	return fleetEventTag + " question " + idleScrubTag(body)
 }
 
-// questionSendLocked types the pending questions as one line. sent and
-// not_submitted clear pending and remember the qid. Any other code keeps
-// the line for the next poll.
-func (s *server) questionSendLocked(now time.Time) bool {
+// questionWaitsLocked reports whether the sender (event_batch.go) has a
+// question to type. Caller holds idle.mu.
+func (s *server) questionWaitsLocked() bool {
 	q := &s.question
-	if len(q.pending) == 0 {
-		return false
+	return q.loaded && q.wasOn && len(q.pending) > 0 && q.reloadConfigLocked().Enabled
+}
+
+// questionPartLocked is the pending questions as one line. It polls first, as
+// a tick does, so that a question answered since then is not reported.
+func (s *server) questionPartLocked(p eventPoll) *eventPart {
+	q := &s.question
+	if !p.listed {
+		return nil
 	}
+	changed := s.questionDetectLocked(p.idleCfg, p.sessions, p.now)
 	live := q.livePendingLocked()
-	changed := len(live) != len(q.pending)
+	changed = changed || len(live) != len(q.pending)
 	q.pending = live
-	if len(q.pending) == 0 {
-		return true
+	if changed {
+		q.saveStateLocked()
 	}
-	sort.Slice(q.pending, func(i, j int) bool {
-		if q.pending[i].PID != q.pending[j].PID {
-			return q.pending[i].PID < q.pending[j].PID
+	if len(live) == 0 {
+		return nil
+	}
+	sort.Slice(live, func(i, j int) bool {
+		if live[i].PID != live[j].PID {
+			return live[i].PID < live[j].PID
 		}
-		return q.pending[i].SessionID < q.pending[j].SessionID
+		return live[i].SessionID < live[j].SessionID
 	})
+	return &eventPart{kind: "question", text: questionMessage(live, p.now),
+		commit: func(code, tmux string) { s.questionCommitLocked(code, tmux, p.now) }}
+}
+
+// questionCommitLocked applies the delivery code to the pending questions.
+// sent and not_submitted clear them, remember each qid, and mark the row as
+// reported for the idle loop. Any other code keeps them for the next try.
+func (s *server) questionCommitLocked(code, tmux string, now time.Time) {
+	q := &s.question
 	n := len(q.pending)
-	text := questionMessage(q.pending, now)
-	deliver := q.deliver
-	if deliver == nil {
-		deliver = s.idleDeliver
-	}
-	code, tmux := deliver(s.fleetEventTarget(), text)
 	switch code {
 	case "sent", "not_submitted":
 		keys := make([]string, 0, n)
@@ -881,8 +894,8 @@ func (s *server) questionSendLocked(now time.Time) bool {
 		}
 		q.pending = nil
 		q.lastSent = now
+		q.saveStateLocked()
 		s.questionMarkSentLocked(keys)
-		return true
 	case "target_missing":
 		if q.logGateLocked("question:" + code) {
 			q.questionLog("target missing n=%d", n)
@@ -896,7 +909,6 @@ func (s *server) questionSendLocked(now time.Time) bool {
 			q.questionLog("refused code=%s n=%d", code, n)
 		}
 	}
-	return changed
 }
 
 // questionTick is one poll. While disabled it costs one stat of the config
@@ -922,11 +934,7 @@ func (s *server) questionTick() {
 		return
 	}
 	now := q.clock()
-	changed := s.questionDetectLocked(idleCfg, sessions, now)
-	if s.questionSendLocked(now) {
-		changed = true
-	}
-	if changed {
+	if s.questionDetectLocked(idleCfg, sessions, now) {
 		q.saveStateLocked()
 	}
 }
@@ -1001,5 +1009,6 @@ func cmdQuestionEvents(args []string) int {
 	fmt.Printf("sent:      %d\n", len(st.Sent))
 	fmt.Printf("pending:   %d\n", len(st.Pending))
 	fmt.Printf("last sent: %s\n", last)
+	fmt.Printf("window:    %s\n", eventBatchStatus())
 	return 0
 }

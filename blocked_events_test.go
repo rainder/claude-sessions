@@ -164,7 +164,8 @@ func newBlockedRig(t *testing.T) *blockedRig {
 		}
 		return text, nil
 	}
-	rig.s.blocked.deliver = func(_, text string) (string, string) {
+	useEventBatch(rig.s, dir, func() time.Time { return rig.now })
+	rig.s.eventBatch.deliver = func(_, text string) (string, string) {
 		rig.delivered = append(rig.delivered, text)
 		code := "sent"
 		if len(rig.codes) > 0 {
@@ -179,6 +180,7 @@ func newBlockedRig(t *testing.T) *blockedRig {
 func (rig *blockedRig) tick(d time.Duration) {
 	rig.now = rig.now.Add(d)
 	rig.s.blockedTick()
+	rig.s.eventBatchPass(0) // no window: these tests are about the detection
 }
 
 func blockedRow(pid int, sid, tmux string) Session {

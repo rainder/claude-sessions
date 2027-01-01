@@ -61,7 +61,8 @@ func (rig *clickupRig) useDir(s *server) {
 		}
 		return []byte(rig.out), nil
 	}
-	s.clickup.deliver = func(target, text string) (string, string) {
+	useEventBatch(s, rig.dir, func() time.Time { return rig.now })
+	s.eventBatch.deliver = func(target, text string) (string, string) {
 		rig.targets = append(rig.targets, target)
 		rig.texts = append(rig.texts, text)
 		if rig.code != "" {
@@ -85,6 +86,7 @@ func (rig *clickupRig) writeConfig(t *testing.T, cfg string) {
 func (rig *clickupRig) tick(d time.Duration) {
 	rig.now = rig.now.Add(d)
 	rig.s.clickupTick()
+	rig.s.eventBatchPass(0) // no window: these tests are about the detection
 }
 
 func (rig *clickupRig) statePath() string {
@@ -800,7 +802,7 @@ func TestClickupEventsDeliverThroughFleetPane(t *testing.T) {
 	rig := &clickupRig{dir: t.TempDir(), now: say.now, out: cuJSON(cuA)}
 	rig.s = say.s
 	rig.useDir(rig.s)
-	rig.s.clickup.deliver = nil
+	rig.s.eventBatch.deliver = nil
 	rig.writeConfig(t, clickupCfgOn)
 	rig.tick(0)
 	rig.out = cuJSON(cuA, cuN)

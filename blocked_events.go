@@ -24,8 +24,8 @@ import (
 // Detection is the signal both tools already publish: WaitingFor ==
 // "permission prompt". The question text is not in that field (Claude stores
 // only the label; grok's events.jsonl stores only the tool name), so the line
-// quotes one line taken from the pane. Delivery is idleDeliver, and the FLEET
-// row is excluded by the same idleSkipped check the idle loop uses.
+// quotes one line taken from the pane. Delivery is the shared sender's
+// (event_batch.go), and the FLEET row is excluded by the same idleSkipped check the idle loop uses.
 //
 // Fail closed: off until blocked-events.json enables it, off on a bad config,
 // nothing sent when the target is missing or ambiguous, and a refused send
@@ -260,8 +260,7 @@ type blockedDeps struct {
 	logPath    string
 	now        func() time.Time
 	sleep      func(time.Duration)
-	capture    func(target string) (string, error)        // nil → capturePane
-	deliver    func(target, text string) (string, string) // nil → idleDeliver
+	capture    func(target string) (string, error) // nil → capturePane
 
 	mu         sync.Mutex
 	cfg        blockedConfig
@@ -484,7 +483,8 @@ func (d *blockedDeps) dropPendingLocked(key string) bool {
 func (d *blockedDeps) dropEpisodeLocked(key string) bool {
 	_, had := d.episodes[key]
 	delete(d.episodes, key)
-	return had || d.dropPendingLocked(key)
+	dropped := d.dropPendingLocked(key)
+	return had || dropped
 }
 
 func (d *blockedDeps) enqueueLocked(e blockedEvent) bool {
@@ -646,32 +646,45 @@ func blockedMessage(events []blockedEvent, now time.Time) string {
 	return fleetEventTag + " blocked " + idleScrubTag(body)
 }
 
-// blockedSendLocked types the pending prompts as one line. sent and
-// not_submitted clear pending. Any other code keeps it for the next poll.
-func (s *server) blockedSendLocked(now time.Time) bool {
+// blockedWaitsLocked reports whether the sender (event_batch.go) has a prompt
+// to type. Nothing waits before this loop's first tick, or while it is off.
+func (s *server) blockedWaitsLocked() bool {
 	d := &s.blocked
-	if len(d.pending) == 0 {
-		return false
+	return d.loaded && d.wasOn && len(d.pending) > 0 && d.reloadConfigLocked().Enabled
+}
+
+// blockedPartLocked is the pending prompts as one line. It polls first, as a
+// tick does, so that a prompt answered since then is not reported.
+func (s *server) blockedPartLocked(p eventPoll) *eventPart {
+	d := &s.blocked
+	if !p.listed {
+		return nil
 	}
+	changed := s.blockedDetectLocked(p.idleCfg, p.sessions, p.now)
 	live := d.livePendingLocked()
-	changed := len(live) != len(d.pending)
+	changed = changed || len(live) != len(d.pending)
 	d.pending = live
-	if len(d.pending) == 0 {
-		return true
+	if changed {
+		d.saveStateLocked()
 	}
-	sort.Slice(d.pending, func(i, j int) bool {
-		if d.pending[i].PID != d.pending[j].PID {
-			return d.pending[i].PID < d.pending[j].PID
+	if len(live) == 0 {
+		return nil
+	}
+	sort.Slice(live, func(i, j int) bool {
+		if live[i].PID != live[j].PID {
+			return live[i].PID < live[j].PID
 		}
-		return d.pending[i].SessionID < d.pending[j].SessionID
+		return live[i].SessionID < live[j].SessionID
 	})
+	return &eventPart{kind: "blocked", text: blockedMessage(live, p.now),
+		commit: func(code, tmux string) { s.blockedCommitLocked(code, tmux, p.now) }}
+}
+
+// blockedCommitLocked applies the delivery code to the pending prompts. sent
+// and not_submitted clear them. Any other code keeps them for the next try.
+func (s *server) blockedCommitLocked(code, tmux string, now time.Time) {
+	d := &s.blocked
 	n := len(d.pending)
-	text := blockedMessage(d.pending, now)
-	deliver := d.deliver
-	if deliver == nil {
-		deliver = s.idleDeliver
-	}
-	code, tmux := deliver(s.fleetEventTarget(), text)
 	switch code {
 	case "sent", "not_submitted":
 		if code == "sent" {
@@ -684,7 +697,7 @@ func (s *server) blockedSendLocked(now time.Time) bool {
 		}
 		d.pending = nil
 		d.lastSent = now
-		return true
+		d.saveStateLocked()
 	case "target_missing":
 		if d.logGateLocked("blocked:" + code) {
 			d.blockedLog("target missing n=%d", n)
@@ -698,7 +711,6 @@ func (s *server) blockedSendLocked(now time.Time) bool {
 			d.blockedLog("refused code=%s n=%d", code, n)
 		}
 	}
-	return changed
 }
 
 // blockedTick is one poll. While disabled it costs one stat of the config file.
@@ -721,11 +733,7 @@ func (s *server) blockedTick() {
 		return
 	}
 	now := d.clock()
-	changed := s.blockedDetectLocked(idleCfg, sessions, now)
-	if s.blockedSendLocked(now) {
-		changed = true
-	}
-	if changed {
+	if s.blockedDetectLocked(idleCfg, sessions, now) {
 		d.saveStateLocked()
 	}
 }
@@ -799,5 +807,6 @@ func cmdBlockedEvents(args []string) int {
 	fmt.Printf("episodes:  %d%s\n", len(st.Episodes), stateNote)
 	fmt.Printf("pending:   %d\n", len(st.Pending))
 	fmt.Printf("last sent: %s\n", last)
+	fmt.Printf("window:    %s\n", eventBatchStatus())
 	return 0
 }
