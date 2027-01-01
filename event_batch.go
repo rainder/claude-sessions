@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -74,6 +75,7 @@ type eventBatchDeps struct {
 	cfgMod     time.Time
 	cfgSize    int64
 	opened     map[string]time.Time // kind → when its queue was first seen not empty
+	skipped    map[string]bool      // kinds the last message had no room for: they go first in the next one
 	lastSent   time.Time
 }
 
@@ -268,6 +270,17 @@ func (s *server) eventBatchPass(window time.Duration) {
 	if len(parts) == 0 {
 		return
 	}
+	// A kind that had no room goes first now, or full batches of an earlier
+	// kind could keep it out for good.
+	slices.SortStableFunc(parts, func(x, y eventPart) int {
+		switch {
+		case b.skipped[x.kind] == b.skipped[y.kind]:
+			return 0
+		case b.skipped[x.kind]:
+			return -1
+		}
+		return 1
+	})
 	text, in := joinEventParts(parts)
 	deliver := b.deliver
 	if deliver == nil {
@@ -279,6 +292,10 @@ func (s *server) eventBatchPass(window time.Duration) {
 		// After the delivery: it can take seconds, and the next message keeps
 		// its distance from the end of this one.
 		b.lastSent = b.clock()
+		b.skipped = map[string]bool{}
+		for _, p := range parts {
+			b.skipped[p.kind] = !slices.ContainsFunc(in, func(q eventPart) bool { return q.kind == p.kind })
+		}
 	}
 	names := make([]string, 0, len(in))
 	for _, p := range in {

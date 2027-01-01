@@ -272,6 +272,34 @@ func TestEventBatchOversizeLeavesWholeKinds(t *testing.T) {
 	rig.wantQueued(t, 0, 0, 0, 0)
 }
 
+// A kind that had no room goes first in the next message, even when an earlier
+// kind is full again.
+func TestEventBatchSkippedKindGoesFirst(t *testing.T) {
+	rig := newEventRig(t)
+	const idle = 10
+	tickets := func(base int) {
+		tasks := []cuTask{}
+		for i := range 15 {
+			tasks = append(tasks, cuTask{id: fmt.Sprintf("86c%06d", base+i), custom: fmt.Sprintf("DR-%d", base+i), name: strings.Repeat("ž", clickupTitleMax), prio: "normal", creator: strings.Repeat("y", idleLabelMax)})
+		}
+		rig.cu = cuJSON(tasks...)
+	}
+	for i := range idle {
+		rig.rows = append(rig.rows, worker(200+i, fmt.Sprint("s", i), "idle", fmt.Sprintf("w%d:0.0", i)))
+	}
+	rig.all(0)
+	tickets(2000)
+	rig.all(60 * time.Second)
+	rig.all(60 * time.Second)
+	rig.wantQueued(t, 0, 0, 0, idle)
+	tickets(3000)
+	rig.all(60 * time.Second)
+	if len(rig.typed) != 2 || !strings.HasPrefix(rig.typed[1], fleetEventTag+" idle ") {
+		t.Fatalf("the skipped kind did not go first: %q", rig.typed)
+	}
+	rig.wantQueued(t, 0, 0, 15, 0)
+}
+
 func TestJoinEventParts(t *testing.T) {
 	part := func(kind, body string) eventPart {
 		return eventPart{kind: kind, text: fleetEventTag + " " + kind + " " + body}

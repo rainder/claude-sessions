@@ -501,7 +501,7 @@ status` prints them.
   last message. `batchSeconds` in `idle-events.json` still parses but does
   nothing.
 - The sender polls a waiting kind again right before it sends, so an ended
-  episode is dropped. A kind that does not fit in `sendKeysMaxLen` waits whole.
+  episode is dropped. A kind that does not fit in `sendKeysMaxLen` waits whole and goes first in the next message.
   Commit a kind only when its line was in the message.
 - Lock order: `blocked.mu`, `idle.mu`, `clickup.mu`, `sayMu`. The sender only
   tries `clickup.mu`: `clickupTick` holds it during a `cu` call.
