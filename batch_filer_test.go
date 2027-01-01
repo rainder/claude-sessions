@@ -899,6 +899,7 @@ func TestClickupSlowPollKeepsTheOtherWork(t *testing.T) {
 
 	asked := rig.pollLoop(t, 5, func(wake int) {
 		rig.heartbeat(t, 0)
+		rig.s.eventBatchPass(0)
 		if passes != wake+1 {
 			t.Errorf("wake %d: %d status passes", wake, passes)
 		}

@@ -20,9 +20,8 @@ import (
 // ClickUp events for FLEET. The server runs `cu backlog --json` every poll,
 // compares the answer with what it saw before, and types one tagged line into
 // FLEET when a backlog ticket is new or has just turned urgent — so FLEET
-// learns about new work without a watcher of its own. Delivery is the idle
-// events' (idleDeliver): the same target, the same send pipeline, the same
-// guards.
+// learns about new work without a watcher of its own. Delivery is the shared
+// sender's (event_batch.go): the idle events' target, send pipeline and guards.
 //
 // The known tickets are read from the state file on every tick, never kept
 // in memory. That is deliberate: an operator can remove one id from the file,
@@ -184,13 +183,12 @@ type clickupStateFile struct {
 // production configuration. Only the config is cached; the known tickets are
 // read from disk on every tick.
 type clickupDeps struct {
-	configPath string                                        // "" → ~/.config/claude-sessions/clickup-events.json
-	statePath  string                                        // "" → <state dir>/clickup-events-state.json
-	logPath    string                                        // "" → <state dir>/clickup-events.log
-	now        func() time.Time                              // nil → time.Now
-	sleep      func(time.Duration)                           // nil → time.Sleep
-	run        func(ctx context.Context) ([]byte, error)     // nil → the cu binary
-	deliver    func(target, text string) (code, tmux string) // nil → s.idleDeliver
+	configPath string                                    // "" → ~/.config/claude-sessions/clickup-events.json
+	statePath  string                                    // "" → <state dir>/clickup-events-state.json
+	logPath    string                                    // "" → <state dir>/clickup-events.log
+	now        func() time.Time                          // nil → time.Now
+	sleep      func(time.Duration)                       // nil → time.Sleep
+	run        func(ctx context.Context) ([]byte, error) // nil → the cu binary
 	// fetchStatus returns `cu fetch <ticket>` stdout; nil → the cu binary.
 	fetchStatus func(ctx context.Context, ticket string) (string, error)
 
@@ -202,6 +200,7 @@ type clickupDeps struct {
 	cfgSize    int64
 	logAt      map[string]time.Time // last log line per failure or refusal code
 	backlogAt  time.Time            // the last backlog call whose events are stored; zero = ask now
+	unsaved    bool                 // events went out, but the cleared queue could not be saved
 }
 
 func clickupConfigPathDefault() string {
@@ -648,18 +647,12 @@ func clickupQueue(pending, events []clickupEvent) []clickupEvent {
 	return out
 }
 
-func (s *server) clickupDeliver(target, text string) (code, tmux string) {
-	if d := s.clickup.deliver; d != nil {
-		return d(target, text)
-	}
-	return s.idleDeliver(target, text)
-}
-
 // clickupTick is one poll. While disabled it costs one stat of the config
 // file. It reports whether cu answered the backlog call (enabled, and the
 // run and parse worked), so the loop can skip the status pass when cu is
 // broken or hung. A tick that makes no call, because the webhook reader is
-// alive, only sends what still waits. It reports true: the last call worked.
+// alive, does nothing. It reports true: the last call worked. The sender
+// (event_batch.go) types what is stored here.
 func (s *server) clickupTick() (cuOK bool) {
 	d := &s.clickup
 	d.mu.Lock()
@@ -671,8 +664,7 @@ func (s *server) clickupTick() (cuOK bool) {
 	asked := d.clock()
 	if d.backlogWaitsLocked(cfg, asked) {
 		_, statePath, _ := d.paths()
-		if st, _, err := loadClickupState(statePath); err == nil {
-			s.sendPendingLocked(st, asked)
+		if _, _, err := loadClickupState(statePath); err == nil {
 			return true
 		}
 		// A bad state file needs a new baseline, as below.
@@ -745,7 +737,6 @@ func (s *server) clickupTick() (cuOK bool) {
 	if len(events) > 0 {
 		d.clickupLog("detected n=%d", len(events))
 	}
-	s.sendPendingLocked(st, now)
 	return cuOK
 }
 
@@ -756,37 +747,69 @@ func (d *clickupDeps) backlogWaitsLocked(cfg clickupConfig, now time.Time) bool 
 		now.Sub(d.backlogAt) < time.Duration(cfg.EventPollSeconds)*time.Second && clickupEventsAlive(now)
 }
 
-// sendPendingLocked types the pending events into FLEET and clears them on
-// disk. A refusal keeps them for the next tick.
-func (s *server) sendPendingLocked(st clickupStateFile, now time.Time) {
+// clickupWaitsLocked reports whether the sender (event_batch.go) has a ticket
+// event to type. The queue is the one on disk, like everything in the state
+// file. Nothing waits before this loop's first tick, or while it is off.
+func (s *server) clickupWaitsLocked() bool {
 	d := &s.clickup
-	if n := len(st.Pending); n > 0 {
-		code, tmux := s.clickupDeliver(s.fleetEventTarget(), clickupMessage(st.Pending))
-		switch code {
-		case "sent":
-			d.clickupLog("sent n=%d target=%s", n, tmux)
-			d.logAt = nil
-			st.Pending, st.LastSent = nil, now.UTC().Format(time.RFC3339)
-		case "not_submitted":
-			// The text sits typed in the box: a retry would duplicate it if
-			// Andy presses Enter on the leftover, so it counts as delivered.
-			if d.logGateLocked("send:" + code) {
-				d.clickupLog("not submitted n=%d target=%s; counts as delivered", n, tmux)
-			}
-			_ = s.appendFleetLog(fleetLogEntry{At: now.UTC().Format(time.RFC3339), Type: "note",
-				Text: "ClickUp events were typed into FLEET but not submitted"})
-			st.Pending, st.LastSent = nil, now.UTC().Format(time.RFC3339)
-		default:
-			if d.logGateLocked("send:" + code) {
-				d.clickupLog("refused code=%s n=%d", code, n)
-			}
-			return // pending is already on disk
-		}
-		// Delivered: clear pending on disk. If this save fails, the next tick
-		// sends the line again — the one duplicate a broken disk can cause.
+	if !d.cfgSeen || !d.reloadConfigLocked().Enabled {
+		return false
+	}
+	_, statePath, _ := d.paths()
+	st, _, err := loadClickupState(statePath)
+	return err == nil && len(st.Pending) > 0
+}
+
+// clickupPartLocked is the pending ticket events as one line.
+func (s *server) clickupPartLocked(p eventPoll) *eventPart {
+	d := &s.clickup
+	_, statePath, _ := d.paths()
+	st, _, err := loadClickupState(statePath)
+	if err != nil || len(st.Pending) == 0 {
+		return nil
+	}
+	if d.unsaved {
+		// The last delivery could not be written down. Send nothing until the
+		// file can be written, or the same events would go out every window.
 		if err := d.saveStateLocked(st); err != nil {
 			d.saveFailedLocked(err)
+			return nil
 		}
+		d.unsaved = false
+	}
+	return &eventPart{kind: "ticket", text: clickupMessage(st.Pending),
+		commit: func(code, tmux string) { s.clickupCommitLocked(st, code, tmux, p.now) }}
+}
+
+// clickupCommitLocked applies the delivery code to st's pending events: once
+// delivered they are cleared on disk. A refusal keeps them for the next try.
+func (s *server) clickupCommitLocked(st clickupStateFile, code, tmux string, now time.Time) {
+	d := &s.clickup
+	n := len(st.Pending)
+	switch code {
+	case "sent":
+		d.clickupLog("sent n=%d target=%s", n, tmux)
+		d.logAt = nil
+	case "not_submitted":
+		// The text sits typed in the box: a retry would duplicate it if
+		// Andy presses Enter on the leftover, so it counts as delivered.
+		if d.logGateLocked("send:" + code) {
+			d.clickupLog("not submitted n=%d target=%s; counts as delivered", n, tmux)
+		}
+		_ = s.appendFleetLog(fleetLogEntry{At: now.UTC().Format(time.RFC3339), Type: "note",
+			Text: "ClickUp events were typed into FLEET but not submitted"})
+	default:
+		if d.logGateLocked("send:" + code) {
+			d.clickupLog("refused code=%s n=%d", code, n)
+		}
+		return // pending is already on disk
+	}
+	// If this save fails, the line goes out again once the file can be
+	// written: the one duplicate a broken disk can cause.
+	st.Pending, st.LastSent = nil, now.UTC().Format(time.RFC3339)
+	if err := d.saveStateLocked(st); err != nil {
+		d.unsaved = true
+		d.saveFailedLocked(err)
 	}
 }
 
@@ -902,4 +925,5 @@ func printClickupStatus(cfgPath, note string, cfg clickupConfig, cu string, st c
 	fmt.Printf("tickets:    %d%s\n", len(st.Tickets), stateNote)
 	fmt.Printf("pending:    %d\n", len(st.Pending))
 	fmt.Printf("last sent:  %s\n", last)
+	fmt.Printf("window:     %s\n", eventBatchStatus())
 }

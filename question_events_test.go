@@ -108,7 +108,8 @@ func newQuestionRig(t *testing.T) *questionRig {
 		}
 		return text, nil
 	}
-	rig.s.question.deliver = func(_, text string) (string, string) {
+	useEventBatch(rig.s, dir, func() time.Time { return rig.now })
+	rig.s.eventBatch.deliver = func(_, text string) (string, string) {
 		rig.asked = append(rig.asked, text)
 		return "sent", "fleet"
 	}
@@ -118,6 +119,7 @@ func newQuestionRig(t *testing.T) *questionRig {
 func (rig *questionRig) tick(d time.Duration) {
 	rig.now = rig.now.Add(d)
 	rig.s.questionTick()
+	rig.s.eventBatchPass(0) // no window: these tests are about the detection
 }
 
 func writeQuestionTranscript(t *testing.T, home, sid, id, text string) string {
@@ -208,6 +210,7 @@ func TestQuestionEventsNoQuestionKeepsTheShellIdleWait(t *testing.T) {
 		rig.now = rig.now.Add(d)
 		rig.s.questionTick()
 		rig.s.idleTick()
+		rig.send()
 	}
 	both(0)
 	for el := time.Duration(0); el < 1770*time.Second; el += 30 * time.Second {
@@ -283,41 +286,38 @@ func TestQuestionEventsPrefersQuestionOverIdle(t *testing.T) {
 	if err := os.WriteFile(rig.s.question.configPath, []byte(`{"enabled":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var asked []string
-	rig.s.question.deliver = func(_, text string) (string, string) {
-		asked = append(asked, text)
-		return "sent", "fleet"
-	}
 	both := func(d time.Duration) {
 		rig.now = rig.now.Add(d)
 		rig.s.questionTick()
 		rig.s.idleTick()
+		rig.send()
 	}
 	both(0)
-	both(60 * time.Second)
-	if len(asked) != 1 || len(rig.typed) != 0 {
-		t.Fatalf("at 1 min asked %q typed %q", asked, rig.typed)
+	both(60 * time.Second) // queued, then the shared window sends on the next minute
+	if len(rig.typed) != 0 || len(rig.s.question.pending) != 1 || len(rig.s.idle.batch) != 0 {
+		t.Fatalf("at 1 min typed %q pending %+v batch %+v", rig.typed, rig.s.question.pending, rig.s.idle.batch)
 	}
-	if !strings.HasPrefix(asked[0], fleetEventTag+" question ") {
-		t.Fatalf("not a question line: %q", asked[0])
+	both(60 * time.Second)
+	if len(rig.typed) != 1 || !strings.HasPrefix(rig.typed[0], fleetEventTag+" question ") || strings.Contains(rig.typed[0], "idle:") {
+		t.Fatalf("not one question line: %q", rig.typed)
 	}
-	// The idle line would leave at 120 s. It must not.
+	// An idle line of its own would leave by now. It must not.
 	both(60 * time.Second)
 	both(60 * time.Second)
-	if len(asked) != 1 || len(rig.typed) != 0 {
-		t.Fatalf("double report asked %q typed %q batch %+v", asked, rig.typed, rig.s.idle.batch)
+	if len(rig.typed) != 1 {
+		t.Fatalf("double report typed %q batch %+v", rig.typed, rig.s.idle.batch)
 	}
 	// A new final message is a new idle report. It waits its own minute.
 	writeQuestionTranscript(t, home, sid, "msg_next", "The checks passed.")
 	both(time.Second) // clock starts
 	both(59 * time.Second)
-	if len(rig.typed) != 0 {
+	if len(rig.typed) != 1 {
 		t.Fatalf("idle before the new message waited: %q", rig.typed)
 	}
 	both(60 * time.Second) // queued, then the batch window sends on the next minute
 	both(60 * time.Second)
-	if len(asked) != 1 || len(rig.typed) != 1 || !strings.Contains(rig.typed[0], "idle: 42 idle work:0.0") {
-		t.Fatalf("new message asked %q typed %q", asked, rig.typed)
+	if len(rig.typed) != 2 || !strings.Contains(rig.typed[1], "idle: 42 idle work:0.0") {
+		t.Fatalf("new message typed %q", rig.typed)
 	}
 }
 

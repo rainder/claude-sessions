@@ -485,7 +485,7 @@ types into panes. Spec and plan: `docs/superpowers/`.
   `~/.local/state/claude-sessions/`; `service install` bakes only `PATH` and
   `TMPDIR` into the unit).
 
-### FLEET event loops (idle/blocked/question/clickup_events.go)
+### FLEET event loops (idle/blocked/question/clickup_events.go, event_batch.go)
 
 Each loop is a goroutine started in `cmdServer`. Config is
 `~/.config/claude-sessions/<name>-events.json` (missing = off, re-read on an
@@ -493,9 +493,24 @@ mtime/size change, a bad file keeps the last good one); state and log sit
 under `$XDG_STATE_HOME/claude-sessions/`; `claude-sessions <name>-events
 status` prints them.
 
-- Delivery is `fleetEventTarget` + `idleDeliver`: a fresh collect, fail
-  closed on none or two targets, then `fleetTypeInto`.
+- The loops only find and queue events. One sender (`eventBatchPass`) types
+  what waits in all four queues as one line: one tag, then `blocked`,
+  `question`, `ticket`, `idle`, joined with ` | `. Never deliver from a loop.
+- At most one message per window, `event-batch.json` `{"seconds": 60}` (10 to
+  600, missing = 60), counted from the first event that waits and from the
+  last message. `batchSeconds` in `idle-events.json` still parses but does
+  nothing.
+- The sender polls a waiting kind again right before it sends, so an ended
+  episode is dropped. A kind that does not fit in `sendKeysMaxLen` waits whole.
+  Commit a kind only when its line was in the message.
+- Lock order: `blocked.mu`, `idle.mu`, `clickup.mu`, `sayMu`. The sender only
+  tries `clickup.mu`: `clickupTick` holds it during a `cu` call.
+- Delivery is `idleDeliver` to the target in `idle-events.json`: a fresh
+  collect, fail closed on none or two targets, then `fleetTypeInto`. A refusal
+  keeps every queue for the next tick.
 - `not_submitted` counts as delivered. A retry would duplicate the line.
+- Not in the batch: account lines (`fleetSwitchNotify`), the ticket-batch
+  outbox, and everything Andy sends.
 - Every field a session or a stranger controls is scrubbed (`idleSanitize`,
   `scrubEventField`, `idleScrubTag`). No pane or transcript text except the
   scrubbed question line.

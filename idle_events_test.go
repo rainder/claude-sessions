@@ -54,6 +54,7 @@ func (rig *idleRig) useDir(s *server) {
 	s.idle.logPath = filepath.Join(rig.dir, "state", "idle-events.log")
 	s.idle.now = func() time.Time { return rig.now }
 	s.idle.disabled = func(string) bool { return false }
+	useEventBatch(s, rig.dir, func() time.Time { return rig.now })
 }
 
 func (rig *idleRig) writeConfig(t *testing.T, cfg string) {
@@ -72,7 +73,11 @@ func (rig *idleRig) writeConfig(t *testing.T, cfg string) {
 func (rig *idleRig) tick(d time.Duration) {
 	rig.now = rig.now.Add(d)
 	rig.s.idleTick()
+	rig.send()
 }
+
+// send is one tick of the shared sender.
+func (rig *idleRig) send() { rig.s.eventBatchPass(rig.s.eventBatch.reloadConfig().window()) }
 
 // run polls every 30 s for total.
 func (rig *idleRig) run(total time.Duration) {
@@ -764,7 +769,7 @@ func TestIdleEventsCLI(t *testing.T) {
 		}
 	})
 	for _, want := range []string{
-		"(ok)", "state:      enabled", "target:     fleet", "thresholds: idle 60s, shell 1800s, poll 30s, batch 60s",
+		"(ok)", "state:      enabled", "target:     fleet", "thresholds: idle 60s, shell 1800s, poll 30s\n", "window:     one message per 60s, shared by all event loops\n",
 		"ignore:     a, b", "reported:   2", "pending:    1", "last sent:  2026-10-13T10:00:00Z",
 	} {
 		if !strings.Contains(out, want) {
